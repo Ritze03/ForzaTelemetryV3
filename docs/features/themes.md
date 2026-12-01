@@ -1,10 +1,14 @@
-# HTML themes: the engine spike (I1)
+# HTML themes: the engine spike (I1) and the overlay side (I7)
 
-Status 2026-12-01. **This page documents a spike, not a feature.** It answers one question for
-the planned "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can
-Chromium render a transparent page offscreen on Linux and hand the pixels to the overlay
-surface the app already has, fast enough, from a separate helper process?* Nothing here is
-user-visible; the only entry point is a developer switch.
+Status 2026-12-01. **Read "The app side (I7)" first: it is what the app does now** (config
+fields, host, pacing, hide / pause, fallback). Everything from "What was built" down to "Verdict
+on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
+"HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
+transparent page offscreen on Linux and hand the pixels to the overlay surface the app already
+has, fast enough, from a separate helper process?* Those sections use the developer switch
+`FORZA_OVERLAY_WEBTEST=1`, the class `WebLayer` and the raw wake-up byte, **all removed in I7**
+(`WebHub` and the JSON control channel replaced them); read them as history and measurements, not
+as instructions. The numbers stay valid for the helper.
 
 **Verdict: the proof holds, with caveats** (runtime size and delivery; the numbers below).
 
@@ -14,6 +18,166 @@ the profile directory and single-instance behaviour ("Profile directory"), torn 
 death ("Process-level behaviour"), the shared-memory file creation ("Architecture as built"),
 and several wrong statements in this page (corrected in place).
 
+## The app side (I7): a theme on the overlay
+
+Status 2026-12-01. With `overlay.renderer = "Html"` the overlay thread draws the picture of an
+installed theme (run by the `forza-web` helper) instead of the built-in HUD. Wayland (layer-shell)
+and X11 (XWayland) share all of it; Windows keeps compiling and has no HTML renderer.
+
+### Settings
+
+| Where | JSON | Meaning |
+|---|---|---|
+| `OverlayConfig::renderer` (`config.rs`) | `overlay.renderer`: `"Internal"` (default) or `"Html"` | Which renderer draws the HUD. `Internal` never starts a helper. |
+| `OverlayConfig::theme` | `overlay.theme`: a theme id, default `"example"` (`DEFAULT_THEME_ID`) | Which installed theme (`<app data>/themes/<id>/`). |
+| `AppConfig::theme_network` | top-level `theme_network`: array of theme ids | The themes the user allowed to use the network (D15). |
+
+Old configs load unchanged (all three have `serde(default)`; tested in
+`theme_settings_default_for_old_configs`).
+*Why `theme_network` is its own top-level key and not a field of the overlay:* `renderer` and
+`theme` are overlay settings and travel with profiles and the HUD Overlay export like the rest of
+the overlay (a profile can choose a theme). The permission to reach the network must **not**:
+importing somebody's profile or preset must not be able to let a theme talk to the internet. So it
+is in `EXPORT_EXCLUDE` (in no export group, `import_selected` drops it) and `apply_profile_file`
+saves it before a profile load and puts it back after (the same pattern as `nav.destination`).
+Tests: `theme_network_permission_is_not_in_profiles_or_presets`. The overlay thread receives the
+permission already resolved for the current theme (`HudSnapshot::user.theme_network`,
+`overlay::snapshot::UserPrefs`), so a theme cannot change it either.
+
+### Pieces
+
+| Piece | Where |
+|---|---|
+| Helper process: spawn, reader and writer threads, shm and profile creation and removal, reaping, caps on untrusted text | `src/htmltheme/host.rs`, `Host` |
+| Lifecycle: start, ready timeout, restart with backoff, fallback, pause / resume | same file, `Supervisor` (owned by the overlay thread) |
+| What the theme sees: **the one place** the inputs are gathered | `src/overlay/web.rs`, `Feed::json` |
+| Data, texture upload, fade, draw | same file, `WebHub` (+ `GlParts`) |
+| Backend glue | `wayland.rs` and `x11.rs`: `on_ping`, `web_sync`, `web_timer`, `web_event`, `maybe_render` |
+| State the UI can read | `htmltheme::ThemeState` in a `ThemeStatus` (`OverlayHandle::theme_status()`), written by the overlay thread |
+
+`ThemeState`: `Off` (renderer Internal, or no overlay), `Starting` (helper starting or waiting for a
+restart; nothing is drawn), `Running` (the helper delivered a picture), `Fallback(reason)` (the
+theme can't be used; the built-in HUD is drawn; the reason is for the user).
+
+**Gathering the inputs.** `Feed::json(snapshot, now)` builds the whole data frame: the packet and
+extras, `UserSettings` (`use_mph`, `use_fahrenheit`, `use_bar`, language and the network flag, all
+from the snapshot), the HUD state, `nav::view()` and the co-op input (`render::coop_input`, shared
+with the built-in HUD). Nothing else reads these. *Why one place:* the test mode (I8) substitutes
+fake data by replacing this one function, so a theme cannot tell the difference.
+
+### Finding the helper and the runtime
+
+`FORZA_WEB_BIN` (a file), else `forza-web` next to the app executable, else
+`../release/forza-web` (a dev checkout). The runtime (the CEF files, must contain `libcef.so`):
+`FORZA_WEB_RUNTIME`, else `<app data>/web-runtime`; it is put on the helper's `LD_LIBRARY_PATH` and
+passed as `--forza-runtime`. Chromium flags: `FORZA_WEB_FLAGS` if set, else `disable-gpu` (the
+helper then does not touch the real GPU; this is the default because the game owns it). A missing
+helper or runtime is a **fallback**, not a crash. Other variables: `FORZA_OVERLAY_DEBUG=1` also
+logs the page's `console` and `blocked` lines; `FORZA_OVERLAY_THEME_STATS=1` logs, every 5 s,
+frames and data lines per second and the min / median / p95 / max microseconds of paint to swap,
+copy, upload and swap (`=probe` also measures packet to swap: it needs a page that paints the
+packet's time, see `docs/themes/data.md` `time`).
+
+### Host lifecycle
+
+1. **Start** when the overlay wants a theme **and** a surface size exists (the first `configure`; the
+   helper needs the size). One start = a shm file `/dev/shm/forza-web-<pid>-<n>` (`create_new`,
+   `O_NOFOLLOW`, 0600), an own profile folder `<app data>/web-profile/<pid>-<n>`, the helper with
+   `--forza-theme-dir`, `--forza-page` (from `theme.json`) and `--forza-allow-network` only when the
+   permission above is set. Profile folders of apps that are gone are swept at each start (`remove_stale_profiles`).
+2. **Events** come from a reader thread (JSON lines, each line capped at 512 KiB and texts at 300
+   characters, control characters removed: the page is untrusted) through a calloop channel that
+   wakes the overlay. Every event carries the host's generation, so a late event of a dead helper is
+   ignored. A `call` from the page is answered at once with `{"ok":false,"error":"unknown call"}`
+   (the app has no calls yet).
+3. **Supervision.** No `ready` within 15 s, the helper exiting, or `renderer-terminated`: restart
+   after 1 s, then 2 s; the third failure in a row gives up (a run of 60 s of frames resets the
+   count). A `load` error or a 404 for the page gives up at once (restarting cannot help).
+   Giving up sets `Fallback(reason)` and logs **one line**: `overlay: theme "<id>" can't be used:
+   <reason>; drawing the built-in HUD instead`. The same happens for a missing helper, runtime,
+   theme or page. Changing the theme or the renderer in the config clears the failure count.
+4. **Stop** (renderer back to Internal, theme changed, app exit, drop of the host): `quit`, close
+   stdin, wait up to 3 s, then kill; reap the process; remove the profile folder and the shm name.
+   Everything is cleaned on `SIGTERM` as well; if the app is `SIGKILL`ed the helper sees EOF on
+   its stdin and exits by itself (measured, "Proof" below).
+5. **Writing** to the helper never blocks the overlay: a writer thread behind a one-slot "latest
+   `data`" and an ordered command queue (capped at 1024; commands go before data).
+
+### Pacing and order (D17), and why
+
+* **One frame per telemetry packet, never per monitor refresh.** The packet path (`on_ping`) does
+  not render. It sends the `data` line **first** (so the page can start working at once) and the
+  overlay presents when the helper's `frame` line arrives (`web_event`). The helper paints at most
+  60 times a second, so presented frames per second equal packets per second (measured 60.0 / 60.0;
+  a page that ignores data and does not animate presents nothing).
+* The existing rule stays: a new frame waits for the compositor's frame callback of the previous
+  one (`frame_pending`), swap interval 0. A frame that was not committed (torn read, nothing new)
+  does not request a callback.
+* **The fade runs on its own timer** (`ANIM_FRAME` 16 ms), not on packets, exactly as for the
+  built-in HUD, so a hide fades out while no packets arrive. `hud::anim::fade_step` gives the alpha;
+  the shader multiplies the premultiplied pixels by it, so the picture fades like the HUD does.
+* **Why data goes before the wake**: sending after rendering would add a whole helper frame (16 ms)
+  to every value. **Latency measured:** packet to presented frame **5 to 14 ms median** (two stable
+  phases, about 5 ms and about 13 ms, set by where the packet falls in the helper's own 60 Hz frame;
+  p95 under 15 ms), 1080p, the example-like probe theme, debug app build.
+
+### Hide, pause, show
+
+A hidden overlay **destroys its surface** (so Hyprland can leave direct scan-out and VRR; see
+`overlay.md`). The same two events drive the helper: surface destroyed = `pause`, surface created =
+`resume` (`WebHub::surface_hidden` / `surface_shown`). Paused, the helper process tree uses **0.0 %
+CPU** (measured); no stale frame is drawn because there is no surface.
+*Why the helper is kept alive and not quit on hide:* a start takes 0.25 to 0.5 s (cold: 3 s) and
+the game's HUD hotkey and the "no packets for a while" hide would make every show wait for it; a
+paused helper costs memory only (about 375 MB PSS in the measured tree).
+*Why the first picture after a show is held back (`SETTLE`, 50 ms):* after `resume` the helper's
+first frame is the page **as it was before the hide** (measured: values 4 s old), because it is
+painted before the page has seen any new data. The overlay therefore presents nothing until the
+first `data` line after the show is 50 ms old (the IPC hop, the page's handler and the helper's
+next 60 Hz frame), and the 160 ms fade-in hides that wait. Measured: the first frame after a show
+is painted from data 18 ms old (63 ms once), against 4025 ms without the hold. A page that does not
+react to data (a static one) shows its resume frame after the hold, which is right for it. The same
+hold applies to a freshly started helper.
+
+### Resize and GL state
+
+A surface size change sends `resize`; frames of the old size are not drawn (the slot header has the
+size) and the old picture stays until one of the new size arrives. The texture is allocated on the
+first frame and again only when the size changes (`ensure_tex`), never per frame. Before drawing,
+`GlParts::prepare` binds framebuffer 0 and sets viewport, scissor, depth, cull and the clear
+colour itself, so the egui painter's state does not matter; afterwards the built-in HUD and egui
+set their own state again (checked: the fallback after a running theme draws the HUD correctly).
+The texture is freed with the context current, before the painter (the existing drop order).
+
+### Fallback summary
+
+Theme not installed, page missing, helper or runtime missing, helper dead three times in a row, page
+did not load: the built-in HUD is drawn, `ThemeState::Fallback(reason)` is set, one log line is
+written. A helper that is merely restarting shows nothing until its first picture (never a frozen
+last frame). `FORZA_OVERLAY_TEST=1|2` (the test card) is unchanged and never starts a helper.
+
+### Proof (headless sway only, I7)
+
+Scripts were in `.tl-scratch/i7/` (not committed). All with the example theme over a solid
+`#2060c0` backdrop (`imv`), `grim` screenshots, 1920x1080, telemetry from `tools/sim.py`'s packet
+builder at 60 packets/s.
+
+| Check | Result |
+|---|---|
+| Theme drawn, transparent where the page is | backdrop exact (0 levels off) at three far points; panel region `(720,959)-(1200,1040)` is the only non-backdrop area; two screenshots 1 s apart differ inside the panel (live values). Wayland and X11. |
+| Frames per second vs packets | 60.0 presented / 60.0 data lines per s (5 s windows, 0 skipped, 0 torn) |
+| Hide / show | no packets for 2 s: surface destroyed, screenshot equals the backdrop, helper tree CPU 0.0 %; packets again: surface back, fresh values |
+| Fallback, runtime pointing nowhere / theme not installed | built-in HUD pixels drawn, 0 helpers, exactly one log line each |
+| `kill -9` of the helper | restarted (new pid) with the picture back after 0.2 s; killed 3 times in a row: fallback line, built-in HUD |
+| Output mode change while a theme runs | 1920x1080 to 1280x720 and back: panel re-laid out at each size, panel region correct |
+| renderer Internal | no helper process, no profile folder, no shm, ever |
+| App exit with `SIGTERM` | no helper, no profile folder, no shm name left. With `SIGKILL` the helper exits itself. |
+| CPU at 60 packets/s (example theme, debug app) | helper tree 13.1 % of one core (browser 6.0, renderer 5.6, zygote 1.6); app overlay thread 6.2 % |
+
+*Not tested:* a real game, a real GPU compositor session (Hyprland, GNOME), VRR, scale other than
+1, `FORZA_WEB_FLAGS` without `disable-gpu`, `SIGINT` (a background shell job ignores it, so the
+harness could not send one).
+
 ## What was built
 
 | Piece | Where | What it does |
@@ -21,7 +185,7 @@ and several wrong statements in this page (corrected in place).
 | `forza-web` | `crates/forza-web/` | Helper program. CEF (Chromium Embedded Framework, the `cef` crate 158 = Chromium 158) in windowless (offscreen) mode renders a page with a transparent background and publishes every finished frame into shared memory. |
 | Wire format | `crates/forza-web/src/proto.rs` | The shared-memory layout and the seqlock. Dependency-free; the app includes the same file by `#[path]`, so the two sides cannot drift and the app needs no `cef` dependency. |
 | Test page | `crates/forza-web/src/testpage.html` | Built into the helper. Transparent body, a solid `#00ff88` block, a half-transparent green block, an rAF frame counter and a moving bar. |
-| Overlay side | `src/overlay/web.rs` + hooks in `src/overlay/wayland.rs`, `mod.rs` | Starts the helper, polls its wake-up pipe in the overlay's calloop, uploads the newest frame into a GL texture and draws one full-surface quad on the existing layer-shell surface instead of the HUD. |
+| Overlay side | (spike) `src/overlay/web.rs` + hooks in `src/overlay/wayland.rs`, `mod.rs` | Spike version: started the helper, polled its wake-up pipe, uploaded the newest frame into a GL texture and drew one full-surface quad instead of the HUD. **Replaced in I7** by `src/htmltheme/host.rs` (helper process) and `src/overlay/web.rs` (`WebHub`: data, texture, draw); see "The app side (I7)". |
 
 The main crate does **not** depend on `cef`. `cargo build` / `cargo test` at the repo root build
 only the app (`default-members = ["."]` in the root `Cargo.toml`) and need no Chromium on the
@@ -47,30 +211,21 @@ cargo build --release -p forza-web           # needs cmake, ninja, a C++ compile
 # the app, as usual (no Chromium involved)
 cargo build
 
-# the dev switch (Wayland / layer-shell backend only)
-FORZA_OVERLAY_WEBTEST=1 [FORZA_OVERLAY_OUTPUT=DP-1] cargo run
+# an HTML theme on the overlay (config: overlay.renderer "Html", overlay.theme "<id>")
+cargo run -- --install-theme assets/themes/example      # once
 ```
 
-With the switch set, the app does not start the real HUD (same rule as `FORZA_OVERLAY_TEST`,
-`overlay::dev_test_requested`). The helper is started at the overlay's first `configure`, because
-only then is the surface size known.
+(The spike's switch `FORZA_OVERLAY_WEBTEST=1` and `FORZA_WEB_URL` were removed in I7, and
+`FORZA_OVERLAY_WEBTEST_FINISH` is now `FORZA_OVERLAY_THEME_FINISH=1`: a `glFinish` after the upload
+and after the draw, to see their true GPU cost; it changes pipelining. The other variables are in
+"The app side (I7)".)
 
-Environment variables read by the overlay thread (all developer switches):
+## Architecture as built (phase A spike; the live version is "The app side (I7)")
 
-| Variable | Meaning |
-|---|---|
-| `FORZA_OVERLAY_WEBTEST=1` | Draw the helper's frames instead of the HUD. |
-| `FORZA_WEB_BIN` | Path of the helper. Default: `forza-web` next to the app executable, then `../release/forza-web` (a dev checkout). |
-| `FORZA_WEB_RUNTIME` | Folder with the CEF runtime files. Default: the helper's own folder. The app puts it on the helper's `LD_LIBRARY_PATH` and passes it as `--forza-runtime`. |
-| `FORZA_WEB_FLAGS` | Comma-separated extra Chromium switches (`disable-gpu,foo=bar`), added after the helper's fixed ones. |
-| `FORZA_WEB_URL` | Load this URL instead of the built-in test page. |
-| `FORZA_OVERLAY_WEBTEST_FINISH=1` | `glFinish` after the upload and after the draw, to see their true GPU cost (changes pipelining; off for the latency numbers). |
-
-While running, the overlay logs one line per 600 frames:
-`overlay: webtest: 600 frames (skipped N, torn N) us min/med/p95/max: total .. | copy .. | pipe .. | cbwait .. | upload .. | draw .. | swap .. , overlay thread cpu X%`
-(`skipped` and `torn` are cumulative since start).
-
-## Architecture as built
+The shared-memory layout, the seqlock, the helper's frame production and the GL drawing below are
+still how it works. What changed in I7: the wake-up is the JSON `frame` line, not a raw byte; the
+overlay class is `WebHub`, not `WebLayer`; the app has its own reader thread instead of a calloop
+`Generic` source on the pipe; the helper is started from the config, not from a switch.
 
 ```
  app process                                          forza-web (browser process) + CEF children
@@ -615,11 +770,12 @@ the real feature still has to decide about restarting the helper or falling back
 
 Status 2026-12-01. The helper (`crates/forza-web`) has a second mode, **theme mode**, in which it
 runs a theme folder and talks to the app. The app side (plan step I7) is built from this
-section; it is the contract. **Phase A mode** (the spike: built-in test page, `FORZA_WEB_URL`,
-`FORZA_OVERLAY_WEBTEST=1`) is unchanged and is still what the app starts, because the app does
-not pass `--forza-theme-dir` yet. The mode is decided by `--forza-theme-dir` being present or not.
-*Why two modes and not one protocol:* the phase A app reads raw bytes from the helper's stdout,
-and the shipped overlay code has to keep working until I7 replaces it.
+section; it is the contract. **Phase A mode** (the spike: built-in test page, `--forza-url`, raw
+wake-up bytes) still exists in the helper but **the app no longer uses it** (I7 always passes
+`--forza-theme-dir`); it is only for running the helper by hand. The mode is decided by
+`--forza-theme-dir` being present or not.
+*Why two modes and not one protocol:* the phase A app read raw bytes from the helper's stdout,
+and the shipped overlay code had to keep working until I7 replaced it.
 
 ### Command line
 
@@ -879,7 +1035,7 @@ forza.call(name, p)    send {name, payload} to the app; Promise of the app's rep
   treated as untrusted by the browser process: it re-checks every `call` (size, name, JSON),
   rate limits it, and only forwards text.
 
-### What the app (I7) has to do
+### What the app (I7) has to do (done; the checklist, with where each point is met)
 
 1. Start `forza-web` with `--forza-theme-dir=<theme folder>`, `--forza-page=<page from
    theme.json>`, `--forza-allow-network` only for a theme that asked for network access and that
@@ -895,39 +1051,31 @@ forza.call(name, p)    send {name, payload} to the app; Promise of the app's rep
 5. Show `ready`, `loaded`, `error` (`renderer-terminated`: send `reload` or restart), `blocked`
    and `console` in the theme's problem log; handle `suppressed`.
 
-## Known gaps (spike scope, updated for I4)
+## Known gaps (updated for I7)
 
-- **Hide / show: pause and resume are tested, the overlay's own Hide / Show are not.** The helper
-  side is done and measured (see "Pause, resume, resize": 0 % CPU paused, a fresh frame 1 ms
-  after resume). `OverlayCmd::Hide` destroys the surface; the phase A web test keeps painting
-  and waking the overlay meanwhile (it draws nothing: `maybe_render` finds no surface) because
-  it never sends `pause`. I7 has to send `pause` / `resume` on hide / show. A show re-creates
-  the surface and re-uploads the existing texture, which lives in the context.
-- **Helper death.** Fixed in this version: the app reaps the helper (no zombie, no "(still
-  running)"), logs its real exit status and clears the surface instead of freezing on the last
-  frame (see "Process-level behaviour"). Still open for the real feature: restart the helper or
-  fall back to the built-in HUD, and a restart limit.
-- **No input**: the surface is click-through, the helper gets no mouse or keys. Data in
-  (telemetry to the page) is built on the helper side (see "Helper protocol"); the app does not
-  send any yet (I7).
-- **Resize**: `resize` (or the old `size W H`) makes the helper resize (`was_resized`); frames of
-  the old size are dropped until the new size arrives and `resized` is sent. QC tested live mode
-  changes in phase A (see "Proof"): every change recovered with a correct first frame about
-  0.1 s later; the helper alone measured 13 to 31 ms (I4).
-- **X11 backend and Windows**: not wired. **Read from the code, not run:** the switch's check
-  (`dev_test_requested()`, `src/overlay/mod.rs`) is true on every Linux backend, and
-  `spawn_dev_test` starts whichever backend `FORZA_OVERLAY_BACKEND` (or the automatic choice)
-  picks. The web layer lives only in `wayland.rs`, so on the X11 backend the real HUD is
-  suppressed and the **static test pattern** is shown (as for `FORZA_OVERLAY_TEST=1`), no helper
-  is started and no `FORZA_WEB_*` variable is read. (It is not "does nothing".) `web.rs` and the
-  helper's start-up are POSIX (`/dev/shm`, `libc::dup2`); the Windows port needs a named file
-  mapping behind `proto::Shm` and a pipe or event for the wake-up. The `proto.rs` layout is
-  portable as is.
-- **Multi-output**: a second helper at the same time **works**: two apps with the switch, each
-  with its own helper and profile folder, both show their page and neither opens a window (see
-  "Profile directory"; this needed the profile fix). What is not built is several helpers inside
-  one app, one per overlay surface: the overlay thread owns one `WebLayer`. The profile folder
-  naming (`<app pid>-<n>`) already allows more than one per app.
+- **Hide / show: done in I7** (surface destroyed = `pause`, created = `resume`, the first picture
+  held back; see "Hide, pause, show"). Tested on Wayland and X11 in headless sway; not on a real
+  compositor.
+- **Helper death: done in I7** (restart with backoff, three tries, then the built-in HUD; see
+  "Host lifecycle").
+- **No input**: the surface is click-through, the helper gets no mouse or keys. The app answers
+  every page `call` with "unknown call"; there are no calls yet (settings, minimap placement and
+  similar come with later steps).
+- **Resize**: done in I7 (`resize` on a surface size change); tested with a theme running by
+  switching the headless output 1920x1080 to 1280x720 and back (the panel is at the bottom centre
+  of each size, no leftover of the other).
+- **X11 backend**: done in I7 and tested in headless sway with its XWayland (picture, transparency,
+  hide). Not tested on GNOME / a real X session. **Windows**: still no HTML renderer; it only has
+  to compile (`cargo check --target x86_64-pc-windows-gnu` passes). `host.rs` and the helper's
+  start-up are POSIX (`/dev/shm`, `libc::dup2`); a Windows port needs a named file mapping behind
+  `proto::Shm` and a way to wake the overlay.
+- **Multi-output**: the overlay thread owns one `WebHub` and one helper. Two overlay surfaces with
+  one theme each are not built. The profile folder naming (`<app pid>-<n>`) already allows more than
+  one helper per app.
+- **A page that does not react to data** shows its first frame after a show / start only; it is
+  not repainted per packet (it has nothing new). Not a bug, but a theme author should know.
+- **The helper's CPU is not zero while running**: 13 % of one core for the example theme at 60
+  packets/s with `disable-gpu` (debug app); the spike measured 9.4 % for the helper alone.
 - **Scale factor / 10-bit outputs**: scale 1 only, like the HUD (`ponytail` in `wayland.rs`).
 - **VRR (280 Hz) pacing**: the web path inherits the HUD's rule (a frame per helper frame, 60 per
   second, never per monitor refresh); not tested on a VRR output here (headless sway has none).

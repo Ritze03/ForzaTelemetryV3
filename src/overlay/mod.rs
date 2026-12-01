@@ -192,6 +192,10 @@ pub struct OverlayOptions {
     pub test_pattern: bool,
     /// Co-op state, read each HUD frame for the teammate markers on M2′ (`None` = none).
     pub coop: Option<crate::coop::CoopReader>,
+    /// Where the overlay thread publishes what its HTML theme is doing (`OverlayHandle::theme_status`
+    /// hands the same handle out). One per spawn; both backends of an `Auto` spawn share it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the Windows overlay has no HTML theme
+    pub theme_status: crate::htmltheme::ThemeStatus,
 }
 
 #[cfg(target_os = "linux")]
@@ -242,6 +246,7 @@ mod linux {
         cmds: channel::Sender<OverlayCmd>,
         waker: Waker,
         slot: SnapshotSlot,
+        theme_status: crate::htmltheme::ThemeStatus,
         join: Option<JoinHandle<()>>,
         /// Set on drop; stops the dev 60 Hz pinger (`FORZA_OVERLAY_TEST=2`).
         dev_stop: Option<Arc<AtomicBool>>,
@@ -273,13 +278,14 @@ mod linux {
             let slot: SnapshotSlot = Arc::new(Mutex::new(None));
             let (ready_tx, ready_rx) = mpsc::channel();
             let thread_slot = slot.clone();
+            let theme_status = opts.theme_status.clone();
             let join = thread::Builder::new()
                 .name("overlay".into())
                 .spawn(move || body(opts, cmd_rx, ping_rx, thread_slot, ready_tx))
                 .map_err(io)?;
             // Connect + roundtrip + EGL init is tens of ms; the timeout only guards a hung compositor.
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => Ok(Self { cmds, waker: Waker(ping), slot, join: Some(join), dev_stop: None }),
+                Ok(Ok(())) => Ok(Self { cmds, waker: Waker(ping), slot, theme_status, join: Some(join), dev_stop: None }),
                 Ok(Err(reason)) => {
                     let _ = join.join();
                     Err(reason)
@@ -307,6 +313,13 @@ mod linux {
             self.slot.clone()
         }
 
+        /// What the overlay's HTML theme is doing (off, starting, running, or why it fell back to the
+        /// built-in HUD); for the UI to show.
+        #[allow(dead_code)] // read by the Theme page (plan step I12)
+        pub fn theme_status(&self) -> crate::htmltheme::ThemeStatus {
+            self.theme_status.clone()
+        }
+
         /// The thread exited on its own (connection lost or a panic).
         pub fn is_dead(&self) -> bool {
             self.join.as_ref().is_some_and(|j| j.is_finished())
@@ -328,14 +341,7 @@ mod linux {
     /// `FORZA_OVERLAY_TEST` asks for the dev test pattern ([`spawn_dev_test`]), which then
     /// owns the overlay.
     pub fn dev_test_requested() -> bool {
-        matches!(std::env::var("FORZA_OVERLAY_TEST").as_deref(), Ok("1" | "2")) || web_test_requested()
-    }
-
-    /// `FORZA_OVERLAY_WEBTEST=1`: draw the Chromium helper's frames on the overlay surface
-    /// (spike #261, `docs/features/themes.md`). Wayland backend only; owns the overlay like the
-    /// test pattern does.
-    fn web_test_requested() -> bool {
-        std::env::var("FORZA_OVERLAY_WEBTEST").is_ok_and(|v| !v.is_empty() && v != "0")
+        matches!(std::env::var("FORZA_OVERLAY_TEST").as_deref(), Ok("1" | "2"))
     }
 
     /// Dev switch (phase A):`FORZA_OVERLAY_TEST=1` shows the static test pattern on the
@@ -348,12 +354,10 @@ mod linux {
         let live = match std::env::var("FORZA_OVERLAY_TEST").as_deref() {
             Ok("1") => false,
             Ok("2") => true,
-            // The web test is woken by the helper's frames, not by a pinger.
-            _ if web_test_requested() => false,
             _ => return None,
         };
         let output = std::env::var("FORZA_OVERLAY_OUTPUT").ok().filter(|s| !s.is_empty());
-        match OverlayHandle::spawn(OverlayOptions { output, test_pattern: true, coop: None }) {
+        match OverlayHandle::spawn(OverlayOptions { output, test_pattern: true, ..Default::default() }) {
             Ok(mut handle) => {
                 handle.send(OverlayCmd::Show);
                 if live {

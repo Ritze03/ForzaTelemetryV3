@@ -10,13 +10,11 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use std::os::fd::AsRawFd;
 
 use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event};
-use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::ping::PingSource;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::{registry_queue_init, GlobalList};
 use smithay_client_toolkit::reexports::client::protocol::{wl_output::{self, WlOutput}, wl_surface::WlSurface};
@@ -29,10 +27,10 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
 
 use super::gl::{Gl, WinSurface};
-use super::pacing::next_wake;
+use super::pacing::{next_wake, ANIM_FRAME};
 use super::render::Renderer;
 use super::snapshot::{HudSnapshot, SnapshotSlot};
-use super::web::WebLayer;
+use super::web::{event_channel, Draw, WebHub};
 use super::{capability, DisabledReason, OverlayCmd, OverlayOptions};
 
 /// Layer namespace, for compositor rules (e.g. Hyprland `no_anim`).
@@ -108,23 +106,21 @@ pub(super) struct Overlay {
     frame_watchdog: Option<RegistrationToken>,
     /// A "target output not found" line was logged and nothing has changed since.
     warned_no_output: bool,
-    /// Web test (`FORZA_OVERLAY_WEBTEST`, spike #261): the helper's frames are drawn instead of
-    /// the HUD. `web_wanted` is set from the env var, `web` once the helper runs.
-    web_wanted: bool,
-    web: Option<WebLayer>,
+    /// The HTML theme (`OverlayConfig::renderer`): while the settings ask for one it is drawn
+    /// instead of the HUD. See `web.rs`.
+    web: WebHub,
 }
 
 impl Drop for Overlay {
     /// Runs on every path (shutdown, init error, panic): detach and drop the window surface
-    /// so the remaining fields drop with the context current surfaceless. The web layer's
-    /// texture is freed here too (context current, before the painter goes), then its drop
-    /// stops the helper.
+    /// so the remaining fields drop with the context current surfaceless. The theme's texture
+    /// is freed here too (context current, before the painter goes); dropping `web` then stops
+    /// the helper.
     fn drop(&mut self) {
         self.destroy_surface();
-        if let (Some(web), Some(gl)) = (self.web.as_mut(), &self.gl) {
-            web.free_gl(&gl.glow);
+        if let Some(gl) = &self.gl {
+            self.web.free_gl(&gl.glow);
         }
-        self.web = None;
     }
 }
 
@@ -198,6 +194,7 @@ fn init(
     let event_loop = EventLoop::<Overlay>::try_new().map_err(|e| err(&e))?;
     let handle = event_loop.handle();
     let qh = queue.handle();
+    let (web_tx, web_rx) = event_channel();
     let mut state = Overlay {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -224,8 +221,7 @@ fn init(
         debug: env_flag("FORZA_OVERLAY_DEBUG"),
         frame_watchdog: None,
         warned_no_output: false,
-        web_wanted: opts.test_pattern && env_flag("FORZA_OVERLAY_WEBTEST"),
-        web: None,
+        web: WebHub::new(opts.coop.clone(), opts.theme_status.clone(), web_tx),
     };
     // One roundtrip so output names are known before the first Show.
     queue.roundtrip(&mut state).map_err(|e| err(&e))?;
@@ -238,22 +234,78 @@ fn init(
             Event::Closed => s.exit = true,
         })
         .map_err(|e| err(&e.error))?;
-    // Per-packet wake-up (D17): one redraw per ping, coalesced by calloop.
+    // Per-packet wake-up (D17): one redraw per ping, coalesced by calloop. With an HTML theme the
+    // packet is handed to the helper instead and the helper's picture is drawn when it arrives.
     handle
-        .insert_source(ping, |_, _, s: &mut Overlay| {
-            s.last_ping = Some(Instant::now());
-            if let Some(t) = s.anim_timer.take() {
-                s.handle.remove(t); // packets are driving frames again
+        .insert_source(ping, |_, _, s: &mut Overlay| s.on_ping())
+        .map_err(|e| err(&e.error))?;
+    // The helper's wake-ups (a new picture, ready, gone): the reader thread's channel.
+    handle
+        .insert_source(web_rx, |ev, _, s: &mut Overlay| {
+            if let Event::Msg((gen, ev)) = ev {
+                s.web_event(gen, ev);
             }
-            s.dirty = true;
-            s.follow_snapshot();
-            s.maybe_render();
         })
         .map_err(|e| err(&e.error))?;
     Ok((event_loop, state))
 }
 
 impl Overlay {
+    /// A telemetry packet (or a visibility change) woke the overlay.
+    fn on_ping(&mut self) {
+        self.last_ping = Some(Instant::now());
+        let was_theme = self.web.draws_theme();
+        self.follow_snapshot();
+        if self.web.draws_theme() {
+            // The theme's path: the packet goes to the helper FIRST (its picture is presented when
+            // the helper reports it, a few ms later); nothing is drawn per packet. A first frame
+            // (the theme just took over) or a visibility change (the fade starts) is drawn now.
+            let visible = self.latest.as_ref().is_some_and(|s| s.visible);
+            if let Some(snap) = &self.latest {
+                self.web.on_packet(snap);
+            }
+            if !was_theme || self.web.visibility_changed(visible) {
+                self.dirty = true;
+                self.maybe_render();
+            }
+            return;
+        }
+        if let Some(t) = self.anim_timer.take() {
+            self.handle.remove(t); // packets are driving frames again
+        }
+        self.dirty = true;
+        self.maybe_render();
+    }
+
+    /// Follow the settings and the surface for the HTML theme, and keep the supervisor's timer set.
+    fn web_sync(&mut self) {
+        let size = self.live.as_ref().filter(|l| l.egl.is_some()).map(|l| l.size);
+        self.web.sync(self.latest.as_ref(), size);
+        self.web.rearm(&self.handle, Overlay::web_timer);
+    }
+
+    /// The supervisor's timer fired (ready timeout, restart backoff).
+    fn web_timer(&mut self) {
+        self.web.timer_fired();
+        let was = self.web.draws_theme();
+        self.web_sync();
+        if was != self.web.draws_theme() {
+            self.dirty = true;
+            self.maybe_render(); // gave up: the built-in HUD takes over
+        }
+    }
+
+    /// The helper reported something.
+    fn web_event(&mut self, gen: u64, ev: crate::htmltheme::host::HostEvent) {
+        let was = self.web.draws_theme();
+        let picture = self.web.on_event(gen, ev);
+        self.web.rearm(&self.handle, Overlay::web_timer);
+        if picture || was != self.web.draws_theme() || self.web.picture_lost() {
+            self.dirty = true;
+            self.maybe_render();
+        }
+    }
+
     fn command(&mut self, cmd: OverlayCmd) {
         match cmd {
             OverlayCmd::Show => {
@@ -326,13 +378,15 @@ impl Overlay {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit(); // no buffer yet: asks for the first configure
         self.live = Some(Live { egl: None, layer, output, size: [0, 0], created: Instant::now(), frames: 0 });
+        self.web.surface_shown(); // the helper paints again while the surface exists
     }
 
     /// Unmap by destroying: while an overlay-layer surface is mapped, Hyprland disables
     /// direct scanout/tearing on that output, so an invisible-but-mapped surface still costs.
     /// The EGL context and painter stay alive (surfaceless) so a re-show re-uploads nothing.
     fn destroy_surface(&mut self) {
-        if let Some(Live { egl, layer, .. }) = self.live.take() {
+        if let Some(Live { egl, layer, frames, .. }) = self.live.take() {
+            eprintln!("overlay: destroying the layer surface ({frames} frames were committed on it)");
             if let Some(gl) = &self.gl {
                 gl.release();
             }
@@ -343,6 +397,7 @@ impl Overlay {
         if let Some(t) = self.frame_watchdog.take() {
             self.handle.remove(t);
         }
+        self.web.surface_hidden(); // the helper stops painting (it stays alive)
     }
 
     /// Take the listener's latest snapshot, if the slot is free (else keep the previous one).
@@ -375,6 +430,7 @@ impl Overlay {
         } else if self.live.is_none() {
             self.visible = false;
         }
+        self.web_sync();
     }
 
     fn maybe_render(&mut self) {
@@ -386,17 +442,25 @@ impl Overlay {
         let Some(egl) = &live.egl else { return };
         let ask_callback = !self.frame_pending; // one outstanding callback at most (a probe while dead)
         let (debug, nth) = (self.debug, live.frames);
+        let theme = self.web.draws_theme();
         let result = gl.make_current(egl).map(|()| {
             let wl = live.layer.wl_surface();
-            // Web test: the helper's frame instead of the HUD; `None` = no frame yet, no swap.
-            let drew_web = self.web.as_mut().map(|w| w.draw(&gl.glow, live.size));
-            if drew_web == Some(false) {
-                return None;
+            // The HTML theme: the helper's picture instead of the HUD; `NotYet` = nothing to show,
+            // no swap and no frame callback.
+            let mut theme_anim = None;
+            if theme {
+                match self.web.draw(&gl.glow, live.size, self.latest.as_ref()) {
+                    Draw::NotYet => return None,
+                    Draw::Drew { animating } => theme_anim = Some(animating),
+                }
             }
             if ask_callback {
                 wl.frame(&self.qh, wl.clone()); // before the swap, which commits
             }
-            let animating = drew_web.is_none() && self.renderer.frame(live.size, self.latest.as_ref(), self.test_pattern);
+            let animating = match theme_anim {
+                Some(a) => a,
+                None => self.renderer.frame(live.size, self.latest.as_ref(), self.test_pattern),
+            };
             if debug && (nth < 3 || nth % 300 == 0) {
                 eprintln!("overlay: frame {nth}: {}", self.renderer.alpha_stats(live.size));
             }
@@ -407,10 +471,19 @@ impl Overlay {
             None => Ok(None),
         });
         match swapped {
-            Ok(None) => {}
+            Ok(None) => {
+                if theme && !self.test_pattern && !self.target_visible() {
+                    // Hidden before the theme had anything to show: nothing to fade out.
+                    self.visible = false;
+                    self.arm_anim_timer(None);
+                    self.destroy_surface();
+                } else if theme {
+                    self.arm_anim_timer(self.web.wake_in()); // the hold after a show ends by itself
+                }
+            }
             Ok(Some(animating)) => {
-                if let Some(web) = self.web.as_mut() {
-                    web.presented();
+                if theme {
+                    self.web.presented();
                 }
                 self.frame_pending = true;
                 self.dirty = false;
@@ -436,58 +509,12 @@ impl Overlay {
                     self.destroy_surface();
                     return;
                 }
-                let wake = next_wake(animating, self.last_ping.map(|t| t.elapsed()));
+                // The theme's fade runs on our own ~60 Hz clock: its pictures come from the helper,
+                // not from packets, so a packet must not stand in for the next fade step.
+                let wake = if theme { animating.then_some(ANIM_FRAME).or(self.web.wake_in()) } else { next_wake(animating, self.last_ping.map(|t| t.elapsed())) };
                 self.arm_anim_timer(wake);
             }
             Err(e) => self.egl_failed(&e),
-        }
-    }
-
-    /// Web test: start the helper at the first configure (the surface size is only known now),
-    /// tell it about later size changes.
-    fn web_follow_size(&mut self, size: [u32; 2], first: bool) {
-        if !self.web_wanted {
-            return;
-        }
-        if let Some(web) = self.web.as_mut() {
-            web.resize(size);
-            return;
-        }
-        if !first {
-            return;
-        }
-        match WebLayer::spawn(size) {
-            Ok((layer, pipe)) => {
-                let source = Generic::new(pipe, Interest::READ, Mode::Level);
-                let added = self.handle.insert_source(source, |_, pipe, s: &mut Overlay| {
-                    let mut buf = [0u8; 256];
-                    // SAFETY: one read into a valid buffer; level-triggered, so it cannot block.
-                    let n = unsafe { libc::read(pipe.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                    if n <= 0 {
-                        if let Some(web) = s.web.as_mut() {
-                            eprintln!("overlay: webtest: {}", web.helper_gone());
-                            // One more render: the gone layer clears the surface to transparent.
-                            s.dirty = true;
-                            s.maybe_render();
-                        }
-                        return Ok(PostAction::Remove);
-                    }
-                    if let Some(web) = s.web.as_mut() {
-                        web.on_notify();
-                    }
-                    s.dirty = true;
-                    s.maybe_render();
-                    Ok(PostAction::Continue)
-                });
-                match added {
-                    Ok(_) => self.web = Some(layer),
-                    Err(e) => eprintln!("overlay: webtest: couldn't poll the helper pipe: {}", e.error),
-                }
-            }
-            Err(e) => {
-                eprintln!("overlay: webtest: not started: {e}");
-                self.web_wanted = false;
-            }
         }
     }
 
@@ -615,7 +642,6 @@ impl LayerShellHandler for Overlay {
             return;
         }
         live.size = [w, h];
-        let created = live.egl.is_none();
         match &live.egl {
             Some(egl) => gl.resize(egl, w, h),
             None => match gl.create_surface(layer.wl_surface(), w, h) {
@@ -626,7 +652,7 @@ impl LayerShellHandler for Overlay {
                 Err(e) => return self.egl_failed(&e),
             },
         }
-        self.web_follow_size([w, h], created);
+        self.web_sync(); // the surface has a size now: a theme's helper may start, or resize
         self.dirty = true;
         self.maybe_render();
     }

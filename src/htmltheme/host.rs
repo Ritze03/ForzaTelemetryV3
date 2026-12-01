@@ -1,0 +1,842 @@
+//! The helper process of an HTML theme, as the app sees it (plan step I7; Linux only for now).
+//!
+//! Two layers, both owned by the overlay thread:
+//!
+//! * [`Host`] is **one** `forza-web` process: its shared-memory file, its Chromium profile
+//!   folder, a reader thread for the helper's stdout and a writer thread for its stdin. Dropping
+//!   it stops the helper, reaps it and removes the file and the folder.
+//! * [`Supervisor`] decides *which* theme runs, starts and restarts the host with a backoff,
+//!   gives up for the session after repeated failures, and keeps the [`ThemeState`] the UI reads.
+//!
+//! Nothing in here touches GL or the Wayland/X11 surface: the overlay glue (`overlay/web.rs`)
+//! calls in, and gets woken through a calloop channel when the helper says something.
+//! The protocol is in `docs/features/themes.md`, "Helper protocol".
+//!
+//! **Everything the helper sends is untrusted text** (the page behind it is someone else's
+//! JavaScript): lines are capped before they are parsed, texts are capped and stripped of control
+//! characters before they are logged or shown, and nothing from a line is ever used as a path or a
+//! command.
+
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+
+use super::{Theme, ThemeState, ThemeStatus};
+
+/// The shared-memory wire format, included from the helper's crate by path so the app needs no
+/// `cef` dependency and the two sides cannot drift.
+#[path = "../../crates/forza-web/src/proto.rs"]
+#[allow(dead_code)]
+pub mod proto;
+
+/// How long a started helper may take to say `ready` (a cold start of the 1.4 GB runtime took 3 s
+/// once). Past it the start counts as failed.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Starts in a row that may fail before the theme is given up for the session.
+pub const MAX_ATTEMPTS: u8 = 3;
+/// A helper that delivered frames for this long before it failed starts the count over: a crash
+/// after hours is not "3 crashes in a row".
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// Longest helper line that is parsed (a page call is at most 256 KiB, the helper enforces it).
+const MAX_LINE: usize = 512 * 1024;
+/// Longest text taken from a helper message into a log line or a reason.
+const MAX_TEXT: usize = 300;
+/// Queued commands (everything but data) waiting for the writer thread. A theme cannot make it
+/// grow: its calls are rate limited by the helper, and each costs one reply here.
+const MAX_QUEUED_CMDS: usize = 1024;
+/// Page problems (`not-found`, `call`, `command` errors) logged per helper, then counted only.
+const MAX_LOGGED_ERRORS: u32 = 20;
+
+/// What the helper said that the overlay thread must act on. Everything else (`console`,
+/// `blocked`, `resized`, ...) is handled on the reader thread.
+#[derive(Debug, PartialEq)]
+pub enum HostEvent {
+    Ready,
+    /// A new picture is in the shared memory. Coalesced: at most one is queued at a time.
+    Frame,
+    /// A page finished loading; `status` is the main document's HTTP-like status.
+    Loaded(i64),
+    Error { kind: String, msg: String },
+    /// The helper's stdout closed: it is gone (or going).
+    Eof,
+}
+
+/// Events carry the generation of the host that produced them, so what a stopped host's reader
+/// still sends is recognised and dropped.
+pub type EventTx = Sender<(u64, HostEvent)>;
+
+// ---- resolving the files -----------------------------------------------------------------------
+
+/// The helper binary: `FORZA_WEB_BIN`, else `forza-web` next to the app's executable, else
+/// `../release/forza-web` (a dev checkout builds the app in debug and the helper in release).
+pub fn find_helper() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("FORZA_WEB_BIN").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return if p.is_file() { Ok(p) } else { Err(format!("FORZA_WEB_BIN={} does not exist", p.display())) };
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = exe.parent().ok_or("no exe dir")?;
+    [dir.join("forza-web"), dir.join("../release/forza-web")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("the forza-web helper was not found next to {}", exe.display()))
+}
+
+/// The Chromium runtime folder: `FORZA_WEB_RUNTIME` (exactly that folder, no further search, so a
+/// wrong path is an error and not a silent other runtime), else `<app data>/web-runtime`, where the
+/// download of a later step puts it. It must hold `libcef.so`.
+pub fn find_runtime() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("FORZA_WEB_RUNTIME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::app_data_dir().join("web-runtime"));
+    if dir.join("libcef.so").is_file() {
+        Ok(dir)
+    } else {
+        Err(format!("the Chromium runtime is missing (no libcef.so in {})", dir.display()))
+    }
+}
+
+/// Extra Chromium switches for every helper process: `FORZA_WEB_FLAGS` if set (even empty), else
+/// `disable-gpu`. *Why the default:* it halves the helper's CPU and keeps it off the GPU the game
+/// is using (measured in the spike, "Flags and settings the helper ends up with").
+fn chromium_flags() -> String {
+    std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string())
+}
+
+/// Second part of a profile folder / shm name (`<app pid>-<n>`): one per helper this process starts.
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Parent of the helpers' profile folders (on disk on purpose: /tmp and /dev/shm are RAM).
+fn profile_root() -> PathBuf {
+    crate::config::app_data_dir().join("web-profile")
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists. EPERM = it exists, but is not ours.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// Remove `web-profile/<pid>-<n>` folders of apps that are gone (a SIGKILLed app cannot clean up
+/// after itself, and the helper's own cleanup only runs on a clean exit). A reused pid keeps its
+/// stale folder until that process ends; that costs disk space only.
+fn remove_stale_profiles() {
+    let Ok(dir) = std::fs::read_dir(profile_root()) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.split_once('-')).and_then(|(pid, _)| pid.parse::<i32>().ok());
+        if let Some(pid) = pid.filter(|&p| p > 0 && !pid_alive(p)) {
+            eprintln!("overlay: theme: removing the profile folder {} of the dead process {pid}", entry.path().display());
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// ---- text from the helper ------------------------------------------------------------------------
+
+/// A helper text made safe to log or show: control characters become `?`, cut to [`MAX_TEXT`] chars.
+fn clean(s: &str) -> String {
+    s.chars().take(MAX_TEXT).map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// Read one `\n`-terminated line into `buf` (without the newline), keeping at most `max` bytes.
+/// `Ok(None)` = end of stream; `Ok(Some(false))` = the line was longer than `max` and is dropped
+/// (the rest of it is consumed, so the next call starts on the next line).
+fn read_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>, max: usize) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut overflow = false;
+    let mut any = false;
+    loop {
+        let avail = match r.fill_buf() {
+            Ok(a) => a,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            return Ok(if any { Some(!overflow) } else { None });
+        }
+        any = true;
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (avail.len(), false),
+        };
+        if !overflow {
+            if buf.len() + take > max {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&avail[..take]);
+            }
+        }
+        r.consume(take + usize::from(done));
+        if done {
+            return Ok(Some(!overflow));
+        }
+    }
+}
+
+// ---- the writer side ---------------------------------------------------------------------------
+
+/// Everything bound for the helper's stdin. Commands are queued in order; `data` is a single slot
+/// where a newer frame replaces an older one the writer has not sent yet (the helper keeps only
+/// the newest anyway). Nothing here blocks: the overlay thread only ever locks it for a push.
+#[derive(Default)]
+struct Outbox {
+    q: Mutex<OutQ>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct OutQ {
+    cmds: VecDeque<String>,
+    data: Option<String>,
+    closed: bool,
+}
+
+impl Outbox {
+    fn cmd(&self, line: String) {
+        if let Ok(mut q) = self.q.lock() {
+            if q.cmds.len() < MAX_QUEUED_CMDS {
+                q.cmds.push_back(line);
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn data(&self, line: String) {
+        if let Ok(mut q) = self.q.lock() {
+            q.data = Some(line);
+        }
+        self.cv.notify_one();
+    }
+
+    /// No more input: the writer sends what is queued, then closes the helper's stdin.
+    fn close(&self) {
+        if let Ok(mut q) = self.q.lock() {
+            q.closed = true;
+        }
+        self.cv.notify_one();
+    }
+}
+
+/// The writer thread: commands first (in order), then the newest data. A blocked `write` (a helper
+/// that stopped reading) only blocks this thread; stopping the host kills the helper, which breaks
+/// the pipe and ends the thread.
+fn writer(mut stdin: ChildStdin, out: Arc<Outbox>) {
+    loop {
+        let (cmds, data, closed) = {
+            let Ok(mut q) = out.q.lock() else { return };
+            while q.cmds.is_empty() && q.data.is_none() && !q.closed {
+                q = match out.cv.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return,
+                };
+            }
+            (std::mem::take(&mut q.cmds), q.data.take(), q.closed)
+        };
+        // Commands before data: a `resume` queued before a frame reaches the helper before it,
+        // and a `pause` queued after a frame is not undone by that frame (the helper drops data
+        // while paused anyway).
+        let mut ok = true;
+        for line in cmds.iter().map(String::as_str).chain(data.as_deref()) {
+            ok &= stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).is_ok();
+        }
+        if !ok || stdin.flush().is_err() || closed {
+            return; // dropping `stdin` is the EOF the helper takes as "quit"
+        }
+    }
+}
+
+// ---- one helper process ------------------------------------------------------------------------
+
+/// Counts for one helper's page problems, shared with its reader thread.
+struct Shared {
+    /// A `Frame` event is queued and the overlay has not looked at it yet (coalescing).
+    frame_queued: AtomicBool,
+}
+
+/// One running `forza-web`. See the module doc.
+pub struct Host {
+    child: Child,
+    shm_path: PathBuf,
+    profile: PathBuf,
+    _map: memmap2::MmapMut,
+    pub shm: proto::Shm,
+    out: Arc<Outbox>,
+    shared: Arc<Shared>,
+    started: Instant,
+    /// The size the helper was last told (the surface's).
+    size: [u32; 2],
+    paused: bool,
+    exited: bool,
+}
+
+impl Host {
+    /// Start the helper for `theme` with a view of `size` px. Fast (a spawn); the helper's own start
+    /// is announced later by [`HostEvent::Ready`] on `tx`.
+    pub fn start(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx) -> Result<Self, String> {
+        let helper = find_helper()?;
+        let runtime = find_runtime()?;
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let shm_path = PathBuf::from(format!("/dev/shm/forza-web-{}-{n}", std::process::id()));
+        // `create_new` (O_EXCL) + O_NOFOLLOW: the name is predictable and /dev/shm is a
+        // world-writable sticky directory, so never open something somebody else put there. A
+        // leftover of ours (an app with the same pid that was SIGKILLed before the helper
+        // unlinked it) is removed once and the creation retried.
+        let open_new = || OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&shm_path);
+        let file = match open_new() {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&shm_path);
+                open_new()
+            }
+            r => r,
+        }
+        .map_err(|e| format!("shared memory {}: {e}", shm_path.display()))?;
+        let profile = profile_root().join(format!("{}-{n}", std::process::id()));
+        let cleanup = |e: String| {
+            let _ = std::fs::remove_file(&shm_path);
+            let _ = std::fs::remove_dir_all(&profile);
+            e
+        };
+        remove_stale_profiles();
+        std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("profile folder {}: {e}", profile.display())))?;
+        file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("shared memory size: {e}")))?;
+        // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
+        let mut map = unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }.map_err(|e| cleanup(format!("mmap: {e}")))?;
+        // SAFETY: `map` lives as long as `shm` (both are fields of the host; the map is never moved out).
+        let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
+
+        let mut cmd = Command::new(&helper);
+        cmd.arg(format!("--forza-shm={}", shm_path.display()))
+            .arg(format!("--forza-size={}x{}", size[0], size[1]))
+            .arg(format!("--forza-profile={}", profile.display()))
+            .arg(format!("--forza-runtime={}", runtime.display()))
+            .arg(format!("--forza-chromium-flags={}", chromium_flags()))
+            .arg(format!("--forza-theme-dir={}", theme.dir.display()))
+            .arg(format!("--forza-page={}", theme.manifest.pages.overlay))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if allow_network {
+            cmd.arg("--forza-allow-network");
+        }
+        // libcef.so is linked at build time, so the loader must find it: the runtime folder first.
+        let mut ld = runtime.clone().into_os_string();
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
+            ld.push(":");
+            ld.push(old);
+        }
+        cmd.env("LD_LIBRARY_PATH", ld);
+        let mut child = cmd.spawn().map_err(|e| cleanup(format!("starting {}: {e}", helper.display())))?;
+        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(cleanup("no helper pipes".into()));
+        };
+        eprintln!(
+            "overlay: theme \"{}\": helper pid {} started for {}x{}{}, runtime {}",
+            theme.manifest.id,
+            child.id(),
+            size[0],
+            size[1],
+            if allow_network { ", network allowed" } else { "" },
+            runtime.display()
+        );
+        let out = Arc::new(Outbox::default());
+        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false) });
+        let (o, s) = (out.clone(), shared.clone());
+        // Detached on purpose: both end by themselves once the helper is gone (EOF / broken pipe /
+        // the closed flag), and a joined reader could wait on a pipe some Chromium child still holds.
+        let spawned = std::thread::Builder::new()
+            .name("theme-read".into())
+            .spawn(move || reader(stdout, gen, tx, o, s))
+            .and_then(|_| {
+                let o = out.clone();
+                std::thread::Builder::new().name("theme-write".into()).spawn(move || writer(stdin, o))
+            });
+        if let Err(e) = spawned {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(cleanup(format!("helper threads: {e}")));
+        }
+        Ok(Self {
+            child,
+            shm_path,
+            profile,
+            _map: map,
+            shm,
+            out,
+            shared,
+            started: Instant::now(),
+            size,
+            paused: false,
+            exited: false,
+        })
+    }
+
+    /// Latest-wins: the newest `data` line replaces one the writer has not sent yet. `json` is the
+    /// serialised theme frame. Never blocks.
+    pub fn send_data(&self, json: &str) {
+        self.out.data(format!("{{\"t\":\"data\",\"d\":{json}}}"));
+    }
+
+    pub fn resize(&mut self, size: [u32; 2]) {
+        if size != self.size && size[0] > 0 && size[1] > 0 {
+            self.size = size;
+            self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{}}}", size[0], size[1]));
+        }
+    }
+
+    /// The overlay is hidden: the helper stops painting (measured: 0.00 % CPU for its whole tree).
+    pub fn pause(&mut self) {
+        if !self.paused {
+            self.paused = true;
+            self.out.cmd(r#"{"t":"pause"}"#.into());
+        }
+    }
+
+    /// The overlay is shown again: the helper paints a fresh frame at once.
+    pub fn resume(&mut self) {
+        if self.paused {
+            self.paused = false;
+            self.out.cmd(r#"{"t":"resume"}"#.into());
+        }
+    }
+
+    /// The helper has exited or its stdout closed. Wait (at most 0.5 s: the overlay thread must not
+    /// stall) for the exit status, and kill a helper that closed its pipe but lives on.
+    fn reap(&mut self) -> String {
+        self.exited = true;
+        let end = Instant::now() + Duration::from_millis(500);
+        let mut status = self.child.try_wait();
+        while matches!(status, Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            status = self.child.try_wait();
+        }
+        match status {
+            Ok(Some(s)) => s.to_string(),
+            _ => {
+                let _ = self.child.kill();
+                match self.child.wait() {
+                    Ok(s) => format!("still running 0.5 s after its pipe closed, killed: {s}"),
+                    Err(e) => format!("could not reap it: {e}"),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    /// Stop the helper: `quit`, then its stdin closes; one that does not exit within 3 s is killed.
+    /// Always reaped (no zombie); the shared file and the profile folder go.
+    fn drop(&mut self) {
+        if !self.exited {
+            self.out.cmd(r#"{"t":"quit"}"#.into());
+            self.out.close();
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if matches!(self.child.try_wait(), Ok(None)) {
+                eprintln!("overlay: theme helper did not exit in 3 s, killing it");
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        } else {
+            self.out.close();
+        }
+        let _ = std::fs::remove_file(&self.shm_path);
+        // The helper removes its profile folder itself on a clean exit; a killed one cannot.
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// `FORZA_OVERLAY_DEBUG=1` (the overlay's existing developer switch): also log what a page prints
+/// to its console and what the helper blocked. Both are the page's text: capped and cleaned first.
+fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FORZA_OVERLAY_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The reader thread: one JSON line at a time from the helper's stdout. Page calls are answered
+/// here (nothing consumes them yet: settings and the minimap are later steps), `console` and
+/// `blocked` are logged, the rest becomes a [`HostEvent`] for the overlay thread.
+fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: Arc<Shared>) {
+    let mut r = BufReader::with_capacity(64 * 1024, stdout);
+    let mut buf = Vec::new();
+    let mut page_errors = 0u32;
+    let send = |ev: HostEvent| tx.send((gen, ev)).is_ok();
+    loop {
+        match read_capped(&mut r, &mut buf, MAX_LINE) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                eprintln!("overlay: theme: dropped a helper line longer than {MAX_LINE} bytes");
+                continue;
+            }
+            Ok(None) | Err(_) => {
+                let _ = send(HostEvent::Eof);
+                return;
+            }
+        }
+        let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
+        let text = |k: &str| m.get(k).and_then(|v| v.as_str()).map(clean).unwrap_or_default();
+        let ev = match m.get("t").and_then(|v| v.as_str()) {
+            Some("ready") => HostEvent::Ready,
+            Some("frame") => {
+                if shared.frame_queued.swap(true, Ordering::AcqRel) {
+                    continue; // one is already waiting for the overlay thread
+                }
+                HostEvent::Frame
+            }
+            Some("loaded") => HostEvent::Loaded(m.get("status").and_then(|v| v.as_i64()).unwrap_or(0)),
+            Some("error") => {
+                let (kind, msg) = (text("kind"), text("msg"));
+                if matches!(kind.as_str(), "renderer-terminated" | "load") {
+                    HostEvent::Error { kind, msg }
+                } else {
+                    // `command` / `call` / `not-found`: a page or helper problem that does not stop it.
+                    page_errors += 1;
+                    if page_errors <= MAX_LOGGED_ERRORS {
+                        eprintln!("overlay: theme: helper reports {kind}: {msg}");
+                    }
+                    continue;
+                }
+            }
+            Some("call") => {
+                // Nothing in the app answers page calls yet: say so, so the page's promise does not
+                // hang until its 30 s timeout. `id` is the only thing taken from the line.
+                if let Some(id) = m.get("id").and_then(|v| v.as_u64()) {
+                    out.cmd(format!("{{\"t\":\"reply\",\"id\":{id},\"ok\":false,\"error\":\"unknown call\"}}"));
+                }
+                continue;
+            }
+            Some(kind @ ("console" | "blocked")) => {
+                if debug_on() {
+                    let what = if kind == "console" { text("msg") } else { format!("{} ({})", text("url"), text("why")) };
+                    eprintln!("overlay: theme {kind}: {what}");
+                }
+                continue;
+            }
+            _ => continue, // resized, paused, resumed, suppressed: nothing to do
+        };
+        if !send(ev) {
+            return; // the overlay is gone
+        }
+    }
+}
+
+// ---- which theme runs, restarts, giving up -------------------------------------------------------
+
+/// What the overlay wants running: the theme and whether the user allowed it the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Want {
+    pub theme: String,
+    pub allow_network: bool,
+}
+
+/// Owns the [`Host`] of the chosen theme and the rules around it. Called by the overlay glue
+/// (`overlay/web.rs`); see the module doc.
+pub struct Supervisor {
+    status: ThemeStatus,
+    tx: EventTx,
+    want: Option<Want>,
+    host: Option<Host>,
+    gen: u64,
+    /// Failed starts in a row (reset by a healthy run or a different `want`).
+    failures: u8,
+    /// Set = this `want` is given up for the session; the string is the reason (also in the status).
+    gave_up: Option<String>,
+    retry_at: Option<Instant>,
+    ready: bool,
+    got_frame: bool,
+    first_frame_at: Option<Instant>,
+    /// The surface exists (shown); false = the helper should be paused.
+    shown: bool,
+}
+
+impl Supervisor {
+    pub fn new(status: ThemeStatus, tx: EventTx) -> Self {
+        Self {
+            status,
+            tx,
+            want: None,
+            host: None,
+            gen: 0,
+            failures: 0,
+            gave_up: None,
+            retry_at: None,
+            ready: false,
+            got_frame: false,
+            first_frame_at: None,
+            shown: false,
+        }
+    }
+
+    fn set(&self, s: ThemeState) {
+        if let Ok(mut g) = self.status.lock() {
+            if *g != s {
+                *g = s;
+            }
+        }
+    }
+
+    /// The overlay should draw the theme (or nothing while it starts): a theme is wanted and it
+    /// was not given up. False = the built-in HUD draws (Internal, or the fallback).
+    pub fn draws_theme(&self) -> bool {
+        self.want.is_some() && self.gave_up.is_none()
+    }
+
+    /// Follow the settings, once per wake. `want` = what the settings ask for (`None` = Internal);
+    /// `size` = the surface size when there is one (a helper starts only with a surface, because its
+    /// view must have the surface's size from its first frame).
+    pub fn sync(&mut self, want: Option<Want>, size: Option<[u32; 2]>) {
+        if self.want != want {
+            self.stop_host();
+            self.want = want;
+            self.failures = 0;
+            self.gave_up = None;
+            self.retry_at = None;
+            self.set(if self.want.is_some() { ThemeState::Starting } else { ThemeState::Off });
+        }
+        if self.host.is_none() && self.gave_up.is_none() && self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            if let (Some(w), Some(size)) = (self.want.clone(), size) {
+                self.retry_at = None;
+                self.start(&w, size);
+            }
+        }
+        if let (Some(h), Some(size)) = (self.host.as_mut(), size) {
+            h.resize(size);
+        }
+    }
+
+    fn start(&mut self, w: &Want, size: [u32; 2]) {
+        let theme = match super::load(&w.theme) {
+            Ok(t) if t.overlay_path().is_file() => t,
+            Ok(t) => return self.give_up(format!("the theme's page {} does not exist", t.manifest.pages.overlay)),
+            Err(e) => return self.give_up(e.to_string()),
+        };
+        self.gen += 1;
+        match Host::start(self.gen, &theme, w.allow_network, size, self.tx.clone()) {
+            Ok(mut h) => {
+                if !self.shown {
+                    h.pause();
+                }
+                self.host = Some(h);
+                self.ready = false;
+                self.got_frame = false;
+                self.first_frame_at = None;
+                self.set(ThemeState::Starting);
+            }
+            // Missing binary / runtime, no shared memory ...: restarting changes nothing.
+            Err(e) => self.give_up(e),
+        }
+    }
+
+    fn give_up(&mut self, reason: String) {
+        self.stop_host();
+        let id = self.want.as_ref().map_or("?", |w| w.theme.as_str());
+        eprintln!("overlay: theme \"{id}\" can't be used: {reason}; drawing the built-in HUD instead");
+        self.set(ThemeState::Fallback(reason.clone()));
+        self.gave_up = Some(reason);
+    }
+
+    /// The running host failed: restart it after a backoff, or give up after [`MAX_ATTEMPTS`] in a row.
+    fn fail(&mut self, reason: String) {
+        let healthy = self.first_frame_at.is_some_and(|t| t.elapsed() >= HEALTHY_AFTER);
+        self.stop_host();
+        self.failures = if healthy { 1 } else { self.failures + 1 };
+        if self.failures >= MAX_ATTEMPTS {
+            return self.give_up(format!("{reason} ({} starts in a row failed)", self.failures));
+        }
+        let wait = Duration::from_secs(u64::from(self.failures)); // 1 s, then 2 s
+        eprintln!("overlay: theme helper failed ({reason}); starting it again in {} s", wait.as_secs());
+        self.retry_at = Some(Instant::now() + wait);
+        self.set(ThemeState::Starting);
+    }
+
+    fn stop_host(&mut self) {
+        self.host = None; // Drop: quit, reap, remove the shared file and the profile folder
+        self.ready = false;
+        self.got_frame = false;
+    }
+
+    /// Something happened on the helper. Returns true when a new picture is there to draw.
+    pub fn on_event(&mut self, gen: u64, ev: HostEvent) -> bool {
+        if gen != self.gen || self.host.is_none() {
+            return false; // a host that was stopped or replaced
+        }
+        match ev {
+            HostEvent::Ready => self.ready = true,
+            HostEvent::Frame => {
+                if let Some(h) = &self.host {
+                    h.shared.frame_queued.store(false, Ordering::Release);
+                }
+                if !self.got_frame {
+                    self.got_frame = true;
+                    self.first_frame_at = Some(Instant::now());
+                    self.set(ThemeState::Running);
+                    if let Some(h) = &self.host {
+                        eprintln!("overlay: theme helper: first frame {} ms after the start", h.started.elapsed().as_millis());
+                    }
+                }
+                return true;
+            }
+            HostEvent::Loaded(status) if status >= 400 => {
+                self.give_up(format!("the theme's page did not load (status {status})"));
+            }
+            HostEvent::Loaded(_) => {}
+            HostEvent::Error { kind, msg } if kind == "load" => self.give_up(format!("the theme's page did not load: {msg}")),
+            HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
+            HostEvent::Eof => {
+                let status = self.host.as_mut().map_or_else(String::new, Host::reap);
+                self.fail(format!("the helper stopped ({status})"));
+            }
+        }
+        false
+    }
+
+    /// Time-based checks. Call when the deadline from the previous call has passed (or on any wake);
+    /// returns when the next check is due, `None` = nothing is waiting.
+    pub fn tick(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        if let Some(h) = &self.host {
+            if !self.ready {
+                let left = READY_TIMEOUT.saturating_sub(h.started.elapsed());
+                if left.is_zero() {
+                    self.fail(format!("no \"ready\" from the helper within {} s", READY_TIMEOUT.as_secs()));
+                } else {
+                    return Some(left);
+                }
+            }
+        }
+        match self.retry_at {
+            Some(t) if self.host.is_none() && self.gave_up.is_none() => Some(t.saturating_duration_since(now)),
+            _ => None,
+        }
+    }
+
+    /// The surface exists: the helper paints again. Returns the newest frame number, so the caller
+    /// can wait for one that is newer ("no stale picture after a show").
+    pub fn surface_shown(&mut self) -> u64 {
+        self.shown = true;
+        match self.host.as_mut() {
+            Some(h) => {
+                h.resume();
+                h.shm.latest().map_or(0, |m| m.frame)
+            }
+            None => 0,
+        }
+    }
+
+    /// The surface is gone: the helper stops painting (it stays alive: its start costs seconds).
+    pub fn surface_hidden(&mut self) {
+        self.shown = false;
+        if let Some(h) = self.host.as_mut() {
+            h.pause();
+        }
+    }
+
+    /// Which host is running (starts at 1, counts up per start): the drawing code resets its
+    /// frame bookkeeping when it changes, because a new helper's frame numbers start over.
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    /// The helper's shared memory for the drawing code, while there is a host.
+    pub fn shm(&self) -> Option<&proto::Shm> {
+        self.host.as_ref().map(|h| &h.shm)
+    }
+
+    pub fn send_data(&self, json: &str) {
+        if let Some(h) = &self.host {
+            h.send_data(json);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_capped_splits_lines_and_drops_long_ones() {
+        let mut r = Cursor::new(b"abc\n0123456789ABCDEF\nlast".to_vec());
+        let mut buf = Vec::new();
+        assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), Some(true));
+        assert_eq!(buf, b"abc");
+        // longer than the cap: dropped, and the next call is on the next line
+        assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), Some(false));
+        // a final line without newline still counts
+        assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), Some(true));
+        assert_eq!(buf, b"last");
+        assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), None);
+    }
+
+    #[test]
+    fn clean_strips_control_characters_and_caps() {
+        assert_eq!(clean("a\u{1b}[31mb\nc"), "a?[31mb?c");
+        assert_eq!(clean(&"x".repeat(1000)).len(), MAX_TEXT);
+    }
+
+    #[test]
+    fn outbox_data_is_latest_wins_and_commands_keep_order() {
+        let o = Outbox::default();
+        o.data("1".into());
+        o.cmd("a".into());
+        o.data("2".into());
+        o.cmd("b".into());
+        let q = o.q.lock().unwrap();
+        assert_eq!(q.cmds, ["a", "b"]);
+        assert_eq!(q.data.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn outbox_commands_are_capped() {
+        let o = Outbox::default();
+        for i in 0..MAX_QUEUED_CMDS + 10 {
+            o.cmd(i.to_string());
+        }
+        assert_eq!(o.q.lock().unwrap().cmds.len(), MAX_QUEUED_CMDS);
+    }
+
+    fn sup() -> (Supervisor, ThemeStatus) {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let st = ThemeStatus::default();
+        (Supervisor::new(st.clone(), tx), st)
+    }
+
+    fn state(st: &ThemeStatus) -> ThemeState {
+        st.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn missing_theme_falls_back_with_a_reason_and_internal_is_off() {
+        let (mut s, st) = sup();
+        s.sync(None, Some([100, 100]));
+        assert_eq!(state(&st), ThemeState::Off);
+        assert!(!s.draws_theme());
+        // A theme id that is not installed: given up at once (no restart helps), built-in HUD draws.
+        s.sync(Some(Want { theme: "no-such-theme-for-the-test".into(), allow_network: false }), Some([100, 100]));
+        assert!(matches!(state(&st), ThemeState::Fallback(r) if r.contains("no-such-theme-for-the-test")));
+        assert!(!s.draws_theme());
+        // Back to Internal: reset.
+        s.sync(None, Some([100, 100]));
+        assert_eq!(state(&st), ThemeState::Off);
+    }
+
+    #[test]
+    fn starts_wait_for_a_surface() {
+        let (mut s, st) = sup();
+        s.sync(Some(Want { theme: "no-such-theme-for-the-test".into(), allow_network: false }), None);
+        assert_eq!(state(&st), ThemeState::Starting);
+        assert!(s.draws_theme()); // wanted, not given up: the overlay draws nothing yet, not the built-in HUD
+    }
+}

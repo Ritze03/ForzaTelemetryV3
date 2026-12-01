@@ -376,6 +376,7 @@ impl HudTracker {
             events: self.events,
             cfg: cfg.clone(),
             use_mph: app.use_mph,
+            user: crate::overlay::snapshot::UserPrefs::of(app, cfg),
             // "Active" = the user's DSG switch (G hotkey). Not `DsgListener::engaged`: that
             // lives on the worker and only means "has seen the first manual upshift", which the
             // user can't see; the switch is what they toggle and expect confirmed. In a race

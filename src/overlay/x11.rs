@@ -32,8 +32,9 @@ use x11rb::xcb_ffi::XCBConnection;
 
 use super::gl::{Gl, WinSurface};
 use super::render::Renderer;
-use super::pacing::next_wake;
+use super::pacing::{next_wake, ANIM_FRAME};
 use super::snapshot::{HudSnapshot, SnapshotSlot};
+use super::web::{event_channel, Draw, WebHub};
 use super::{capability_x11, DisabledReason, OverlayCmd, OverlayOptions};
 
 /// `WM_NAME`, so `xwininfo -tree` shows which window is ours.
@@ -88,11 +89,17 @@ struct Overlay {
     anim_timer: Option<RegistrationToken>,
     egl_failures: u8,
     exit: bool,
+    /// The HTML theme (`OverlayConfig::renderer`): drawn instead of the HUD while the settings ask
+    /// for one. Shared with `wayland.rs`; see `web.rs`.
+    web: WebHub,
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.destroy_window();
+        if let Some(gl) = &self.gl {
+            self.web.free_gl(&gl.glow); // context current, before the painter goes
+        }
         let _ = self.conn.free_colormap(self.colormap);
         let _ = self.conn.flush();
     }
@@ -170,6 +177,7 @@ fn init(
 
     let event_loop = EventLoop::<Overlay>::try_new().map_err(x11_err)?;
     let handle = event_loop.handle();
+    let (web_tx, web_rx) = event_channel();
     let mut state = Overlay {
         conn: conn.clone(),
         root,
@@ -191,6 +199,7 @@ fn init(
         anim_timer: None,
         egl_failures: 0,
         exit: false,
+        web: WebHub::new(opts.coop.clone(), opts.theme_status.clone(), web_tx),
     };
     state.refresh_monitors();
 
@@ -208,15 +217,12 @@ fn init(
             ChanEvent::Closed => s.exit = true,
         })
         .map_err(|e| x11_err(e.error))?;
+    handle.insert_source(ping, |_, _, s: &mut Overlay| s.on_ping()).map_err(|e| x11_err(e.error))?;
     handle
-        .insert_source(ping, |_, _, s: &mut Overlay| {
-            s.last_ping = Some(Instant::now());
-            if let Some(t) = s.anim_timer.take() {
-                s.handle.remove(t);
+        .insert_source(web_rx, |ev, _, s: &mut Overlay| {
+            if let ChanEvent::Msg((gen, ev)) = ev {
+                s.web_event(gen, ev);
             }
-            s.dirty = true;
-            s.follow_snapshot();
-            s.maybe_render();
         })
         .map_err(|e| x11_err(e.error))?;
     conn.flush().map_err(x11_err)?;
@@ -259,6 +265,56 @@ fn egl(conn: &Arc<XCBConnection>, screen: usize) -> Result<Gl, String> {
 }
 
 impl Overlay {
+    /// A telemetry packet (or a visibility change) woke the overlay; see `wayland.rs`.
+    fn on_ping(&mut self) {
+        self.last_ping = Some(Instant::now());
+        let was_theme = self.web.draws_theme();
+        self.follow_snapshot();
+        if self.web.draws_theme() {
+            let visible = self.latest.as_ref().is_some_and(|s| s.visible);
+            if let Some(snap) = &self.latest {
+                self.web.on_packet(snap);
+            }
+            if !was_theme || self.web.visibility_changed(visible) {
+                self.dirty = true;
+                self.maybe_render();
+            }
+            return;
+        }
+        if let Some(t) = self.anim_timer.take() {
+            self.handle.remove(t);
+        }
+        self.dirty = true;
+        self.maybe_render();
+    }
+
+    /// Follow the settings and the window for the HTML theme, and keep the supervisor's timer set.
+    fn web_sync(&mut self) {
+        let size = self.live.as_ref().filter(|l| l.egl.is_some()).map(|l| [l.monitor.geo[2] as u32, l.monitor.geo[3] as u32]);
+        self.web.sync(self.latest.as_ref(), size);
+        self.web.rearm(&self.handle, Overlay::web_timer);
+    }
+
+    fn web_timer(&mut self) {
+        self.web.timer_fired();
+        let was = self.web.draws_theme();
+        self.web_sync();
+        if was != self.web.draws_theme() {
+            self.dirty = true;
+            self.maybe_render(); // gave up: the built-in HUD takes over
+        }
+    }
+
+    fn web_event(&mut self, gen: u64, ev: crate::htmltheme::host::HostEvent) {
+        let was = self.web.draws_theme();
+        let picture = self.web.on_event(gen, ev);
+        self.web.rearm(&self.handle, Overlay::web_timer);
+        if picture || was != self.web.draws_theme() || self.web.picture_lost() {
+            self.dirty = true;
+            self.maybe_render();
+        }
+    }
+
     fn command(&mut self, cmd: OverlayCmd) {
         match cmd {
             OverlayCmd::Show => {
@@ -338,6 +394,7 @@ impl Overlay {
         match self.create_window(&monitor) {
             Ok(window) => {
                 self.live = Some(Live { egl: None, window, monitor });
+                self.web.surface_shown(); // the helper paints again while the window exists
                 self.attach_egl();
             }
             Err(e) => eprintln!("overlay[x11]: creating the window failed: {e}"),
@@ -387,6 +444,7 @@ impl Overlay {
             Ok(egl) => live.egl = Some(egl),
             Err(e) => return self.egl_failed(&e),
         }
+        self.web_sync(); // the window has a size now: a theme's helper may start
         self.dirty = true;
         self.maybe_render();
     }
@@ -401,6 +459,7 @@ impl Overlay {
             let _ = self.conn.destroy_window(window);
             let _ = self.conn.flush();
         }
+        self.web.surface_hidden(); // the helper stops painting (it stays alive)
     }
 
     /// Drain queued X events.
@@ -463,6 +522,7 @@ impl Overlay {
         } else if self.live.is_none() {
             self.visible = false;
         }
+        self.web_sync();
     }
 
     fn maybe_render(&mut self) {
@@ -473,11 +533,38 @@ impl Overlay {
         let (Some(live), Some(gl)) = (&self.live, &self.gl) else { return };
         let Some(egl) = &live.egl else { return };
         let [_, _, w, h] = live.monitor.geo;
-        let result = gl
-            .make_current(egl)
-            .map(|()| self.renderer.frame([w as u32, h as u32], self.latest.as_ref(), self.test_pattern));
-        match result.and_then(|animating| gl.swap(egl).map(|()| animating)) {
-            Ok(animating) => {
+        let size = [w as u32, h as u32];
+        let theme = self.web.draws_theme();
+        let result = gl.make_current(egl).map(|()| {
+            // The HTML theme's picture instead of the HUD; `NotYet` = nothing to show, no swap.
+            if theme {
+                return match self.web.draw(&gl.glow, size, self.latest.as_ref()) {
+                    Draw::NotYet => None,
+                    Draw::Drew { animating } => Some(animating),
+                };
+            }
+            Some(self.renderer.frame(size, self.latest.as_ref(), self.test_pattern))
+        });
+        let swapped = match result {
+            Ok(Some(animating)) => gl.swap(egl).map(|()| Some(animating)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match swapped {
+            Ok(None) => {
+                if theme && !self.test_pattern && !self.target_visible() {
+                    // Hidden before the theme had anything to show: nothing to fade out.
+                    self.visible = false;
+                    self.arm_anim_timer(None);
+                    self.destroy_window();
+                } else if theme {
+                    self.arm_anim_timer(self.web.wake_in()); // the hold after a show ends by itself
+                }
+            }
+            Ok(Some(animating)) => {
+                if theme {
+                    self.web.presented();
+                }
                 self.dirty = false;
                 self.egl_failures = 0;
                 if !self.test_pattern && !animating && !self.target_visible() {
@@ -486,7 +573,9 @@ impl Overlay {
                     self.destroy_window();
                     return;
                 }
-                let wake = next_wake(animating, self.last_ping.map(|t| t.elapsed()));
+                // The theme's fade runs on our own ~60 Hz clock: its pictures come from the helper,
+                // not from packets (see `wayland.rs`).
+                let wake = if theme { animating.then_some(ANIM_FRAME).or(self.web.wake_in()) } else { next_wake(animating, self.last_ping.map(|t| t.elapsed())) };
                 self.arm_anim_timer(wake);
             }
             Err(e) => self.egl_failed(&e),
@@ -555,7 +644,7 @@ mod tests {
         let opts = OverlayOptions {
             output: std::env::var("FORZA_OVERLAY_OUTPUT").ok(),
             test_pattern: true,
-            coop: None,
+            ..Default::default()
         };
         let join = std::thread::spawn(move || run(opts, cmd_rx, ping_rx, slot, ready_tx));
         let ready = ready_rx.recv_timeout(Duration::from_secs(5)).expect("thread start");

@@ -1,70 +1,31 @@
-//! Web test layer (spike, board #261; Wayland backend, Linux only): draws the frames of the
-//! `forza-web` helper (Chromium, offscreen) on the overlay surface instead of the HUD.
-//! `FORZA_OVERLAY_WEBTEST=1`, see `docs/features/themes.md`.
+//! The HTML theme on the overlay (Linux; the Wayland and X11 backends share this file, plan step
+//! I7): [`WebHub`] sits in the overlay thread next to the built-in renderer and, while the
+//! settings ask for a theme, replaces it. It owns
 //!
-//! The helper is a child process; the app never links Chromium. Frames come through a shared
-//! file ([`proto`]), wake-ups through the helper's stdout pipe (a calloop source in
-//! `wayland.rs`), resizes and shutdown through its stdin.
+//! * the [`Supervisor`] of the `forza-web` helper (`htmltheme::host`: start, restart, fall back),
+//! * the **one place** the theme's inputs are gathered ([`Feed::json`]),
+//! * the GL side: a texture the size of the surface and one premultiplied-alpha quad, with the
+//!   HUD's show/hide fade applied to the whole picture.
+//!
+//! The backends only call in at the points their own loops already have: a packet (`on_packet`),
+//! a helper wake-up (`on_event`), a draw (`draw`), the surface appearing and going
+//! (`surface_shown` / `surface_hidden`). Pacing and ordering: `docs/features/themes.md`,
+//! "The theme on the overlay".
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui_glow::glow::{self, HasContext};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{LoopHandle, RegistrationToken};
 
-/// The wire format, shared with the helper by path so the app needs no `cef` dependency.
-#[path = "../../crates/forza-web/src/proto.rs"]
-#[allow(dead_code)]
-mod proto;
-
-/// Where the helper binary is looked for: `FORZA_WEB_BIN`, then next to this executable, then
-/// `target/release` of a dev checkout (the helper is built `--release`).
-fn find_helper() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("FORZA_WEB_BIN").filter(|p| !p.is_empty()) {
-        let p = PathBuf::from(p);
-        return if p.is_file() { Ok(p) } else { Err(format!("FORZA_WEB_BIN={} does not exist", p.display())) };
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let dir = exe.parent().ok_or("no exe dir")?;
-    [dir.join("forza-web"), dir.join("../release/forza-web")]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("forza-web helper not found next to {} (build it: cargo build --release -p forza-web)", exe.display()))
-}
-
-/// Second part of a profile folder name (`<app pid>-<n>`): one per helper started by this process.
-static PROFILE_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Parent of the helpers' profile folders: `<app data folder>/web-profile` (on disk on purpose:
-/// /tmp and /dev/shm are RAM). The app data folder is the one `config::app_data_dir` resolves.
-fn web_profile_root() -> PathBuf {
-    crate::config::app_data_dir().join("web-profile")
-}
-
-fn pid_alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists. EPERM = it exists, but is not ours.
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
-}
-
-/// Remove `web-profile/<pid>-<n>` folders of apps that are gone (a SIGKILLed app cannot clean up
-/// after itself, and the helper's own cleanup only runs on a clean exit). A reused pid keeps its
-/// stale folder until that process ends; that costs disk space only.
-fn remove_stale_profiles() {
-    let Ok(dir) = std::fs::read_dir(web_profile_root()) else { return };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let pid = name.to_str().and_then(|n| n.split_once('-')).and_then(|(pid, _)| pid.parse::<i32>().ok());
-        if let Some(pid) = pid.filter(|&p| p > 0 && !pid_alive(p)) {
-            eprintln!("overlay: webtest: removing the profile folder {} of the dead process {pid}", entry.path().display());
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
+use super::snapshot::{hud_clock, HudSnapshot};
+use crate::config::OverlayRenderer;
+use crate::coop::CoopReader;
+use crate::htmltheme::data::{ThemeFrame, ThemeInputs, UserSettings};
+use crate::htmltheme::host::{proto, EventTx, HostEvent, Supervisor, Want};
+use crate::htmltheme::ThemeStatus;
+use crate::hud::minimap::CoopInput;
 
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -73,285 +34,354 @@ fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// Per-frame timings in microseconds (see the doc of `Stats::report`).
+/// Where a theme frame's inputs come from. **The single place** they are gathered, so the test
+/// mode (plan step I8) can feed a fake snapshot, navigation and co-op state here without touching
+/// the drawing code.
+struct Feed {
+    coop: Option<CoopReader>,
+}
+
+impl Feed {
+    /// The `data` payload for one packet: the listener's snapshot, the route (`nav::view()`) and
+    /// the co-op players, read here on the overlay thread because the UI loop stops while the game
+    /// covers the window. Empty when it cannot be serialised (nothing is sent then).
+    fn json(&self, snap: &HudSnapshot, now: f64) -> String {
+        let nav = crate::nav::view();
+        let coop = match &self.coop {
+            Some(c) => super::render::coop_input(c),
+            None => CoopInput { in_session: false, remotes: Vec::new(), waypoints: Vec::new() },
+        };
+        let u = snap.user;
+        let settings = UserSettings { use_mph: snap.use_mph, use_fahrenheit: u.use_fahrenheit, use_bar: u.use_bar, language: u.language };
+        serde_json::to_string(&ThemeFrame::build(&ThemeInputs { snapshot: snap, nav: &nav, coop: &coop, settings, now })).unwrap_or_default()
+    }
+}
+
+/// What [`WebHub::draw`] did.
+/// After a show (or a helper start) no picture is presented until this long after the first data
+/// line that followed: the helper's first frame after a `resume` is the page as it was before the
+/// hide, painted before it had seen any new data (measured: 4 s old values). The page needs the
+/// data's IPC hop, its handler, and the helper's next 60 Hz frame (about 20 ms at most) to show
+/// them; three frames is that with margin. A page that does not change with data (a static one)
+/// then shows its resume frame, which is right for it. The show's fade-in (160 ms) hides the wait.
+const SETTLE: Duration = Duration::from_millis(50);
+
+pub enum Draw {
+    /// Nothing to show yet (the helper is starting, or no frame newer than the show has arrived,
+    /// or the upload was torn): the caller neither swaps nor asks for a frame callback, and keeps
+    /// the redraw wanted.
+    NotYet,
+    /// A frame (the picture, or a cleared surface) was drawn; swap it. `animating` = the fade is
+    /// still running and needs frames without new pictures.
+    Drew { animating: bool },
+}
+
+/// Dev measurement (`FORZA_OVERLAY_THEME_STATS=1`, `=probe` for the end-to-end latency): one log
+/// line per 5 s with the frame and packet rates and the stage timings in microseconds.
 #[derive(Default)]
 struct Stats {
+    on: bool,
+    /// `probe`: the page paints the packet's `time` (µs, 24 bits) into pixel (0, 0) as an opaque
+    /// colour (R high byte); the overlay reads it back from the shared memory at the swap.
+    probe: bool,
+    finish: bool,
     total: Vec<u32>,
     copy: Vec<u32>,
-    pipe: Vec<u32>,
-    cbwait: Vec<u32>,
     upload: Vec<u32>,
-    draw: Vec<u32>,
     swap: Vec<u32>,
+    pkt: Vec<u32>,
+    frames: u64,
+    packets: u64,
     skipped: u64,
     torn: u64,
-    window_start: Option<(Instant, u64)>,
+    window: Option<(Instant, u64)>,
 }
 
 impl Stats {
-    fn report(&mut self, final_: bool) {
-        if self.total.is_empty() {
+    fn from_env() -> Self {
+        let v = std::env::var("FORZA_OVERLAY_THEME_STATS").unwrap_or_default();
+        Self {
+            on: !v.is_empty() && v != "0",
+            probe: v == "probe",
+            finish: std::env::var("FORZA_OVERLAY_THEME_FINISH").is_ok_and(|v| !v.is_empty() && v != "0"),
+            ..Self::default()
+        }
+    }
+
+    fn report(&mut self) {
+        let Some((t0, c0)) = self.window else { return };
+        let secs = t0.elapsed().as_secs_f64();
+        if secs < 5.0 {
             return;
         }
         fn q(v: &mut [u32]) -> String {
+            if v.is_empty() {
+                return "-".into();
+            }
             v.sort_unstable();
             let at = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
             format!("{}/{}/{}/{}", v[0], at(0.5), at(0.95), v[v.len() - 1])
         }
-        let n = self.total.len();
-        let cpu = self.window_start.map_or(String::new(), |(t, c)| {
-            let wall = t.elapsed().as_nanos().max(1) as f64;
-            format!(", overlay thread cpu {:.1}%", 100.0 * (thread_cpu_ns() - c) as f64 / wall)
-        });
+        let cpu = 100.0 * (thread_cpu_ns() - c0) as f64 / (secs * 1e9);
         eprintln!(
-            "overlay: webtest{}: {n} frames (skipped {}, torn {}) us min/med/p95/max: total {} | copy {} | pipe {} | cbwait {} | upload {} | draw {} | swap {}{cpu}",
-            if final_ { " FINAL" } else { "" },
+            "overlay: theme stats: {:.1} s, {} frames presented ({:.1}/s), {} data lines sent ({:.1}/s), skipped {}, torn {}, us min/med/p95/max: paint->swap {} | copy {} | upload {} | swap {} | packet->swap {}, overlay thread cpu {cpu:.1}%",
+            secs,
+            self.frames,
+            self.frames as f64 / secs,
+            self.packets,
+            self.packets as f64 / secs,
             self.skipped,
             self.torn,
             q(&mut self.total),
             q(&mut self.copy),
-            q(&mut self.pipe),
-            q(&mut self.cbwait),
             q(&mut self.upload),
-            q(&mut self.draw),
             q(&mut self.swap),
+            q(&mut self.pkt),
         );
-        for v in [&mut self.total, &mut self.copy, &mut self.pipe, &mut self.cbwait, &mut self.upload, &mut self.draw, &mut self.swap] {
+        for v in [&mut self.total, &mut self.copy, &mut self.upload, &mut self.swap, &mut self.pkt] {
             v.clear();
         }
-        self.window_start = Some((Instant::now(), thread_cpu_ns()));
+        (self.frames, self.packets, self.skipped, self.torn) = (0, 0, 0, 0);
+        self.window = Some((Instant::now(), thread_cpu_ns()));
     }
 }
 
-/// The GL side: one texture the size of the surface, one program, an empty VAO.
+/// Timestamps of the frame being drawn (ns, `CLOCK_MONOTONIC`), for [`Stats`].
+struct Pending {
+    paint: u64,
+    copied: u64,
+    uploaded_in_us: u32,
+    drawn: u64,
+    probe: Option<u32>,
+    /// The first frame presented after the surface was shown.
+    first: bool,
+}
+
+/// The GL side: one texture, one program, an empty VAO.
 struct GlParts {
     program: glow::Program,
     vao: glow::VertexArray,
     tex: glow::Texture,
     tex_size: [u32; 2],
+    alpha: Option<glow::UniformLocation>,
 }
 
-pub struct WebLayer {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    shm_path: PathBuf,
-    /// This helper's Chromium profile folder, `<app data>/web-profile/<app pid>-<n>`; removed when
-    /// the helper is gone.
-    profile: PathBuf,
-    /// The helper exited: draw nothing (a transparent surface) instead of its last frame.
-    gone: bool,
-    /// The texture holds a torn upload; it must not be drawn until a good frame replaced it.
-    tex_torn: bool,
-    _map: memmap2::MmapMut,
-    shm: proto::Shm,
+pub struct WebHub {
+    sup: Supervisor,
+    feed: Feed,
     gl: Option<GlParts>,
+    /// The helper whose frames the bookkeeping below belongs to (its frame counter restarts at 1).
+    seen_host: Option<u64>,
+    /// Frame number last uploaded into the texture.
     last_frame: u64,
-    size: [u32; 2],
-    /// `glFinish` after the upload and after the draw, to see their real GPU cost (changes the
-    /// pipelining, so it is off for the latency numbers).
-    finish: bool,
+    /// Only frames newer than this are shown: the newest frame at the moment of the last show, so
+    /// the picture of before the hide is never presented ("no stale flash").
+    fresh_after: u64,
+    /// The texture holds a good frame newer than `fresh_after`.
+    have_fresh: bool,
+    /// The texture holds a torn upload and must not be drawn.
+    tex_torn: bool,
+    /// A transparent frame was presented since the picture went away (the helper died or was
+    /// replaced), so the old picture does not stay frozen on the screen.
+    cleared: bool,
+    /// The surface exists (data is sent, the helper paints).
+    up: bool,
+    /// The next frame to be uploaded is the first since the surface was shown (for the probe log).
+    first_after_show: bool,
+    /// Shown (or a new helper started) and no data line sent since: nothing may be presented yet.
+    awaiting_data: bool,
+    /// The helper whose start `awaiting_data` was last armed for.
+    data_gen: Option<u64>,
+    /// No picture before this: the first data line after the show, plus [`SETTLE`].
+    settle_until: Option<Instant>,
+    /// The target visibility of the last wake (to notice the change that starts a fade).
+    last_visible: bool,
+    /// The HUD's show/hide fade, applied to the whole picture (`hud::anim::fade_step`, the built-in
+    /// HUD's own function and duration).
+    fade: f32,
+    last_now: Option<f64>,
     stats: Stats,
-    /// Timestamps of the frame being drawn (ns, CLOCK_MONOTONIC).
     pending: Option<Pending>,
-    notified_ns: u64,
-    pub first_frame_logged: bool,
-    notified_logged: bool,
-    started: Instant,
+    /// The supervisor's deadline timer (ready timeout, restart backoff).
+    timer: Option<RegistrationToken>,
 }
 
-struct Pending {
-    paint: u64,
-    copied: u64,
-    notified: u64,
-    draw0: u64,
-    uploaded: u64,
-    drawn: u64,
-}
-
-impl WebLayer {
-    /// Start the helper for a surface of `size` px. Returns the layer and the pipe the helper
-    /// writes a byte to per frame (to be polled by the event loop).
-    pub fn spawn(size: [u32; 2]) -> Result<(Self, ChildStdout), String> {
-        let helper = find_helper()?;
-        let runtime = std::env::var_os("FORZA_WEB_RUNTIME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| helper.parent().map(Path::to_path_buf).unwrap_or_default());
-        let shm_path = PathBuf::from(format!("/dev/shm/forza-web-{}", std::process::id()));
-        // `create_new` (O_EXCL) + O_NOFOLLOW: the name is predictable and /dev/shm is a
-        // world-writable sticky directory, so never open something somebody else put there. A
-        // leftover of ours (an earlier app with the same pid that was SIGKILLed before the helper
-        // unlinked it) is removed once and the creation retried.
-        let open_new = || {
-            OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&shm_path)
-        };
-        let file = match open_new() {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&shm_path);
-                open_new()
-            }
-            r => r,
-        }
-        .map_err(|e| format!("shared memory {}: {e}", shm_path.display()))?;
-        // This helper's own Chromium profile folder (see `web_profile_root`).
-        let profile = web_profile_root().join(format!("{}-{}", std::process::id(), PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)));
-        let cleanup = |e: String| {
-            let _ = std::fs::remove_file(&shm_path);
-            let _ = std::fs::remove_dir_all(&profile);
-            e
-        };
-        remove_stale_profiles();
-        std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("profile folder {}: {e}", profile.display())))?;
-        file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("shared memory size: {e}")))?;
-        // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
-        let mut map = unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }
-            .map_err(|e| cleanup(format!("mmap: {e}")))?;
-        // SAFETY: `map` lives as long as `shm` (both are fields of the layer, map is never moved out).
-        let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
-
-        let mut cmd = Command::new(&helper);
-        cmd.arg(format!("--forza-shm={}", shm_path.display()))
-            .arg(format!("--forza-size={}x{}", size[0], size[1]))
-            .arg(format!("--forza-profile={}", profile.display()))
-            .arg(format!("--forza-runtime={}", runtime.display()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        if let Ok(flags) = std::env::var("FORZA_WEB_FLAGS") {
-            cmd.arg(format!("--forza-chromium-flags={flags}"));
-        }
-        if let Ok(url) = std::env::var("FORZA_WEB_URL") {
-            cmd.arg(format!("--forza-url={url}"));
-        }
-        // libcef.so is linked at build time, so the loader must find it: the runtime folder first.
-        let mut ld = runtime.clone().into_os_string();
-        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
-            ld.push(":");
-            ld.push(old);
-        }
-        cmd.env("LD_LIBRARY_PATH", ld);
-        let mut child = cmd.spawn().map_err(|e| cleanup(format!("starting {}: {e}", helper.display())))?;
-        let stdout = child.stdout.take().ok_or_else(|| cleanup("no helper stdout".into()))?;
-        let stdin = child.stdin.take();
-        eprintln!(
-            "overlay: webtest: helper {} (pid {}) started for {}x{}, runtime {}, profile {}",
-            helper.display(),
-            child.id(),
-            size[0],
-            size[1],
-            runtime.display(),
-            profile.display()
-        );
-        let layer = Self {
-            child,
-            stdin,
-            shm_path,
-            profile,
-            gone: false,
-            tex_torn: false,
-            _map: map,
-            shm,
+impl WebHub {
+    pub fn new(coop: Option<CoopReader>, status: ThemeStatus, tx: EventTx) -> Self {
+        Self {
+            sup: Supervisor::new(status, tx),
+            feed: Feed { coop },
             gl: None,
+            seen_host: None,
             last_frame: 0,
-            size,
-            finish: std::env::var("FORZA_OVERLAY_WEBTEST_FINISH").is_ok_and(|v| !v.is_empty() && v != "0"),
-            stats: Stats::default(),
+            fresh_after: 0,
+            have_fresh: false,
+            tex_torn: false,
+            cleared: true,
+            up: false,
+            first_after_show: false,
+            awaiting_data: true,
+            data_gen: None,
+            settle_until: None,
+            last_visible: false,
+            fade: 0.0,
+            last_now: None,
+            stats: Stats::from_env(),
             pending: None,
-            notified_ns: 0,
-            first_frame_logged: false,
-            notified_logged: false,
-            started: Instant::now(),
-        };
-        Ok((layer, stdout))
-    }
-
-    /// The surface changed size: tell the helper (frames of the old size are dropped meanwhile).
-    pub fn resize(&mut self, size: [u32; 2]) {
-        if size == self.size {
-            return;
-        }
-        self.size = size;
-        if let Some(stdin) = &mut self.stdin {
-            let _ = writeln!(stdin, "size {} {}", size[0], size[1]);
-            let _ = stdin.flush();
+            timer: None,
         }
     }
 
-    /// The helper wrote to its pipe (called from the event loop right after the read).
-    pub fn on_notify(&mut self) {
-        self.notified_ns = proto::now_ns();
-        if !self.notified_logged {
-            self.notified_logged = true;
-            eprintln!("overlay: webtest: first wake-up from the helper {} ms after it was started", self.started.elapsed().as_millis());
-        }
+    /// The settings ask for a theme and it was not given up: the overlay draws it (or nothing while
+    /// it starts) instead of the built-in HUD.
+    pub fn draws_theme(&self) -> bool {
+        self.sup.draws_theme()
     }
 
-    /// The helper's pipe hit EOF (crash or quit): reap it, log what happened. EOF comes a moment
-    /// before the exit status is available, so wait for it (at most 0.5 s: the overlay thread must
-    /// not stall); a helper that closed the pipe but lives on is killed. From now on [`Self::draw`]
-    /// clears the surface instead of showing the last frame.
-    pub fn helper_gone(&mut self) -> String {
-        // A helper that died before mapping the file (missing runtime) never unlinked it.
-        let _ = std::fs::remove_file(&self.shm_path);
-        self.gone = true;
-        drop(self.stdin.take());
-        let end = Instant::now() + Duration::from_millis(500);
-        let mut status = self.child.try_wait();
-        while matches!(status, Ok(None)) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-            status = self.child.try_wait();
+    /// Follow the settings (renderer, theme, network permission) of the latest snapshot. `size` is
+    /// the surface's size while there is one. Cheap; called on every wake.
+    pub fn sync(&mut self, snap: Option<&HudSnapshot>, size: Option<[u32; 2]>) {
+        let want = snap
+            .filter(|s| s.cfg.renderer == OverlayRenderer::Html)
+            .map(|s| Want { theme: s.cfg.theme.clone(), allow_network: s.user.theme_network });
+        self.sup.sync(want, size);
+    }
+
+    /// The surface was created: wake the helper (and wait for a frame newer than now).
+    pub fn surface_shown(&mut self) {
+        self.up = true;
+        self.fresh_after = self.sup.surface_shown();
+        self.have_fresh = false;
+        self.first_after_show = true;
+        self.awaiting_data = true;
+        self.settle_until = None;
+        self.cleared = true; // a new surface has nothing committed on it
+    }
+
+    /// The surface is gone: the helper pauses (0 % CPU) but stays alive.
+    pub fn surface_hidden(&mut self) {
+        self.up = false;
+        self.sup.surface_hidden();
+    }
+
+    /// One telemetry packet: build the theme frame and hand it to the helper. **First thing the
+    /// packet's wake does** (before anything else), because the picture it will produce is only
+    /// presented when the helper reports it, a few ms later. Never blocks.
+    pub fn on_packet(&mut self, snap: &HudSnapshot) {
+        if !self.up || self.sup.shm().is_none() {
+            return; // hidden (the helper would drop it) or nothing running
         }
-        let status = match status {
-            Ok(Some(s)) => s.to_string(),
-            _ => {
-                let _ = self.child.kill();
-                match self.child.wait() {
-                    Ok(s) => format!("still running 0.5 s after its pipe closed, killed: {s}"),
-                    Err(e) => format!("could not reap it: {e}"),
-                }
+        let json = self.feed.json(snap, hud_clock());
+        if !json.is_empty() {
+            self.sup.send_data(&json);
+            self.stats.packets += 1;
+            let gen = Some(self.sup.generation());
+            if self.data_gen != gen {
+                self.data_gen = gen; // a new helper: its first picture is held back like after a show
+                self.awaiting_data = true;
+                self.settle_until = None;
             }
-        };
-        let _ = std::fs::remove_dir_all(&self.profile);
-        let shown = if self.last_frame == 0 { "no frame was ever shown, the surface stays empty" } else { "the surface is cleared (transparent) from now on" };
-        format!("helper pipe closed ({status}); {shown}")
+            if std::mem::take(&mut self.awaiting_data) {
+                self.settle_until = Some(Instant::now() + SETTLE);
+            }
+        }
     }
 
-    /// Upload the newest helper frame (if there is one) and draw it over the whole surface.
-    /// Needs the context current with the window surface bound. Returns false while no frame
-    /// has arrived yet, or the upload was torn (nothing was drawn: the caller must neither swap
-    /// nor request a frame callback, and keeps the layer dirty so the next wake-up retries).
-    /// Once the helper is gone the surface is cleared to transparent instead.
-    /// After a `true`, GL state is left as `GlParts::draw` documents.
-    pub fn draw(&mut self, gl: &Arc<glow::Context>, size: [u32; 2]) -> bool {
+    /// Holding the picture back (see [`SETTLE`]): no frame of this show / helper may be presented yet.
+    fn holding(&self) -> bool {
+        !self.have_fresh && (self.awaiting_data || self.settle_until.is_some_and(|t| Instant::now() < t))
+    }
+
+    /// When the overlay must try again although no helper frame will wake it: the end of the hold.
+    pub fn wake_in(&self) -> Option<Duration> {
+        if self.have_fresh {
+            return None;
+        }
+        self.settle_until.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
+    /// The snapshot's target visibility differs from the one of the last wake: a fade starts, and
+    /// without a new picture nothing else would draw its first step.
+    pub fn visibility_changed(&mut self, visible: bool) -> bool {
+        std::mem::replace(&mut self.last_visible, visible) != visible
+    }
+
+    /// The picture of a helper that is gone is still on the surface: it must be cleared.
+    pub fn picture_lost(&self) -> bool {
+        !self.cleared && self.sup.shm().is_none()
+    }
+
+    /// The helper said something. True = a picture newer than the last presented one is waiting.
+    pub fn on_event(&mut self, gen: u64, ev: HostEvent) -> bool {
+        let frame = self.sup.on_event(gen, ev);
+        frame && self.sup.shm().and_then(|s| s.latest()).is_some_and(|m| m.frame > self.last_frame)
+    }
+
+    /// Check the supervisor's clocks and (re)arm its timer on the loop. `fire` is the backend's
+    /// callback for the timer (it must call [`Self::timer_fired`], then sync and render).
+    pub fn rearm<D: 'static>(&mut self, handle: &LoopHandle<'static, D>, fire: fn(&mut D)) {
+        let due = self.sup.tick();
+        match (due, self.timer) {
+            (Some(after), None) => {
+                self.timer = handle.insert_source(Timer::from_duration(after), move |_, _, d: &mut D| {
+                    fire(d);
+                    TimeoutAction::Drop
+                }).ok();
+            }
+            (None, Some(t)) => {
+                handle.remove(t);
+                self.timer = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The timer's callback: its source is gone now, so forget the token.
+    pub fn timer_fired(&mut self) {
+        self.timer = None;
+    }
+
+    /// Drop the picture bookkeeping when the helper behind it changed.
+    fn follow_host(&mut self) {
+        let cur = self.sup.shm().is_some().then(|| self.sup.generation());
+        if cur != self.seen_host {
+            self.seen_host = cur;
+            self.last_frame = 0;
+            self.fresh_after = 0;
+            self.have_fresh = false;
+            self.tex_torn = false;
+            self.cleared = false;
+        }
+    }
+
+    /// Upload the newest frame (if there is a new one) and draw it over the whole surface with the
+    /// fade as alpha. Needs the context current with the window surface bound. After a `Drew`, GL
+    /// state is left as `GlParts::draw` documents.
+    pub fn draw(&mut self, gl: &Arc<glow::Context>, size: [u32; 2], snap: Option<&HudSnapshot>) -> Draw {
         let draw0 = proto::now_ns();
-        if self.gone {
-            // SAFETY: the context is current.
-            unsafe {
-                gl.disable(glow::SCISSOR_TEST);
-                gl.color_mask(true, true, true, true);
-                gl.viewport(0, 0, size[0] as i32, size[1] as i32);
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            self.pending = None;
-            return true;
-        }
+        self.follow_host();
         if self.gl.is_none() {
             match GlParts::new(gl) {
-                Ok(parts) => self.gl = Some(parts),
+                Ok(p) => self.gl = Some(p),
                 Err(e) => {
-                    eprintln!("overlay: webtest: GL setup failed: {e}");
-                    return false;
+                    eprintln!("overlay: theme: GL setup failed: {e}");
+                    return Draw::NotYet;
                 }
             }
         }
-        let Some(parts) = self.gl.as_mut() else { return false };
+        let attempts = if self.holding() { 0 } else { 2 };
+        let Some(parts) = self.gl.as_mut() else { return Draw::NotYet };
+        let Some(shm) = self.sup.shm() else {
+            // No helper (starting again after a failure): show nothing rather than a frozen picture.
+            return clear_once(&mut self.cleared, parts, gl, size);
+        };
         let mut fresh = None;
         // Two attempts: a torn read (the helper reused the slot during the upload) means it has
         // published a newer frame meanwhile, so one immediate retry usually gets a good one.
-        for _attempt in 0..2 {
-            let Some(m) = self.shm.latest().filter(|m| m.frame != self.last_frame) else { break };
+        for _attempt in 0..attempts {
+            let Some(m) = shm.latest().filter(|m| m.frame != self.last_frame && m.frame > self.fresh_after) else { break };
             if [m.w, m.h] != size {
-                break; // the helper is still rendering at the old size; keep drawing the old texture
+                break; // the helper is still rendering at the old size; keep the old picture
             }
             parts.ensure_tex(gl, size);
             // SAFETY: the context is current; the slice is exactly w*h*4 bytes of the mapped slot.
@@ -367,60 +397,91 @@ impl WebLayer {
                     m.h as i32,
                     glow::RGBA, // BGRA bytes, swizzled in the shader (no BGRA extension needed)
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(self.shm.pixels(&m))),
+                    glow::PixelUnpackData::Slice(Some(shm.pixels(&m))),
                 );
-                if self.finish {
+                if self.stats.finish {
                     gl.finish();
                 }
             }
-            if self.shm.still_valid(&m) {
+            if shm.still_valid(&m) {
                 if m.frame > self.last_frame + 1 && self.last_frame != 0 {
                     self.stats.skipped += m.frame - self.last_frame - 1;
                 }
                 self.last_frame = m.frame;
                 self.tex_torn = false;
-                fresh = Some(m);
+                self.have_fresh = true;
+                let probe = self.stats.probe.then(|| {
+                    let p = &shm.pixels(&m)[..4];
+                    (u32::from(p[2]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[0])
+                });
+                fresh = Some((m, probe));
                 break;
             }
             self.stats.torn += 1;
             self.tex_torn = true; // the texture now holds a mix of two frames
         }
-        let uploaded = proto::now_ns();
-        if parts.tex_size == [0, 0] || self.tex_torn {
-            return false; // nothing (good) to show yet; `dirty` stays set in the caller
+        if !self.have_fresh {
+            // The helper has no picture for us yet: clear what is on the surface (the built-in HUD
+            // of before the theme took over, or an old picture), once.
+            return clear_once(&mut self.cleared, parts, gl, size);
         }
-        parts.draw(gl, size);
-        if self.finish {
+        if self.tex_torn || parts.tex_size == [0, 0] {
+            return Draw::NotYet;
+        }
+        let uploaded = proto::now_ns();
+        // The HUD's fade, on the whole picture (a theme fades exactly like the built-in HUD).
+        let (visible, fade_on) = snap.map_or((true, false), |s| (s.visible, s.cfg.fade));
+        let now = hud_clock();
+        let dt = self.last_now.map_or(0.0, |t| (now - t).clamp(0.0, 0.1) as f32);
+        self.last_now = Some(now);
+        let target = if visible { 1.0 } else { 0.0 };
+        self.fade = crate::hud::anim::fade_step(self.fade, target, dt, fade_on);
+        let animating = self.fade != target;
+        if self.fade <= 0.0 && target == 0.0 {
+            self.last_now = None; // fully hidden: the next show starts its fade from 0 again
+        }
+        parts.draw(gl, size, self.fade);
+        if self.stats.finish {
             // SAFETY: the context is current.
             unsafe { gl.finish() };
         }
-        let drawn = proto::now_ns();
-        self.pending = fresh.map(|m| Pending { paint: m.paint_ns, copied: m.copied_ns, notified: self.notified_ns, draw0, uploaded, drawn });
-        true
+        self.cleared = false;
+        self.pending = fresh.map(|(m, probe)| Pending {
+            paint: m.paint_ns,
+            copied: m.copied_ns,
+            uploaded_in_us: (uploaded.saturating_sub(draw0) / 1000) as u32,
+            drawn: proto::now_ns(),
+            probe,
+            first: std::mem::take(&mut self.first_after_show),
+        });
+        Draw::Drew { animating }
     }
 
     /// The swap for the frame drawn by [`Self::draw`] returned: record its timings.
     pub fn presented(&mut self) {
+        if !self.stats.on {
+            return;
+        }
         let swapped = proto::now_ns();
         let Some(p) = self.pending.take() else { return };
-        if !self.first_frame_logged {
-            self.first_frame_logged = true;
-            eprintln!("overlay: webtest: first web frame presented {} ms after the helper was started", self.started.elapsed().as_millis());
-        }
-        let us = |a: u64, b: u64| (b.saturating_sub(a) / 1000) as u32;
-        let notified = p.notified.max(p.copied).min(p.draw0);
         let st = &mut self.stats;
-        st.window_start.get_or_insert_with(|| (Instant::now(), thread_cpu_ns()));
+        st.window.get_or_insert_with(|| (Instant::now(), thread_cpu_ns()));
+        let us = |a: u64, b: u64| (b.saturating_sub(a) / 1000) as u32;
+        st.frames += 1;
         st.total.push(us(p.paint, swapped));
         st.copy.push(us(p.paint, p.copied));
-        st.pipe.push(us(p.copied, notified));
-        st.cbwait.push(us(notified, p.draw0));
-        st.upload.push(us(p.draw0, p.uploaded));
-        st.draw.push(us(p.uploaded, p.drawn));
+        st.upload.push(p.uploaded_in_us);
         st.swap.push(us(p.drawn, swapped));
-        if st.total.len() >= 600 {
-            st.report(false);
+        if let Some(v) = p.probe {
+            // The page painted the packet's time in µs (24 bits); the same clock now, in µs.
+            let now_us = (hud_clock() * 1e6).round() as u64;
+            let age = (now_us.wrapping_sub(u64::from(v)) & 0xFF_FFFF) as u32;
+            st.pkt.push(age);
+            if p.first {
+                eprintln!("overlay: theme probe: the first frame after the show was painted from data {} ms old", age / 1000);
+            }
         }
+        st.report();
     }
 
     /// Free the GL objects. The context must be current (surfaceless is fine).
@@ -436,29 +497,13 @@ impl WebLayer {
     }
 }
 
-impl Drop for WebLayer {
-    /// Stop the helper: closing its stdin is the "quit" (it also does that when the app dies);
-    /// a helper that does not exit within 3 s is killed. Then the shared file and the profile
-    /// folder go.
-    fn drop(&mut self) {
-        self.stats.report(true);
-        drop(self.stdin.take());
-        let end = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < end {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if matches!(self.child.try_wait(), Ok(None)) {
-            eprintln!("overlay: webtest: helper did not exit in 3 s, killing it");
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = std::fs::remove_file(&self.shm_path);
-        // The helper removes its profile folder itself on a clean exit; a killed one cannot.
-        let _ = std::fs::remove_dir_all(&self.profile);
+/// Present one transparent frame unless one was already presented since the picture went away.
+fn clear_once(cleared: &mut bool, parts: &GlParts, gl: &glow::Context, size: [u32; 2]) -> Draw {
+    if std::mem::replace(cleared, true) {
+        return Draw::NotYet;
     }
+    parts.clear(gl, size);
+    Draw::Drew { animating: false }
 }
 
 impl GlParts {
@@ -475,11 +520,13 @@ impl GlParts {
                 uv = vec2(p.x, 1.0 - p.y);
                 gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
             }";
-        // CEF delivers premultiplied BGRA; the texture holds those bytes as RGBA.
+        // CEF delivers premultiplied BGRA; the texture holds those bytes as RGBA. `alpha` is the
+        // HUD fade: scaling all four channels keeps the result premultiplied.
         let fs = "in vec2 uv;
             uniform sampler2D tex;
+            uniform float alpha;
             out vec4 color;
-            void main() { color = texture(tex, uv).bgra; }";
+            void main() { color = texture(tex, uv).bgra * alpha; }";
         // SAFETY: the context is current (the caller holds it for the frame).
         unsafe {
             let program = gl.create_program()?;
@@ -509,16 +556,17 @@ impl GlParts {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            // The sampler is texture unit 0 for good: set once (a program keeps its uniforms), not
-            // looked up and set on every frame.
+            // The sampler is texture unit 0 for good: set once (a program keeps its uniforms).
             gl.use_program(Some(program));
             gl.uniform_1_i32(gl.get_uniform_location(program, "tex").as_ref(), 0);
+            let alpha = gl.get_uniform_location(program, "alpha");
             gl.use_program(None);
-            Ok(Self { program, vao, tex, tex_size: [0, 0] })
+            Ok(Self { program, vao, tex, tex_size: [0, 0], alpha })
         }
     }
 
-    /// (Re)allocate the texture storage when the surface size changed.
+    /// (Re)allocate the texture storage when the surface size changed; the same size is never
+    /// reallocated (frames are uploaded with `glTexSubImage2D`).
     fn ensure_tex(&mut self, gl: &glow::Context, size: [u32; 2]) {
         if self.tex_size == size {
             return;
@@ -541,18 +589,12 @@ impl GlParts {
         self.tex_size = size;
     }
 
-    /// Draw the texture over the whole surface.
-    ///
-    /// **State left changed** (not restored, on purpose: the egui painter sets its own before it
-    /// draws, and a restore would need a state query per frame): BLEND is enabled with
-    /// `ONE, ONE_MINUS_SRC_ALPHA`, the viewport is `0,0,w,h`, the clear colour is transparent
-    /// black, SCISSOR_TEST / DEPTH_TEST / CULL_FACE are disabled, texture unit 0 has our texture
-    /// bound. A caller that draws something else in the same frame (the later phases layer egui's
-    /// minimap over or under this quad) must set what it needs first.
-    fn draw(&self, gl: &glow::Context, [w, h]: [u32; 2]) {
-        // SAFETY: the context is current; every state the quad depends on is set here, so
-        // whatever the HUD painter left behind does not matter.
+    /// Set the state every clear and draw here depends on, so whatever the egui painter left
+    /// behind does not matter.
+    fn prepare(gl: &glow::Context, [w, h]: [u32; 2]) {
+        // SAFETY: the context is current.
         unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
@@ -560,11 +602,31 @@ impl GlParts {
             gl.viewport(0, 0, w as i32, h as i32);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            // Premultiplied alpha, as Wayland expects (a no-op over the transparent clear, but it
-            // is the blend a later layer stack will need).
+        }
+    }
+
+    /// A transparent frame.
+    fn clear(&self, gl: &glow::Context, size: [u32; 2]) {
+        Self::prepare(gl, size);
+    }
+
+    /// Draw the texture over the whole surface, scaled by `alpha` (the fade).
+    ///
+    /// **State left changed** (not restored, on purpose: the egui painter sets its own before it
+    /// draws, and a restore would need a state query per frame): BLEND is enabled with
+    /// `ONE, ONE_MINUS_SRC_ALPHA`, the viewport is `0,0,w,h`, the clear colour is transparent
+    /// black, SCISSOR_TEST / DEPTH_TEST / CULL_FACE are disabled, framebuffer 0 is bound and
+    /// texture unit 0 has our texture bound. A caller that draws something else in the same frame
+    /// (the later phases layer egui's minimap over or under this quad) must set what it needs first.
+    fn draw(&self, gl: &glow::Context, size: [u32; 2], alpha: f32) {
+        Self::prepare(gl, size);
+        // SAFETY: the context is current; every state the quad depends on is set here or in `prepare`.
+        unsafe {
+            // Premultiplied alpha, as Wayland expects.
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.use_program(Some(self.program));
+            gl.uniform_1_f32(self.alpha.as_ref(), alpha.clamp(0.0, 1.0));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
             gl.bind_vertex_array(Some(self.vao));
@@ -573,4 +635,10 @@ impl GlParts {
             gl.use_program(None);
         }
     }
+}
+
+/// The wake the helper reader thread sends: the channel's receiver is a calloop source in each
+/// backend. Kept here so both create it the same way.
+pub fn event_channel() -> (EventTx, smithay_client_toolkit::reexports::calloop::channel::Channel<(u64, HostEvent)>) {
+    smithay_client_toolkit::reexports::calloop::channel::channel()
 }

@@ -164,6 +164,40 @@ pub struct Notification {
     pub born: f64,
 }
 
+/// The user's choices that only an HTML theme reads (the built-in HUD needs none of them besides
+/// `use_mph`). Stamped on every snapshot by the listener, which owns the `AppConfig`: the overlay
+/// thread never touches it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserPrefs {
+    /// Tyre temperatures in °F instead of °C (`AppConfig::use_fahrenheit`).
+    pub use_fahrenheit: bool,
+    /// Boost in bar instead of PSI (`AppConfig::use_bar`).
+    pub use_bar: bool,
+    pub language: crate::i18n::Language,
+    /// The user allowed network access for the theme `OverlayConfig::theme` names
+    /// (`AppConfig::theme_network`, D15). Computed where the snapshot is built, so a theme id
+    /// that changes cannot keep an old permission.
+    pub theme_network: bool,
+}
+
+impl Default for UserPrefs {
+    /// The app's defaults: °C, bar, English, no network.
+    fn default() -> Self {
+        Self { use_fahrenheit: false, use_bar: true, language: crate::i18n::Language::English, theme_network: false }
+    }
+}
+
+impl UserPrefs {
+    pub fn of(app: &crate::config::AppConfig, overlay: &OverlayConfig) -> Self {
+        Self {
+            use_fahrenheit: app.use_fahrenheit,
+            use_bar: app.use_bar,
+            language: app.language,
+            theme_network: app.theme_network.contains(&overlay.theme),
+        }
+    }
+}
+
 /// Everything the HUD draws from. Cheap to clone (the packet is ~200 B, the config an Arc).
 #[derive(Debug, Clone, Default)]
 pub struct HudSnapshot {
@@ -201,6 +235,8 @@ pub struct HudSnapshot {
     pub cfg: Arc<OverlayConfig>,
     /// `AppConfig::use_mph` — speed unit for the cluster.
     pub use_mph: bool,
+    /// Units, language and the network permission, for an HTML theme.
+    pub user: UserPrefs,
     /// `Some(mode)` while the auto gearbox (DSG) is switched on: the cluster prefixes the
     /// forward gear with D/S/R. The mode is the one in effect (Race when auto-switched in a
     /// race).

@@ -182,7 +182,7 @@ impl Renderer {
 
 /// The session state M2′ draws from (one lock per read; `remote_players` also advances the
 /// jitter buffers, as the UI's `tick` stops while the game covers the window).
-fn coop_input(coop: &CoopReader) -> CoopInput {
+pub(super) fn coop_input(coop: &CoopReader) -> CoopInput {
     let in_session = coop.in_session();
     CoopInput {
         in_session,

@@ -1338,6 +1338,7 @@ impl ForzaApp {
             output: self.focus.monitor_output(),
             test_pattern: false,
             coop: Some(self.coop.reader()),
+            theme_status: Default::default(),
         };
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("overlay-start".into()).spawn(move || {

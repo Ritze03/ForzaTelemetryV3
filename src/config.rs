@@ -367,6 +367,21 @@ pub enum MapShape {
     Circle,
 }
 
+/// Which renderer draws the in-game HUD (D10): the built-in one, or an HTML theme. There is no
+/// combined mode. JSON: `"Internal"` / `"Html"`, like the other enums of `overlay`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum OverlayRenderer {
+    /// The built-in HUD (`src/hud/`). The default; no helper process is ever started.
+    #[default]
+    Internal,
+    /// The chosen theme (`OverlayConfig::theme`) draws the whole HUD through the `forza-web`
+    /// helper; the built-in HUD is drawn only as the fallback when the theme cannot run.
+    Html,
+}
+
+/// The theme `OverlayConfig::theme` names by default: the example the app ships.
+pub const DEFAULT_THEME_ID: &str = "example";
+
 /// Drift counter look (task 25).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum DriftStyle {
@@ -533,6 +548,14 @@ pub struct OverlayConfig {
     pub notif_calibration: bool,
     /// Anchor of the notification stack on the screen (3×3), default centre.
     pub notif_cell: HudCell,
+    // ── Renderer (D10) ──
+    /// Built-in HUD (default) or an HTML theme. Part of `overlay`, so it travels with profiles
+    /// and the "HUD Overlay" export group like every other overlay choice.
+    pub renderer: OverlayRenderer,
+    /// Id of the theme the HTML renderer runs (`<app data>/themes/<id>/`). Only read while
+    /// `renderer` is `Html`. The per-theme network permission is **not** here: it is
+    /// [`AppConfig::theme_network`], which profiles and presets cannot carry.
+    pub theme: String,
 }
 
 impl OverlayConfig {
@@ -674,6 +697,8 @@ impl Default for OverlayConfig {
             notif_backfire: true,
             notif_calibration: true,
             notif_cell: HudCell::Center,
+            renderer: OverlayRenderer::Internal,
+            theme: DEFAULT_THEME_ID.to_string(),
         }
     }
 }
@@ -1143,6 +1168,12 @@ pub struct AppConfig {
     /// with presets ([`EXPORT_EXCLUDE`]): the destination is a personal trip.
     #[serde(default)]
     pub nav: crate::nav::NavConfig,
+    /// D15: the ids of the HTML themes the user allowed network access (the helper gets
+    /// `--forza-allow-network` only for these). Off for every theme by default. Not exported
+    /// ([`EXPORT_EXCLUDE`]) and kept across a profile load: it is a permission the user gives
+    /// on this machine, so a shared profile or preset must not be able to grant it.
+    #[serde(default)]
+    pub theme_network: std::collections::BTreeSet<String>,
     /// What the file held when this config was loaded (forward compatibility, see
     /// [`merge_for_save`]). Never serialized; cloned along with the config.
     #[serde(skip)]
@@ -1287,6 +1318,7 @@ impl Default for AppConfig {
             map_tab_page: MapPage::default(),
             map_nav_open: false,
             nav: Default::default(),
+            theme_network: Default::default(),
             fwd: Default::default(),
         }
     }
@@ -1774,7 +1806,7 @@ const OVERLAY_KEYS: &[&str] = &["overlay"];
 /// Keys never exported (runtime / meta). Referenced only by the partition test.
 #[allow(dead_code)]
 const EXPORT_EXCLUDE: &[&str] = &[
-    "active_profile", "input_perm_dont_remind", "onboarding_done", "fh6_install_dir", "overlay_page", "map_tab_settings", "map_tab_page", "map_nav_open", "nav",
+    "active_profile", "input_perm_dont_remind", "onboarding_done", "fh6_install_dir", "overlay_page", "map_tab_settings", "map_tab_page", "map_nav_open", "nav", "theme_network",
 ];
 
 /// One selectable group in the export/import tree.
@@ -2146,6 +2178,7 @@ impl AppConfig {
         let (page, map_settings, map_page, nav_open) = (self.overlay_page, self.map_tab_settings, self.map_tab_page, self.map_nav_open);
         let onboarding_done = self.onboarding_done; // machine state: a profile snapshot must not re-open the guide
         let destination = self.nav.destination; // a trip, not a setting: a profile switch must not bring an old one back
+        let theme_network = self.theme_network.clone(); // a permission given on this machine, not a profile setting (D15)
         let mut raw = None;
         let reset = match serde_json::from_str::<serde_json::Value>(&data) {
             // full snapshot = overlay every key
@@ -2159,6 +2192,7 @@ impl AppConfig {
         (self.overlay_page, self.map_tab_settings, self.map_tab_page, self.map_nav_open) = (page, map_settings, map_page, nav_open);
         self.onboarding_done = onboarding_done;
         self.nav.destination = destination;
+        self.theme_network = theme_network;
         // A profile load is a fresh load: the profile file's own trees are what the next save
         // keeps (its unknown keys, its values this build could not read).
         if let (Some(raw), Ok(loaded)) = (raw, serde_json::to_value(&*self)) {
@@ -3501,6 +3535,53 @@ mod recovery_tests {
         live.apply_profile_file(&path);
         assert_eq!(live.nav.destination, Some([1.0, 2.0]), "the live trip stays");
         assert!(live.nav.filters.jumps, "the profile's filters apply");
+    }
+
+    /// An old config (no renderer / theme / theme_network) loads unchanged: the built-in HUD, the
+    /// example theme id, no network anywhere. The renderer is written as its plain variant name.
+    #[test]
+    fn theme_settings_default_for_old_configs() {
+        let (c, reset) = AppConfig::parse(r#"{"listen_port":4242,"overlay":{"enabled":true}}"#);
+        assert!(reset.reset_keys.is_empty());
+        assert_eq!(c.listen_port, 4242);
+        assert!(c.overlay.enabled);
+        assert_eq!(c.overlay.renderer, OverlayRenderer::Internal);
+        assert_eq!(c.overlay.theme, DEFAULT_THEME_ID);
+        assert!(c.theme_network.is_empty());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["overlay"]["renderer"], "Internal");
+        let (c, _) = AppConfig::parse(r#"{"overlay":{"renderer":"Html","theme":"mine"},"theme_network":["mine"]}"#);
+        assert_eq!(c.overlay.renderer, OverlayRenderer::Html);
+        assert_eq!(c.overlay.theme, "mine");
+        assert!(c.theme_network.contains("mine"));
+    }
+
+    /// D15: the network permission never travels. It is in no export group, a pasted preset cannot
+    /// set it, and a profile switch keeps the live value. The renderer and theme id do travel.
+    #[test]
+    fn theme_network_permission_is_not_in_profiles_or_presets() {
+        assert!(EXPORT_EXCLUDE.contains(&"theme_network"));
+        let mut c = AppConfig::default();
+        c.theme_network.insert("a".into());
+        c.overlay.renderer = OverlayRenderer::Html;
+        let all = vec![true; KEY_GROUPS.len()];
+        let exported = export_selected(&c, &all);
+        assert!(!exported.contains("theme_network"));
+        assert!(exported.contains("\"renderer\""), "the renderer is an overlay setting and exports with it");
+        // a hand-written preset naming the permission is ignored
+        let mut target = AppConfig::default();
+        assert!(import_selected(&mut target, r#"{"theme_network":["evil"],"overlay":{"theme":"x"}}"#, &all));
+        assert!(target.theme_network.is_empty(), "import_selected drops keys outside the groups");
+        // a profile file naming it is ignored too, and the live permission survives the load
+        use_data_dir("theme-network-profile");
+        let path = profile_path("Net");
+        std::fs::write(&path, r#"{"theme_network":["evil"],"overlay":{"theme":"x","renderer":"Html"}}"#).unwrap();
+        let mut live = AppConfig::default();
+        live.theme_network.insert("mine".into());
+        live.apply_profile_file(&path);
+        assert_eq!(live.theme_network.iter().cloned().collect::<Vec<_>>(), vec!["mine".to_string()]);
+        assert_eq!(live.overlay.theme, "x");
+        assert_eq!(live.overlay.renderer, OverlayRenderer::Html);
     }
 }
 

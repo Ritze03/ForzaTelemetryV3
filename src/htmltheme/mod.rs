@@ -8,12 +8,16 @@
 //! Per-theme settings live apart, in `<app data>/theme-settings/<id>.json`, so that updating
 //! a theme keeps them. Nothing in this module ever touches that folder.
 
-// Public surface for the later steps (data frame, host, test mode); only tests use it so far.
-#![allow(dead_code)]
+// The HTML overlay (helper, data frame) exists on Linux only, so on Windows the data code is unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 pub mod cli;
 pub mod data;
+// The fake data source is used by the test mode (plan step I8) and by tests so far.
+#[allow(dead_code)]
 pub mod fake;
+#[cfg(target_os = "linux")]
+pub mod host;
 pub mod manifest;
 
 use std::fmt;
@@ -24,6 +28,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use manifest::{Manifest, ManifestError};
 
+/// What the overlay's HTML theme is doing, for the UI to show (the Theme page, plan step I12).
+/// Written by the overlay thread (`host::Supervisor`), read by anyone through a [`ThemeStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ThemeState {
+    /// The renderer is Internal (or the overlay is off): no helper, nothing to show.
+    #[default]
+    Off,
+    /// A theme is wanted: its helper is starting (or being started again after a failure) and no
+    /// picture has arrived yet. The overlay draws nothing meanwhile.
+    Starting,
+    /// The helper runs and has delivered a picture.
+    Running,
+    /// The theme can't be used (the reason is for the user; it is the helper's or the loader's own
+    /// text, in English): the overlay draws the built-in HUD instead, until the settings change.
+    Fallback(String),
+}
+
+/// A shared handle on the [`ThemeState`]; `OverlayHandle::theme_status` hands it out.
+pub type ThemeStatus = std::sync::Arc<std::sync::Mutex<ThemeState>>;
+
 use manifest::MANIFEST_FILE;
 
 /// Cap on the total size of an installed theme (unpacked, for a zip). A zip's declared sizes
@@ -31,8 +55,10 @@ use manifest::MANIFEST_FILE;
 pub const MAX_THEME_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The theme the app ships; embedded in the binary, see [`install_example`].
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub const EXAMPLE_ID: &str = "example";
 
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 const EXAMPLE_FILES: &[(&str, &[u8])] = &[
     ("theme.json", include_bytes!("../../assets/themes/example/theme.json")),
     ("index.html", include_bytes!("../../assets/themes/example/index.html")),
@@ -42,6 +68,7 @@ const EXAMPLE_FILES: &[(&str, &[u8])] = &[
 
 // ---- store ---------------------------------------------------------------------------------
 
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn themes_dir() -> PathBuf {
     themes_dir_in(&crate::config::app_data_dir())
 }
@@ -65,6 +92,7 @@ impl Theme {
     }
 
     /// Absolute path of the settings page, if the theme has one.
+    #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
     pub fn settings_path(&self) -> Option<PathBuf> {
         self.manifest.pages.settings.as_ref().map(|p| self.dir.join(p))
     }
@@ -72,6 +100,7 @@ impl Theme {
 
 /// One entry of [`list_in`]: a folder in the themes dir with its manifest or why it is invalid.
 #[derive(Debug)]
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub struct InstalledTheme {
     /// The folder's name.
     pub folder: String,
@@ -110,6 +139,7 @@ fn load_dir(dir: &Path, folder: &str) -> Result<Manifest, ManifestError> {
 
 /// All installed themes, sorted by folder name. Folders starting with "." (a half-finished
 /// install) and plain files are not themes and are skipped.
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn list_in(base: &Path) -> Vec<InstalledTheme> {
     let Ok(rd) = fs::read_dir(themes_dir_in(base)) else { return Vec::new() };
     let mut out: Vec<InstalledTheme> = rd
@@ -129,6 +159,7 @@ pub fn list_in(base: &Path) -> Vec<InstalledTheme> {
     out
 }
 
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn list() -> Vec<InstalledTheme> {
     list_in(&crate::config::app_data_dir())
 }
@@ -221,6 +252,7 @@ pub fn install(source: &Path) -> Result<Installed, InstallError> {
 
 /// Install or refresh the embedded example theme (`example`), so it always exists and matches
 /// this build.
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn install_example_in(base: &Path) -> Result<Installed, InstallError> {
     let themes = themes_dir_in(base);
     let staging = Staging::new(&themes)?;
@@ -230,6 +262,7 @@ pub fn install_example_in(base: &Path) -> Result<Installed, InstallError> {
     finish(&themes, staging)
 }
 
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn install_example() -> Result<Installed, InstallError> {
     install_example_in(&crate::config::app_data_dir())
 }

@@ -225,7 +225,7 @@ pub fn spawn_dev_test() -> Option<OverlayHandle> {
         _ => return None,
     };
     let output = std::env::var("FORZA_OVERLAY_OUTPUT").ok().filter(|s| !s.is_empty());
-    match OverlayHandle::spawn(OverlayOptions { output, test_pattern: true, coop: None }) {
+    match OverlayHandle::spawn(OverlayOptions { output, test_pattern: true, coop: None, ..Default::default() }) {
         Ok(mut handle) => {
             handle.send(OverlayCmd::Show);
             if live {

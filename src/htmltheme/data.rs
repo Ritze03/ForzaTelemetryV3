@@ -49,6 +49,7 @@ pub struct UserSettings {
 }
 
 impl UserSettings {
+    #[allow(dead_code)] // the test mode builds its settings from the config (plan step I8)
     pub fn from_config(c: &AppConfig) -> Self {
         Self { use_mph: c.use_mph, use_fahrenheit: c.use_fahrenheit, use_bar: c.use_bar, language: c.language }
     }
