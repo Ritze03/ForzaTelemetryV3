@@ -249,8 +249,10 @@ still answer `{ ok: true }`. Design the frame so that it still looks right with 
   "pages": { "overlay": "index.html" }, "data": [] }
 ```
 
-The app ships a fuller one in the repository, `assets/themes/example-minimap/` (a frame over the
-map, a read-out, and a `LAYER` constant that switches `"below"` and `"above"`).
+The app ships a fuller one, **`example-minimap`**: it is installed with the app (pick it on the
+Overlay tab's Theme page) and its source is in the repository at `assets/themes/example-minimap/`
+(a frame over the map, a read-out, and a `LAYER` constant that switches `"below"` and `"above"`).
+Try it with `forza-telemetry --test-overlay example-minimap`.
 
 Without `follow`, the same with `set`:
 

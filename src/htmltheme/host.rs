@@ -318,8 +318,8 @@ fn writer(mut stdin: ChildStdin, out: Arc<Outbox>) {
 struct Shared {
     /// A `Frame` event is queued and the overlay has not looked at it yet (coalescing).
     frame_queued: AtomicBool,
-    /// The helper's `ready` said this (set before the `Ready` event is sent); `None` until then.
-    sandbox: Mutex<Option<Sandbox>>,
+    /// The helper's `ready` said this, kind and reason (set before the `Ready` event is sent); `None` until then.
+    sandbox: Mutex<Option<(Sandbox, String)>>,
     /// Where the page put the app's minimap (`forza.minimap.set`): written by the reader thread,
     /// read by the overlay thread per drawn frame. Dies with the helper, so a restarted helper or
     /// another theme starts without one.
@@ -463,7 +463,12 @@ impl Host {
 
     /// The sandbox the helper reported in `ready`; `None` before that (or from a helper that says nothing).
     pub fn sandbox(&self) -> Option<Sandbox> {
-        self.shared.sandbox.lock().ok().and_then(|g| *g)
+        self.shared.sandbox.lock().ok().and_then(|g| g.as_ref().map(|s| s.0))
+    }
+
+    /// The helper's reason (cleaned, capped) when it runs without Chromium's sandbox, else `None`.
+    pub fn sandbox_off_reason(&self) -> Option<String> {
+        self.shared.sandbox.lock().ok().and_then(|g| g.as_ref().filter(|s| s.0 == Sandbox::Off).map(|s| s.1.clone()))
     }
 
     /// Latest-wins: the newest `data` line replaces one the writer has not sent yet. `json` is the
@@ -631,7 +636,7 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                 let kind = m.get("sandbox").and_then(|v| v.as_str()).and_then(Sandbox::parse);
                 eprintln!("{}", sandbox_line(kind, &text("sandbox_why")));
                 if let Ok(mut g) = shared.sandbox.lock() {
-                    *g = kind;
+                    *g = kind.map(|k| (k, text("sandbox_why")));
                 }
                 HostEvent::Ready
             }
@@ -872,7 +877,7 @@ impl Supervisor {
                 if !self.got_frame {
                     self.got_frame = true;
                     self.first_frame_at = Some(Instant::now());
-                    self.set(ThemeState::Running);
+                    self.set(ThemeState::Running { no_sandbox: self.host.as_ref().and_then(Host::sandbox_off_reason) });
                     if let Some(h) = &self.host {
                         eprintln!("overlay: theme helper: first frame {} ms after the start", h.started.elapsed().as_millis());
                     }

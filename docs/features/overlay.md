@@ -970,9 +970,9 @@ without an HTML renderer (not Linux yet) the page is one card saying so. `ThemeP
 
 | Control | Writes / does |
 |---|---|
-| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer; the other pages are not touched. |
-| **Status line** (HTML Renderer only) | One sentence from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (starting, running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). |
-| **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the embedded example is installed on first visit of the page (`install_example()`): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
+| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer; the other pages are not touched. **With the HTML renderer no built-in HUD module is drawn**, except the minimap a theme asks for with `forza.minimap` (D10, [`themes.md`](themes.md) "The minimap for themes"). The theme's minimap choice (rectangle, shape, layers, view) is applied to an in-memory copy of the overlay config and is **never saved** to the user's settings. `render::Renderer` keeps a second `Hud` (`theme_hud`) and `CoopLayer` (`theme_layer`) for that minimap, apart from the Internal path's `hud` / `layer`, so the eased view and trails of the one never leak into the other (only the map image, icons and 3D objects are shared). |
+| **Status line** (HTML Renderer only) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (starting, running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). |
+| **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the two embedded themes, `example` and `example-minimap`, are installed on first visit of the page (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
 | **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |
 | **Open themes folder** | `htmltheme::themes_dir()` in the system file manager (`map_data::open_folder`, created if missing). One line says how to install: copy the folder there, or `--install-theme <folder or .zip>`. No file dialog (D14). |
 | **Chromium runtime** card | The runtime and the helper, see below. |
@@ -1022,11 +1022,30 @@ child is reaped each frame, a non-zero exit shows one error line, and `ThemePage
 only) does not apply; run `--test-overlay <folder>` for that. The second window is a normal app
 window titled "theme test mode"; the overlay it shows is the second instance's own.
 
+**The sandbox line (D24).** Under the status line, only while the theme runs
+(`ThemeState::Running { no_sandbox }`) and only when Chromium's sandbox is **off** for the helper,
+one amber line: "This theme runs without Chromium's sandbox on this system:" plus the helper's own
+reason text (English, capped and cleaned by `host.rs`, shown untranslated like the supervisor's
+fallback reasons). With the sandbox on nothing is shown. *Why nothing:* a calm page; the
+normal case needs no word, and the unusual one is the one the user may want to act on. *Why carried
+in `ThemeState::Running` and not a second shared handle:* `ThemeStatus` is already read by the UI
+each frame; the kind is known (`ready`) before the first picture, which is when `Running` is set, so
+no extra plumbing through `OverlayOptions` and `WebHub::new` was needed.
+
+**Two HUDs while the test window runs.** The test window (second instance) draws its own overlay,
+while this instance's overlay can still be drawing too. While the test runs and `overlay.enabled`
+is on, the Test mode card adds one calm hint: the test window draws its own overlay on top of this
+one; switch the overlay off on the General page to see only the test. *Why a hint and not
+switching this overlay off meanwhile:* a temporary in-memory override has to be restored on every
+way the test can end (Stop, crash, the child killed, the app closing) and a missed one would leave
+the user's overlay off; a hint can't leave anything behind.
+
 **Layout, tests.** The cards are the usual `theme::card` / `control_row` rows in `theme::columns`
 panes; texts wrap, buttons sit in wrapping rows, the progress bar takes the card width. The test
-`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders five states
+`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders six states
 (Internal; runtime and helper missing after a failed checksum; downloading; installed with a
-fallback, no `strip` and missing libraries; running with a test window and network on) at 700, 1000,
+fallback, no `strip` and missing libraries; running with a test window and network on; running
+without Chromium's sandbox with a test window and the overlay on) at 700, 1000,
 1100 and 1235 px in English and German and checks that every text fits its pane, no card overlaps
 another and drawing changes no setting; with `FORZA_UI_SNAPSHOT_DIR=<dir>` it writes the pictures.
 `html_is_allowed_only_on_a_complete_runtime` covers the gate.

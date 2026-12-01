@@ -41,8 +41,9 @@ pub enum ThemeState {
     /// A theme is wanted: its helper is starting (or being started again after a failure) and no
     /// picture has arrived yet. The overlay draws nothing meanwhile.
     Starting,
-    /// The helper runs and has delivered a picture.
-    Running,
+    /// The helper runs and has delivered a picture. `no_sandbox` is `Some(reason)` when Chromium's
+    /// sandbox is off for it (the helper's own English text; the Theme page warns), else `None`.
+    Running { no_sandbox: Option<String> },
     /// The theme can't be used (the reason is for the user; it is the helper's or the loader's own
     /// text, in English): the overlay draws the built-in HUD instead, until the settings change.
     Fallback(String),
@@ -62,9 +63,34 @@ pub const MAX_THEME_BYTES: u64 = 256 * 1024 * 1024;
 /// time to unpack and to scan for the reload on change.
 pub const MAX_THEME_ENTRIES: usize = 10_000;
 
-/// The theme the app ships; embedded in the binary, see [`install_example`].
+/// The themes the app ships (`example` and `example-minimap`); embedded in the binary, see
+/// [`install_example`].
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub const EXAMPLE_ID: &str = "example";
+/// The second shipped theme: it places the app's minimap (`forza.minimap`, I13).
+#[allow(dead_code)]
+pub const EXAMPLE_MINIMAP_ID: &str = "example-minimap";
+
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
+type EmbeddedFiles = &'static [(&'static str, &'static [u8])];
+
+/// The files of an embedded theme by id (`None` for any other id).
+#[allow(dead_code)]
+pub fn embedded_files(id: &str) -> Option<EmbeddedFiles> {
+    match id {
+        EXAMPLE_ID => Some(EXAMPLE_FILES),
+        EXAMPLE_MINIMAP_ID => Some(EXAMPLE_MINIMAP_FILES),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+const EXAMPLE_MINIMAP_FILES: &[(&str, &[u8])] = &[
+    ("theme.json", include_bytes!("../../assets/themes/example-minimap/theme.json")),
+    ("index.html", include_bytes!("../../assets/themes/example-minimap/index.html")),
+    ("style.css", include_bytes!("../../assets/themes/example-minimap/style.css")),
+    ("example-minimap.js", include_bytes!("../../assets/themes/example-minimap/example-minimap.js")),
+];
 
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 const EXAMPLE_FILES: &[(&str, &[u8])] = &[
@@ -272,16 +298,25 @@ pub fn install(source: &Path) -> Result<Installed, InstallError> {
     install_in(&crate::config::app_data_dir(), source)
 }
 
-/// Install or refresh the embedded example theme (`example`), so it always exists and matches
-/// this build.
-#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
-pub fn install_example_in(base: &Path) -> Result<Installed, InstallError> {
+/// Install or refresh one embedded theme (`example` or `example-minimap`), so it exists and
+/// matches this build.
+#[allow(dead_code)]
+fn install_embedded_in(base: &Path, files: EmbeddedFiles) -> Result<Installed, InstallError> {
     let themes = themes_dir_in(base);
     let staging = Staging::new(&themes)?;
-    for (name, bytes) in EXAMPLE_FILES {
+    for (name, bytes) in files {
         fs::write(staging.path.join(name), bytes).map_err(io_err(format!("writing {name}")))?;
     }
     finish(&themes, staging)
+}
+
+/// Install or refresh the embedded example themes (`example`, then `example-minimap`); the
+/// result is the first one's. A failure of the second is reported too (the first stays).
+#[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
+pub fn install_example_in(base: &Path) -> Result<Installed, InstallError> {
+    let first = install_embedded_in(base, EXAMPLE_FILES)?;
+    install_embedded_in(base, EXAMPLE_MINIMAP_FILES)?;
+    Ok(first)
 }
 
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
@@ -792,8 +827,27 @@ mod tests {
     }
 
     #[test]
+    fn embedded_example_minimap_installs_validates_and_matches_its_folder() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        install_example_in(&base).unwrap();
+        for id in [EXAMPLE_ID, EXAMPLE_MINIMAP_ID] {
+            let th = load_in(&base, id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(th.overlay_path().is_file(), "{id}");
+            assert_eq!(embedded_files(id).map(|f| f.len()), Some(4));
+        }
+        assert!(embedded_files("nope").is_none());
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes/example-minimap");
+        assert!(install_in(&t.join("base2"), &src).is_ok());
+        // Every file in the repo folder is embedded.
+        let n = fs::read_dir(&src).unwrap().count();
+        assert_eq!(n, EXAMPLE_MINIMAP_FILES.len());
+        no_leftovers(&base);
+    }
+
+    #[test]
     fn example_has_no_external_resources() {
-        for (name, bytes) in EXAMPLE_FILES {
+        for (name, bytes) in EXAMPLE_FILES.iter().chain(EXAMPLE_MINIMAP_FILES) {
             let s = std::str::from_utf8(bytes).unwrap();
             assert!(!s.contains("http://") && !s.contains("https://"), "{name} refers to the network");
         }

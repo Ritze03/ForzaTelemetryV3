@@ -352,6 +352,10 @@ impl ThemePage {
                 hint(ui, tr("The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."));
                 let (col, msg) = self.renderer_status(cfg, env);
                 status_line(ui, col, &msg);
+                // D24: nothing to say while Chromium's sandbox is on; one warning when it is off.
+                if let ThemeState::Running { no_sandbox: Some(why) } = &env.theme_state {
+                    hint_col(ui, &format!("{} {why}", tr("This theme runs without Chromium's sandbox on this system:")), theme::WARN);
+                }
             } else {
                 hint(ui, tr("The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."));
             }
@@ -369,7 +373,7 @@ impl ThemePage {
             (theme::FAINT, tr("The overlay is off. Turn it on on the General page.").to_string())
         } else {
             match &env.theme_state {
-                ThemeState::Running => (theme::GOOD, tr("The theme is running.").to_string()),
+                ThemeState::Running { .. } => (theme::GOOD, tr("The theme is running.").to_string()),
                 ThemeState::Fallback(why) => (theme::DANGER, format!("{} {why}. {}", tr("The theme can't be used:"), tr("The built-in HUD is shown instead."))),
                 ThemeState::Starting | ThemeState::Off => (theme::FAINT, tr("The theme is starting…").to_string()),
             }
@@ -549,6 +553,11 @@ impl ThemePage {
                 }
             }
             hint(ui, tr("Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."));
+            // Two HUDs: this instance's own overlay keeps drawing under the test window's. Why a hint
+            // and not switching it off meanwhile: nothing to restore, so it can't be left off by accident.
+            if self.test.is_some() && cfg.overlay.enabled {
+                hint(ui, tr("The test window draws its own overlay on top of this one. Switch the overlay off on the General page to see only the test."));
+            }
         });
     }
 }
@@ -611,7 +620,12 @@ mod tests {
         run.test = Some(TestRun { child: Command::new("sleep").arg("30").spawn().expect("sleep"), stopping: None });
         let mut c = html();
         c.theme_network.insert("example".into());
-        out.push(("running", run, c, ThemeState::Running));
+        out.push(("running", run, c, ThemeState::Running { no_sandbox: None }));
+        // Running without Chromium's sandbox, the test window open and the overlay on (both hints).
+        let mut off = page(ready());
+        off.test = Some(TestRun { child: Command::new("sleep").arg("30").spawn().expect("sleep"), stopping: None });
+        let why = "user namespaces are disabled (kernel.unprivileged_userns_clone=0) and chrome-sandbox is not setuid root".to_string();
+        out.push(("nosandbox", off, html(), ThemeState::Running { no_sandbox: Some(why) }));
         out
     }
 

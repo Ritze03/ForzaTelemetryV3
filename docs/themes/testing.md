@@ -20,11 +20,13 @@ forza-telemetry --screenshot shot.png        one picture to a file, no window
 forza-telemetry --test-overlay ./my-theme
 forza-telemetry --test-overlay my-theme-id --scenario race
 forza-telemetry --test-overlay                 # the built-in example theme
+forza-telemetry --test-overlay example-minimap # the built-in theme that places the minimap
 ```
 
 - **`theme`** is either the **id of an installed theme**, or the **path of a theme folder**
   (anything that contains a `/`, or is `.` or `..`). With no theme, the example
-  theme is used. A folder is run **as it is**: nothing is installed or copied into the app's
+  theme is used. The two themes the app ships, `example` and `example-minimap`, can be run by
+  their id even when they are not installed. A folder is run **as it is**: nothing is installed or copied into the app's
   themes folder.
 - The app opens as usual, plus the overlay with your theme, shown at once. You do not need the
   game, and the app does not listen for the game's data: the fake game replaces it.

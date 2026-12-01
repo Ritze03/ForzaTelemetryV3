@@ -81,7 +81,7 @@ pub fn cleanup() {
 }
 
 /// Resolve the theme argument: `None` = `example`; a path = that folder, validated; an id = the
-/// installed theme (or, for `example` only, the one embedded in the app when it is not installed).
+/// installed theme (or, for the embedded `example` and `example-minimap`, the copy in the app when it is not installed).
 /// *Why the embedded example is unpacked to a throwaway folder and not installed:* the test mode
 /// promises to leave the data folder alone, and "run a theme" must work on a machine where
 /// nothing was ever installed.
@@ -97,14 +97,14 @@ pub fn resolve_arg(arg: Option<&str>) -> Result<Resolved, String> {
     }
     match super::load(arg) {
         Ok(_) => Ok(Resolved { id: arg.to_string(), dir: None }),
-        Err(LoadError::NotInstalled(_)) if arg == super::EXAMPLE_ID => {
+        Err(LoadError::NotInstalled(_)) if super::embedded_files(arg).is_some() => {
             let dir = example_dir();
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot unpack the example theme into {}: {e}", dir.display()))?;
-            for (name, bytes) in super::EXAMPLE_FILES {
+            for (name, bytes) in super::embedded_files(arg).unwrap_or_default() {
                 std::fs::write(dir.join(name), bytes).map_err(|e| format!("cannot unpack the example theme into {}: {e}", dir.display()))?;
             }
-            Ok(Resolved { id: super::EXAMPLE_ID.to_string(), dir: Some(dir) })
+            Ok(Resolved { id: arg.to_string(), dir: Some(dir) })
         }
         Err(LoadError::NotInstalled(id)) => {
             let hint = if Path::new(arg).is_dir() {

@@ -1545,6 +1545,8 @@ fn de(s: &str) -> Option<&'static str> {
         "Remove" => "Entfernen",
         "Stopping the test mode…" => "Testmodus wird beendet…",
         "Test mode is running." => "Der Testmodus läuft.",
+        "This theme runs without Chromium's sandbox on this system:" => "Dieses Theme läuft auf diesem System ohne die Sandbox von Chromium:",
+        "The test window draws its own overlay on top of this one. Switch the overlay off on the General page to see only the test." => "Das Testfenster zeichnet sein eigenes Overlay über diesem. Schalte das Overlay auf der Seite Allgemein aus, um nur den Test zu sehen.",
         "Stop test mode" => "Testmodus beenden",
         "Start test mode" => "Testmodus starten",
         "Needs an installed theme and the Chromium runtime." => "Braucht ein installiertes Theme und die Chromium-Laufzeit.",

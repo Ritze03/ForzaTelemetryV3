@@ -183,8 +183,9 @@ forza-telemetry --screenshot FILE.png [--theme THEME] [--scenario NAME] [--at SE
 Exit codes: 0 done, 1 the job failed (theme, runtime, picture, file), 2 wrong command line. `THEME` is
 an installed id or a folder path (an argument with a `/`, `\`, or `.` / `..` is a path). *Why a
 separator and not "a folder of that name exists":* `--test-overlay example` must not change meaning
-because the current directory has a folder called `example`. Default theme: the embedded example,
-unpacked to `<app data>/web-profile/<pid>-example` for the run (swept with the stale profile folders
+because the current directory has a folder called `example`. Default theme: the embedded example;
+both embedded themes, `example` and `example-minimap` (`htmltheme::embedded_files`), run by id on a
+fresh data dir without being installed, unpacked to `<app data>/web-profile/<pid>-example` for the run (swept with the stale profile folders
 if the run is killed). The parser (`htmltheme/cli.rs`, hand-written, no dependency) accepts
 `--opt=value`; `--help` anywhere wins; every refusal is a one-line message and exit 2. An empty
 value (`--test-overlay=`, `--theme=`) is refused there too, naming the option (`the theme is
@@ -321,6 +322,12 @@ builder at 60 packets/s.
 *Not tested:* a real game, a real GPU compositor session (Hyprland, GNOME), VRR, scale other than
 1, `FORZA_WEB_FLAGS` without `disable-gpu`, `SIGINT` (a background shell job ignores it, so the
 harness could not send one).
+
+**The shipped themes.** The binary embeds two themes (`include_bytes!` in `htmltheme/mod.rs`):
+`example` (`assets/themes/example/`) and `example-minimap` (`assets/themes/example-minimap/`, which
+places the app's minimap). On the Theme page's first visit with no theme installed, `install_example()`
+installs both; an existing install is not touched by a visit. A test checks that the repo folder of
+`example-minimap` is exactly what is embedded and installs, and that no embedded file has `http(s)://` in it.
 
 ## What was built
 
@@ -870,7 +877,7 @@ Status 2026-12-01. **Chromium's own sandbox is on for every helper**, in the ove
 JavaScript; the sandbox limits what a bug in Chromium's renderer, triggered by a page, could do to
 the machine. Where the system cannot provide one the helper runs without it and says so (below).
 Code: `crates/forza-web/src/sandbox.rs` (the decision), `main.rs` (`no_sandbox` in `Settings`, the
-`ready` line), `src/htmltheme/host.rs` (`Sandbox`, the log line, `Host::sandbox()`).
+`ready` line), `src/htmltheme/host.rs` (`Sandbox`, the log line, `Host::sandbox()`, `Host::sandbox_off_reason()`).
 
 **What "on" means here, by mechanism** (all measured on this machine, Arch, kernel 7.3,
 `kernel.unprivileged_userns_clone = 1`, `user.max_user_namespaces = 127780`):
@@ -944,8 +951,12 @@ first:
 three places: the **`ready` line** (`"sandbox":"namespace"|"setuid"|"off"`, plus `sandbox_why` for
 `off`; additive, see "Helper to app"); **one log line per helper start** from the app
 (`overlay: theme helper: Chromium's sandbox is on (namespaces)` / `... is OFF, the theme runs
-without it: <why>`); and the app's state, `Host::sandbox()` and `Supervisor::sandbox()`, for the
-Theme page (I12) to show. *Why not fall back to the built-in HUD:* the theme is what the user asked
+without it: <why>`); and the app's state: `Host::sandbox()` / `Supervisor::sandbox()` (the kind) and
+`Host::sandbox_off_reason()` (the helper's cleaned, capped reason text, `Some` only for `off`). The
+Theme page shows it: when the first picture arrives the supervisor sets
+`ThemeState::Running { no_sandbox }` with that reason, and the Renderer card prints one amber line
+under the status line when it is `Some` (nothing when the sandbox is on); see "The Theme page" in
+`docs/features/overlay.md`. *Why not fall back to the built-in HUD:* the theme is what the user asked
 for and the sandbox is an extra layer; the user is told, and can fix the system.
 
 *Tested without root and without touching a system setting:* a helper started under a seccomp
@@ -1861,4 +1872,5 @@ they changed. The API also captures `console.warn`, `requestAnimationFrame`,
   before the helper starts (built in I10 as `runtime::missing_system_libs`, not yet called), and
   `FORZA_WEB_FLAGS=disable-gpu` as a default. The runtime download and stripping `libcef.so` on
   the user's machine are built (I10); the sandbox is on (I23, "The sandbox (I23)"; the Theme page
-  should show `Supervisor::sandbox()` and the manual setuid step for a system without namespaces).
+  shows the OFF state with the helper's reason, but does not yet explain the manual setuid step for
+  a system without namespaces).
