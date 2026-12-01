@@ -1,0 +1,148 @@
+# Testing a theme without the game
+
+You can build and check a theme without Forza running. The app has a **test mode** that plays
+a fake game and shows your theme on the overlay, and a **screenshot** command that saves one
+picture of your theme to a PNG file. Both use the same data as the real game (see
+[the data a theme receives](data.md)), so a theme that works here works with the game.
+
+Two commands, both run from a terminal:
+
+```
+forza-telemetry --test-overlay [theme]       live: the overlay on your screen, fake game
+forza-telemetry --screenshot shot.png        one picture to a file, no window
+```
+
+`forza-telemetry --help` lists every option.
+
+## `--test-overlay`: see your theme live
+
+```
+forza-telemetry --test-overlay ./my-theme
+forza-telemetry --test-overlay my-theme-id --scenario race
+forza-telemetry --test-overlay                 # the built-in example theme
+```
+
+- **`theme`** is either the **id of an installed theme**, or the **path of a theme folder**
+  (anything that contains a `/`, or is `.` or `..`). With no theme, the example
+  theme is used. A folder is run **as it is**: nothing is installed or copied into the app's
+  themes folder.
+- The app opens as usual, plus the overlay with your theme, shown at once. You do not need the
+  game, and the app does not listen for the game's data: the fake game replaces it.
+- **Your changes show up by themselves.** The app looks at the theme folder about once a second.
+  When a file in it changes, the page reloads. If `theme.json` is broken or the page is gone,
+  the app says so and keeps showing the last working version until you fix it; then it reloads.
+  (Only a theme run by path is watched. An installed theme is not.)
+- **Messages from your page appear in the terminal**: everything the page prints with
+  `console.log`, `console.warn` and `console.error`, script errors, requests that were blocked
+  and every page load. Example:
+
+  ```
+  theme: page loaded (status 200)
+  theme: files changed, reloading
+  theme: theme console [warning] a warning (extra.js:1)
+  theme: theme console [error] Uncaught ReferenceError: undefinedFunction is not defined (extra.js:1)
+  ```
+- **Nothing you do in the app is saved** while it runs in test mode: the settings, the profiles
+  and the overlay choice stay as they were. The overlay shows your theme for this run only.
+- **Nothing reaches the game or other players**: the fake data does not press keys (no
+  backfire, no automatic gearbox) and is not sent to a co-op room.
+- Stop it by closing the app window or pressing Ctrl+C in the terminal.
+
+The overlay is shown like the real one: on top of everything, clicks go through, and it
+hides itself when the game is not in front. In test mode it is kept visible, so you can work
+in another window.
+
+## `--scenario`: pick what the fake game does
+
+The fake game is a looping script. `--scenario <name>` plays one part of it; without it, the
+whole loop plays (`all`).
+
+| Name | Length | What happens |
+|---|---|---|
+| `all` | 120 s, repeating | The four parts below one after another: freeroam, race, drift, pause. |
+| `freeroam` | 30 s | Driving with acceleration, braking and gear changes. No race (`packet.racePosition` is 0). The route guidance runs. |
+| `race` | 48 s | A three-lap race: countdown, lap times, position changing up and down, a gearbox and a backfire notification. |
+| `drift` | 30 s | A drift event: the drift score rises in bursts and stops. |
+| `pause` | 12 s | The game paused (menu), then a loading screen, then driving again. |
+
+Besides the packet, the script also fills in the parts that are not in the game's packet:
+notifications (gearbox mode, calibration, backfire), the navigation status and a few co-op
+teammates, so every field in [the data page](data.md) has a value somewhere in the script.
+
+The script is the same on every run. The same scenario at the same second always produces the
+same values.
+
+`--scenario` works with `--test-overlay` and `--screenshot` only. An unknown name stops with a
+message listing the names.
+
+## `--screenshot`: one picture to a file
+
+```
+forza-telemetry --screenshot shot.png
+forza-telemetry --screenshot shot.png --theme ./my-theme --scenario race --at 20
+forza-telemetry --screenshot big.png --size 3840x2160
+```
+
+- **`--screenshot <file.png>`** draws one frame of your theme and writes it as a PNG **with
+  transparency**: where your page is transparent, the picture is transparent. The file name must
+  end in `.png` and its folder must exist.
+- **`--theme <theme>`**: the theme, written like the one after `--test-overlay` (installed id, or
+  folder path). Default: the example theme.
+- **`--scenario <name>`** and **`--at <seconds>`**: which part of the fake game, and how many
+  seconds into it. Without `--at`, a moment where something is going on is used (a race in
+  progress, a drift scoring, and so on). `--at` counts from the start of the scenario; with
+  `all`, it counts over the whole 120-second loop.
+- **`--size <WIDTHxHEIGHT>`**: the size of the picture in pixels, default `1920x1080`. Your page
+  is laid out at that size, as if the screen had it.
+- It opens **no window and needs no display**: it works over SSH, in a container and in a build
+  job. It prints one line when done (`Wrote shot.png (1920x1080, theme "…", scenario all, at
+  50.0 s)`) and exits with 0.
+- **The same command gives the same picture**, byte for byte, as long as your page draws the same
+  thing for the same data. This makes screenshots good for comparing before and after a change.
+  The picture is taken once your page has had the data and has stopped repainting.
+- **Animations:** a page that never stops repainting (a CSS animation that loops, for example)
+  gets one warning, and the picture is a moment of the animation, so it is not reproducible. Use
+  `animation-play-state: paused` or let your theme's animation depend only on the data if you want
+  identical pictures.
+- Like the test mode, it **saves no setting** and nothing else the app owns. It prints your
+  page's `console` messages to the terminal too.
+
+## When something goes wrong
+
+Every problem prints one clear line, and nothing is left half-done: no partly written PNG, no
+helper process left running.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done. |
+| `1` | The job failed: the theme could not be found or is not valid, the Chromium runtime is missing, the picture could not be taken, the file could not be written. The message says which. |
+| `2` | The command line is wrong: an unknown option or scenario, a missing value, or options that do not go together. |
+
+Examples of what you get:
+
+```
+$ forza-telemetry --test-overlay no-such-theme
+Cannot start the test mode: no theme with the id "no-such-theme" is installed; to run a folder give its path (./my-theme), or install it with --install-theme
+$ forza-telemetry --scenario nonsense --test-overlay
+unknown scenario "nonsense" (one of: all, freeroam, race, drift, pause)
+$ forza-telemetry --scenario race
+--scenario needs --test-overlay or --screenshot
+$ forza-telemetry --screenshot shot.txt
+the screenshot file must end in .png (got "shot.txt")
+```
+
+Things that do not go together: `--test-overlay` with `--screenshot`; `--at` or `--size` without
+`--screenshot`; `--install-theme` with anything else.
+
+## Good to know
+
+- Test mode and screenshots need the **same Chromium runtime as the overlay** does when it shows a
+  theme. Without it the message says so and the command exits with 1.
+- Test mode still uses the game's **files** if they are found (for the map), and may create its
+  caches (the map and the car names) in the app's data folder, the way a normal start does. It
+  writes no settings and no profiles.
+- The **overlay** in test mode is the real overlay (same window, same drawing), so it needs a
+  Wayland or X11 desktop, like the overlay does. For work without a desktop, use `--screenshot`.
+- A theme folder is read as it is on disk. The checks that **installing** does (no symbolic links,
+  size limit) are not done for a folder run by path; install it
+  (`--install-theme ./my-theme`, see [theme folders](manifest.md)) to run them.

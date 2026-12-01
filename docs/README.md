@@ -21,7 +21,7 @@ The navigation reference — read these to move around the source efficiently.
 - [Dashboard](features/dashboard.md) — the draggable widget grid, Edit Mode, and every available widget.
 - [Minimap](features/minimap.md) — seasonal map rendering, north-up/heading-up, trails, waypoints.
 - [In-game HUD Overlay](features/overlay.md) — the click-through wlr-layer-shell HUD over FH6 (Linux/Wayland): widgets, race/drift detection, visibility, monitor detection, the Overlay tab, and the overlay thread's architecture.
-- [HTML themes: engine spike and the overlay side](features/themes.md) — what the app does with an HTML theme (config fields, helper host, pacing, hide / pause, fallback, proof) plus the I1 spike record: Chromium (CEF, offscreen, transparent) in a helper process (`crates/forza-web/`) feeding the overlay surface through shared memory, measured latency / CPU / sizes, how the CEF runtime reaches a source build, the D9 / D22 verdicts and the known gaps.
+- [HTML themes: engine spike and the overlay side](features/themes.md) — what the app does with an HTML theme (config fields, helper host, pacing, hide / pause, fallback, proof) plus the I1 spike record: Chromium (CEF, offscreen, transparent) in a helper process (`crates/forza-web/`) feeding the overlay surface through shared memory, measured latency / CPU / sizes, how the CEF runtime reaches a source build, the D9 / D22 verdicts and the known gaps. Also the theme test mode (`--test-overlay`, `--screenshot`, `--scenario`): how the fake game plugs in, the no-config-writes guard, reload on change, the screenshot frame rule and its proof.
 - [Navigation](features/navigation.md) — routing core (`src/nav/`): route graph from the nav roads + road types, road-type filters, faster-roads/more-curves cost model, snapping, A*; the runtime (listener-thread tracker, `nav-route` worker, off-route / race / arrival / shared-destination rules, `nav::view()`); the drawing on the maps; the Viewer's navigation sidebar (layout, the N key), the mouse scheme (left marker, middle route, right menu; D108), config bridge, co-op sharing UI.
 - [features/onboarding.md](features/onboarding.md) — first-run setup guide (I17/D33): steps, first-run flag and why existing users don't see it, re-open from Setup, Forza Data Out screenshot
 - [Co-Op](features/coop.md) — shared telemetry over a cloudflared tunnel; remote players on the map.
@@ -38,6 +38,12 @@ The navigation reference — read these to move around the source efficiently.
 - [Hotkeys](features/hotkeys.md) — rebindable global + in-app shortcuts, evdev/GetAsyncKeyState capture, window-focus detection.
 - [Gamepad](features/gamepad.md) — controller bindings for the global actions + the right-stick vector; evdev (xpad/xone/xpadneo) and XInput backends, why the physical pad.
 - [Hotkeys — Design Spec](features/hotkeys-design.md) — the design record + rationale behind the hotkeys feature (why evdev, why not a compositor API, the focus-gate rules).
+
+## themes/ — for people who write overlay themes
+
+- [Theme folders and `theme.json`](themes/manifest.md) — the folder layout, every `theme.json` field, installing a theme and when an install is refused.
+- [The data a theme receives](themes/data.md) — every field of `forza.data`: name, type, unit, meaning, when it is `null`.
+- [Testing a theme without the game](themes/testing.md) — `--test-overlay`, `--scenario`, `--screenshot`: the fake game, live reload on file changes, one picture to a PNG with no display, exit codes.
 
 ## protocol/ — the wire format
 

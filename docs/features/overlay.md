@@ -1044,6 +1044,13 @@ focus thread ── OverlayCmd::SetOutput(name) over a calloop channel ──►
   "nothing damaged". Full damage was the intent (see the ponytail on `Gl::swap`), so the plain
   swap loses nothing and removes the one driver-dependent bit of the present path. *Why:* NVIDIA
   / egl-wayland was the one stack the HUD had not been seen working on.
+- **With an HTML theme the overlay presents once per frame the helper delivers**, which is about
+  once per telemetry packet (the helper paints at most 60 times a second), never once per monitor
+  refresh. The packet's wake-up sends the data to the helper first and draws nothing; the helper's
+  `frame` message wakes the overlay, which uploads the picture and swaps. The show / hide **fade
+  still runs on the 16 ms animation timer** (not on packets), so a hide fades out while no packets
+  arrive; the quad is drawn with the fade as its alpha. Details and the measured numbers:
+  [`themes.md`](themes.md), "Pacing and order".
 - A timer runs **only while something animates** and packets have stopped (no ping for
   40 ms): then frames step at 16 ms until the animation settles (e.g. the hide fade on
   pause). Frames are never scheduled at the monitor's rate. *Why:* DP-1 is 280 Hz VRR, and
@@ -1068,6 +1075,16 @@ focus thread ── OverlayCmd::SetOutput(name) over a calloop channel ──►
 - The overlay thread starts hidden. On a visible snapshot it creates the layer surface; the
   first configure creates the EGL window surface. On hidden, it keeps drawing the fade-out,
   then destroys the surface.
+- **With an HTML theme the same two events drive the helper:** destroying the layer surface on hide
+  also **pauses** the helper (it stops painting, 0 % CPU, but stays alive because a start costs
+  0.25 to 3 s), and creating the surface **resumes** it. The first picture after a show is held back
+  until the first data line sent after the show is 50 ms old (`SETTLE` in `overlay/web.rs`),
+  because the helper's first frame after a resume is the page as it was before the hide; the
+  fade-in hides the wait. If the theme or the helper cannot run (theme not installed, page missing,
+  helper or runtime missing, the helper dying three times in a row) the **built-in HUD is drawn**
+  and one log line says why:
+  `overlay: theme "<id>" can't be used: <reason>; drawing the built-in HUD instead`. See
+  [`themes.md`](themes.md), "Hide, pause, show" and "Fallback summary".
 - **Drop order** matters and is structural: EGL window surface (and its `wl_egl_window`)
   before the `wl_surface`; the painter (`Renderer`) before `Gl` (it frees GL objects and
   needs the context current, surfaceless is fine); `Gl` terminates EGL before the Wayland
@@ -1121,13 +1138,22 @@ the frame-callback watchdog. Extra switches for bug reports (env vars, no UI):
   `FORZA_OVERLAY_OUTPUT` (default: first output); `=2` also wakes it at ~60 Hz with a frame
   counter, to check game frametimes under a redrawing overlay. While set, the app doesn't
   start the real HUD (the dev hook wins, so two overlays never fight).
-- `FORZA_OVERLAY_WEBTEST=1` (with `FORZA_OVERLAY_OUTPUT`) draws the Chromium helper's frames
-  (`forza-web`, see [`themes.md`](themes.md)) instead of the HUD; layer-shell backend only; see
-  that page for the `FORZA_WEB_*` variables. Like `FORZA_OVERLAY_TEST` it owns the overlay, and
-  `dev_test_requested()` is true on every Linux backend, so on the X11 backend (forced, or the
-  automatic fallback) the switch starts no helper and shows the static test pattern instead
-  (read from the code, not run). Each helper keeps its Chromium profile in
+- **The HTML theme renderer** is not a dev hook: it is the setting `overlay.renderer = "Html"` (with
+  `overlay.theme`), see [`themes.md`](themes.md). (The spike's switch `FORZA_OVERLAY_WEBTEST=1` was
+  removed in step I7; do not look for it.) Its developer variables: `FORZA_WEB_BIN`,
+  `FORZA_WEB_RUNTIME`, `FORZA_WEB_FLAGS` (where the helper and the Chromium runtime are, extra
+  Chromium switches; described in `themes.md`), `FORZA_OVERLAY_DEBUG=1` (also logs the page's
+  `console` and `blocked` lines) and **`FORZA_OVERLAY_THEME_STATS=1|probe`**: one log line every
+  5 s with the frames presented and data lines sent per second and the min / median / p95 / max
+  microseconds of paint to swap, copy, upload and swap; `probe` also measures packet to swap, and
+  needs a page that paints the packet's `time` into its top-left pixel (`themes.md`, `FORZA_OVERLAY_THEME_STATS`).
+  `FORZA_OVERLAY_THEME_FINISH=1` adds a `glFinish` after the upload and the draw (true GPU cost,
+  changes pipelining). Each helper keeps its Chromium profile in
   `<app data>/web-profile/<app pid>-<n>`, removed when it ends.
+- **Theme test mode:** `--test-overlay [theme]` starts the app with a fake game and the overlay
+  shown with a theme, and `--screenshot <file.png>` draws one frame of a theme without a display;
+  neither needs the game and neither saves any setting. See [`themes.md`](themes.md) ("Test mode")
+  and, for theme authors, [`../themes/testing.md`](../themes/testing.md).
 - **X11 smoke test:** `cargo test x11_backend_smoke -- --ignored --nocapture` opens the X11
   backend on `$DISPLAY` for ~1 s with the test pattern and checks, from a second connection,
   that the window is override-redirect, viewable, depth 32 with an empty input shape, and

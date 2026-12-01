@@ -112,6 +112,9 @@ pub struct State {
     pub resize_pending: Mutex<Option<(i32, i32)>>,
     pub out: Out,
     pub theme: Option<ThemeCfg>,
+    /// Tell the app (`delivered`) when a data frame has reached the page. Off in the overlay, where it
+    /// would be 60 useless lines a second; the screenshot mode needs it to know the page has seen data.
+    pub report_delivery: bool,
     /// The newest data text not yet handed to the renderer (latest wins).
     pending: Mutex<Option<String>>,
     pump_scheduled: AtomicBool,
@@ -121,7 +124,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(shm: proto::Shm, size: (i32, i32), out: Out, theme: Option<ThemeCfg>) -> Self {
+    pub fn new(shm: proto::Shm, size: (i32, i32), out: Out, theme: Option<ThemeCfg>, report_delivery: bool) -> Self {
         let now = Instant::now();
         Self {
             shm: Mutex::new(shm),
@@ -129,6 +132,7 @@ impl State {
             resize_pending: Mutex::new(None),
             out,
             theme,
+            report_delivery,
             pending: Mutex::new(None),
             pump_scheduled: AtomicBool::new(false),
             console: Mutex::new(Budget::new(200, now)),
@@ -830,6 +834,9 @@ wrap_client! {
             let Some(message) = message else { return 0 };
             match CefString::from(&message.name()).to_string().as_str() {
                 "forza.ack" => {
+                    if self.state.report_delivery {
+                        self.state.out.line(ctl::delivered_line(proto::now_ns()));
+                    }
                     UI.with_borrow_mut(|ui| ui.in_flight = None);
                     pump(&self.state);
                     1

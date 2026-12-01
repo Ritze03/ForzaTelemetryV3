@@ -1,7 +1,8 @@
 # HTML themes: the engine spike (I1) and the overlay side (I7)
 
 Status 2026-12-01. **Read "The app side (I7)" first: it is what the app does now** (config
-fields, host, pacing, hide / pause, fallback). Everything from "What was built" down to "Verdict
+fields, host, pacing, hide / pause, fallback), then "Test mode (I8)" (`--test-overlay`,
+`--screenshot`). Everything from "What was built" down to "Verdict
 on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
 "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
 transparent page offscreen on Linux and hand the pixels to the overlay surface the app already
@@ -155,6 +156,122 @@ Theme not installed, page missing, helper or runtime missing, helper dead three 
 did not load: the built-in HUD is drawn, `ThemeState::Fallback(reason)` is set, one log line is
 written. A helper that is merely restarting shows nothing until its first picture (never a frozen
 last frame). `FORZA_OVERLAY_TEST=1|2` (the test card) is unchanged and never starts a helper.
+
+### Test mode (I8, D16): `--test-overlay`, `--screenshot`
+
+Status 2026-12-01. For people who write themes (guide: [`../themes/testing.md`](../themes/testing.md)).
+Code: `src/htmltheme/{cli,testmode,screenshot,fake}.rs`, hooks in `config.rs`, `app.rs`,
+`listeners/worker.rs`, `overlay/web.rs`, `htmltheme/host.rs`.
+
+```
+forza-telemetry --test-overlay [THEME] [--scenario NAME]
+forza-telemetry --screenshot FILE.png [--theme THEME] [--scenario NAME] [--at SECONDS] [--size WxH]
+```
+
+Exit codes: 0 done, 1 the job failed (theme, runtime, picture, file), 2 wrong command line. `THEME` is
+an installed id or a folder path (an argument with a `/`, `\`, or `.` / `..` is a path). *Why a
+separator and not "a folder of that name exists":* `--test-overlay example` must not change meaning
+because the current directory has a folder called `example`. Default theme: the embedded example,
+unpacked to `<app data>/web-profile/<pid>-example` for the run (swept with the stale profile folders
+if the run is killed). The parser (`htmltheme/cli.rs`, hand-written, no dependency) accepts
+`--opt=value`; `--help` anywhere wins; every refusal is a one-line message and exit 2.
+
+**How the fake game plugs in** (`testmode::Session`, a process-wide `OnceLock`, set once before
+anything else starts):
+
+- `fake.rs` is a pure function of script time (see its header). In `--test-overlay`,
+  `testmode::Feeder` (thread `fake-feed`, 60 Hz, catches up after a stall, capped) sends
+  `fake::frame(scenario, n)` into the normal packet path where the UDP listener's packets would
+  go. `App::new` does **not** start the receiver, so the UDP port stays free (checked with
+  `ss -ulpn`: a normal start holds the port, test mode holds none). The worker, `HudTracker`,
+  snapshot and `WebHub` are the real ones: mode, events, pause and the theme's data frame are
+  derived exactly as with the game. The packet's `timestamp_ms` carries the script time, which
+  `Feed::json` uses to ask `fake::nav_at` and `fake::coop_at` for the parts that are not in a
+  packet (navigation, co-op teammates). Notifications come from `Session::notifications`.
+- *Why the script is not routed through the network:* a socket would need a port, could be
+  confused with a real game, and could not be driven at a chosen time for a screenshot.
+- The worker skips what has outside effects: `backfire.update` (it presses keys), `dsg.update`
+  (it presses shift keys) and `coop.push_local` (it sends to peers) run only when no test
+  session is active.
+- `Session::apply` forces, **in memory only**, `overlay.enabled`, `renderer = Html`, the theme, and
+  `focus_only = false` (the overlay stays visible while the person works in another window).
+
+**No config writes** (`config::set_read_only`, a static `AtomicBool`; thread-local in test builds so
+parallel tests do not see it): set by `testmode::start` and by `screenshot::run` **before the
+config is loaded**, because `AppConfig::load` writes on a fresh data dir. Early returns in
+`AppConfig::save`, `save_car_calibrations`, `backup_bad_file` (a broken file is read, not moved
+aside) and the profile copy / rename / delete functions. *Why a guard at the save functions and not
+"do not call save":* the UI saves from many places and on exit; one guard cannot be forgotten by a
+new call site. A unit test (`read_only_mode_writes_nothing_to_the_data_dir`) runs load, save,
+calibrations and the profile operations with the flag on and asserts the data dir stays empty.
+*Caveat:* with a game install found, a normal start also fills **game-data caches** in the data
+dir (`map_cache/`, `map_editor/cache/`, `car_names_EN.json`) and the helper keeps
+`web-profile/<pid>-<n>`; test mode still creates the caches (they are not settings). `config.json`
+and `profiles/` are never created or changed (proved by sha256, size and mtime, and by absence).
+
+**Reload on change** (`testmode::Watcher`, driven by the supervisor's timer in `host.rs`, no new
+dependency): only for a theme given as a path. Polls the folder tree about once a second (mtime,
+size and name of at most 20000 files, depth 16; additions and removals count). On a change the
+supervisor validates the folder with `htmltheme::resolve` (the same `Manifest::load` as an install):
+a broken `theme.json` or a missing page prints `theme: the theme is not valid: ...; what is shown
+stays until it is fixed` and nothing reloads; otherwise, if the host runs and the page is the same,
+it sends `{"t":"reload"}` (the helper already had it), else it restarts the helper (a new page name
+or a new manifest). *Why polling:* inotify needs a dependency and has to cope with editors that
+replace files (rename); one scan per second of a theme-sized folder is cheap and is the same code on
+every platform.
+
+**Page messages on stderr:** with `testmode::page_log()` (on in both modes) the host prints
+`theme: theme console [level] message (file:line)`, `blocked` lines and `theme: page loaded (status N)`;
+the same lines `FORZA_OVERLAY_DEBUG=1` adds in a normal run. The console `level` the helper sends is
+`debug`, `info`, `warning` or `error` (the table under "Helper to app" says `log` / `warn`; the code
+is the reference).
+
+**`--screenshot`** (`htmltheme/screenshot.rs`, Linux only): no window, no display variables, no UDP,
+no config writes.
+
+- It builds one `ThemeFrame` with `fake::state_at(scenario, at, ..)` (the packets up to `at` replayed
+  through the real `HudTracker`, default configs, so no state of the person's setup leaks in) and
+  starts one helper with `Host::start_with(.., size, .., screenshot = true)`, driven by its own
+  `calloop::EventLoop` (the overlay thread is not used).
+- The helper gets `ozone-platform=headless` (Chromium then needs no display at all; the normal
+  overlay path does not set it) and, new in I8, `--forza-report-delivery`, see below.
+- **Frame rule (what makes the picture deterministic):** send `resize`, then the one `data` line,
+  wait for the helper's `delivered` line (the page's `onData` callbacks have run, and the helper's
+  `forza.ack` followed them), then take the first `frame` that arrived **after** it and in which the
+  page has been quiet for 400 ms (no newer frame), at most 3 s after delivery. A page that still
+  repaints after 3 s gets one warning and the picture is a moment of it. The bytes are copied out of
+  the shared memory first and the slot's seqlock checked after; a torn copy is taken again with the
+  next frame. Premultiplied BGRA is converted to straight RGBA.
+  *Why not "sleep N ms":* a fixed sleep is either too short on a loaded machine (a half-drawn
+  page) or wastes seconds; waiting for the page's own acknowledgement and for quiet is the
+  stop condition that does not depend on the machine's speed.
+- The PNG is written to a temp file next to the target and renamed, so a failure never leaves a
+  half-written file. Every exit path ends the helper (it also exits by itself when the app dies).
+- Default `--at` (`screenshot::default_at`): where something is going on (freeroam 14 s, race 20 s,
+  drift 16 s, pause 5 s, the loop at 50 s).
+
+**Helper change (additive, protocol 1 unchanged for the app):** the command-line flag
+`--forza-report-delivery` makes the helper answer the page's `forza.ack` (which the script API sends
+after the `onData` callbacks of a data frame) with one more line on stdout, `{"t":"delivered","ns":N}`
+(`N` from the helper's monotonic clock). Without the flag nothing changes; the app's overlay path
+never passes it. A reader that does not know `delivered` ignores it (unknown types are ignored).
+
+*Proofs (headless sway for the overlay; none needed for screenshots):* see "Proof (I8)" below.
+
+### Proof (I8)
+
+Scripts in `.tl-scratch/i8/` (not committed), debug build, helper release build, runtime from the
+spike. Overlay checks in headless sway with `grim`; screenshot checks with `WAYLAND_DISPLAY`,
+`DISPLAY` and `XDG_RUNTIME_DIR` unset.
+
+| Check | Result |
+|---|---|
+| `--test-overlay` drawn, values match the script | A probe theme that logs `forza.data` showed, per scenario at the shot times: freeroam speed 144 / 271 / 152 km/h at 5.4 / 13.4 / 21.4 s, no race; race position 4, lap 1 then 2, notifications "Gearbox mode: Race" at 3.5 s and "Backfire: OFF" at 18 s; drift score 1800 at 7.4 s, 5585 at 15.4 s, 0 at 27.4 s; the panel was wider while the drift cell showed (650..1268 px vs 720..1198 px in free roam). |
+| UDP not bound | `ss -ulpn`: a normal start holds the configured port; `--test-overlay` holds none |
+| Config untouched | `config.json` and `profiles/Default.json` identical (sha256, size, mtime) after a 12 s test run closed through the window, and after a screenshot run; with no `config.json` before, none after either |
+| Live reload | A theme folder run by path: editing `style.css` changed the panel colour within 3.5 s; a new script with `console.log`, `console.warn` and an error printed on stderr with file and line; a broken `theme.json` printed the "not valid" line and kept the picture, a change made meanwhile did not show; fixing it brought the change in; a deleted page printed the "not a file" line and the page came back when restored |
+| Deterministic | Every scenario at its default time twice: identical files; 800x600, 1280x720, 3840x2160 identical; 6 shots of the race at 33 s under 8 busy processes identical to each other and to an unloaded one; `--at 8` and `--at 16` differ |
+| Exit paths | Success, a helper that cannot start, a helper killed (`SIGKILL`) mid-run (exit 1, "the helper stopped unexpectedly", no file) and the app killed: no helper, no `/dev/shm/forza*`, no profile folder, no half-written PNG |
 
 ### Proof (headless sway only, I7)
 
@@ -783,7 +900,8 @@ and the shipped overlay code had to keep working until I7 replaced it.
 forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
           [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]
           [--forza-url=URL]                                   (phase A only)
-          [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]]
+          [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]
+                                 [--forza-report-delivery]]
 ```
 
 | Argument | Meaning |
@@ -791,6 +909,7 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
 | `--forza-shm`, `--forza-size`, `--forza-profile`, `--forza-runtime`, `--forza-chromium-flags` | As in the spike. Each helper needs its **own** `--forza-profile` folder; the helper removes it on exit. |
 | `--forza-theme-dir=DIR` | Turns on theme mode. DIR is the theme folder; it must be an existing folder (else exit code 2). It is canonicalized once at start (symlinks resolved). |
 | `--forza-page=REL` | The page to open, relative to DIR. Default `index.html`. An absolute path, `..`, a backslash or NUL is refused at start (exit code 2). A page that does not exist is not an error at start: the helper shows an empty transparent frame, sends `loaded` with status 404 and an `error` of kind `not-found`. |
+| `--forza-report-delivery` | A flag without value (I8). The helper sends a `delivered` line after the page has handled a data frame. Used by `--screenshot`; the overlay does not pass it. |
 | `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss. Everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
 
 Exit codes: 0 after `quit`, EOF on stdin or a closed control channel; 2 usage error (bad
@@ -801,7 +920,8 @@ created. A line on stderr says which.
 **A display connection is needed.** Chromium initializes its windowing platform even offscreen.
 In the app's environment (a Wayland session) this is automatic; without any display the helper
 exits with code 4 (`CEF initialize failed`). Tests without a display pass
-`--forza-chromium-flags=disable-gpu,ozone-platform=headless`. No window appears either way.
+`--forza-chromium-flags=disable-gpu,ozone-platform=headless` (the app does the same for
+`--screenshot`). No window appears either way.
 
 ### The control channel
 
@@ -839,11 +959,12 @@ those two plain words are accepted in both modes.
 | `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
 | `{"t":"call","id":N,"name":"...","payload":<JSON>}` | The page called `forza.call(name, payload)`. `id` is unique per page load. Answer with a `reply`, or ignore it (the page's promise rejects after 30 s). `name` is 1 to 128 bytes, `payload` defaults to `null`, the page's whole message is at most 256 KiB. |
-| `{"t":"console","level":"log"\|"info"\|"warn"\|"error"\|"debug","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page. |
+| `{"t":"console","level":"debug"\|"info"\|"warning"\|"error","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page (`console.log` arrives as `info`, `console.warn` as `warning`). |
 | `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a main-frame navigation. The URL is the page's own text: show it in a problem list, never act on it. |
 | `{"t":"error","kind":"...","msg":"..."}` | A problem. `kind`: `command` (bad line from the app), `call` (a page call the helper refused), `not-found` (a theme file or page that does not exist or was refused), `load` (the page failed to load; the helper then shows `about:blank`), `renderer-terminated` (the page's process crashed or was killed: the page is gone, the helper is alive; send `reload`). |
 | `{"t":"resized","w":W,"h":H}` | The first frame of the new size was published (after `resize`). |
 | `{"t":"paused"}` / `{"t":"resumed"}` | `pause` / `resume` took effect. |
+| `{"t":"delivered","ns":N}` | Only with `--forza-report-delivery` (I8, the screenshot mode): the page's `onData` callbacks for the data frame sent last have run (the page's `forza.ack` arrived), `ns` on the helper's monotonic clock. |
 | `{"t":"suppressed","what":"console"\|"blocked","n":N}` | Rate limit, below: N messages of that kind were left out since the last one that was sent. |
 
 **Rate limits** (a page is not trusted and must not be able to flood the app), per second:

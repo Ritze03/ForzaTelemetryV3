@@ -35,8 +35,9 @@ fn thread_cpu_ns() -> u64 {
 }
 
 /// Where a theme frame's inputs come from. **The single place** they are gathered, so the test
-/// mode (plan step I8) can feed a fake snapshot, navigation and co-op state here without touching
-/// the drawing code.
+/// mode (`--test-overlay`) can feed fake navigation and co-op state here without touching the
+/// drawing code (the snapshot is the real pipeline's, fed fake packets; the worker swaps in the
+/// fake notifications).
 struct Feed {
     coop: Option<CoopReader>,
 }
@@ -46,10 +47,19 @@ impl Feed {
     /// the co-op players, read here on the overlay thread because the UI loop stops while the game
     /// covers the window. Empty when it cannot be serialised (nothing is sent then).
     fn json(&self, snap: &HudSnapshot, now: f64) -> String {
-        let nav = crate::nav::view();
-        let coop = match &self.coop {
-            Some(c) => super::render::coop_input(c),
-            None => CoopInput { in_session: false, remotes: Vec::new(), waypoints: Vec::new() },
+        let (nav, coop) = match crate::htmltheme::testmode::active() {
+            // Test mode: the script's route and teammates for the packet's own script time.
+            Some(s) => {
+                let t = s.script_time(snap);
+                (crate::htmltheme::fake::nav_at(s.scenario, t), crate::htmltheme::fake::coop_at(s.scenario, t))
+            }
+            None => (
+                crate::nav::view(),
+                match &self.coop {
+                    Some(c) => super::render::coop_input(c),
+                    None => CoopInput { in_session: false, remotes: Vec::new(), waypoints: Vec::new() },
+                },
+            ),
         };
         let u = snap.user;
         let settings = UserSettings { use_mph: snap.use_mph, use_fahrenheit: u.use_fahrenheit, use_bar: u.use_bar, language: u.language };

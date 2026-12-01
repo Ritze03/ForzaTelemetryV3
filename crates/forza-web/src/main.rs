@@ -54,6 +54,8 @@ struct Opts {
     theme_dir: Option<PathBuf>,
     page: String,
     allow_network: bool,
+    /// Send a `delivered` line when a data frame reached the page (the app's screenshot mode).
+    report_delivery: bool,
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -79,6 +81,7 @@ fn parse_opts() -> Option<Opts> {
         theme_dir: arg("forza-theme-dir").map(PathBuf::from),
         page: arg("forza-page").unwrap_or_else(|| "index.html".to_owned()),
         allow_network: flag("forza-allow-network"),
+        report_delivery: flag("forza-report-delivery"),
     })
 }
 
@@ -241,7 +244,7 @@ fn main() -> std::process::ExitCode {
     let Some(opts) = opts else {
         eprintln!(
             "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
-             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]]"
+             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery]]"
         );
         return std::process::ExitCode::from(2);
     };
@@ -304,7 +307,7 @@ fn main() -> std::process::ExitCode {
     // SAFETY: the mapping lives until the end of main, after CEF has shut down.
     let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
     shm.init(std::process::id());
-    let state = Arc::new(State::new(shm, opts.size, out, theme_cfg));
+    let state = Arc::new(State::new(shm, opts.size, out, theme_cfg, opts.report_delivery));
 
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| CefString::from(p.to_string_lossy().as_ref())).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(&opts.profile) {

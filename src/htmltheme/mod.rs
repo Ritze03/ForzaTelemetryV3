@@ -13,12 +13,14 @@
 
 pub mod cli;
 pub mod data;
-// The fake data source is used by the test mode (plan step I8) and by tests so far.
-#[allow(dead_code)]
+// The fake data source: the test mode (`--test-overlay`, `--screenshot`) and tests.
 pub mod fake;
 #[cfg(target_os = "linux")]
 pub mod host;
 pub mod manifest;
+#[cfg(target_os = "linux")]
+pub mod screenshot;
+pub mod testmode;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -176,6 +178,16 @@ pub fn load_in(base: &Path, id: &str) -> Result<Theme, LoadError> {
 
 pub fn load(id: &str) -> Result<Theme, LoadError> {
     load_in(&crate::config::app_data_dir(), id)
+}
+
+/// The theme the overlay runs for `id`: in test mode the session's own folder (a theme run from a
+/// path, or the embedded example) when `id` is its theme, otherwise the installed one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn resolve(id: &str) -> Result<Theme, LoadError> {
+    if let Some(r) = testmode::active().and_then(|s| s.folder_theme(id)) {
+        return r;
+    }
+    load(id)
 }
 
 // ---- install -------------------------------------------------------------------------------

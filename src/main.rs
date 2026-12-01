@@ -44,15 +44,17 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Forza Telemetry V3")
+            .with_title(if htmltheme::testmode::active().is_some() { "Forza Telemetry V3 (theme test mode)" } else { "Forza Telemetry V3" })
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([800.0, 660.0]),
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Forza Telemetry V3",
         options,
         Box::new(|cc| Ok(Box::new(ForzaApp::new(cc)))),
-    )
+    );
+    htmltheme::testmode::cleanup(); // the example theme unpacked for a test run, if any
+    result
 }

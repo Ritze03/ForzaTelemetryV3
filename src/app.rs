@@ -658,7 +658,9 @@ pub struct ForzaApp {
     listener: ListenerHandle,
     /// Last `ListenerView::toggle_gen` this UI has adopted — see `worker.rs`.
     last_toggle_gen: u64,
-    _network: NetworkHandle,
+    /// `None` in the theme test mode: no UDP socket is bound, the fake feeder runs instead.
+    _network: Option<NetworkHandle>,
+    _fake_feed: Option<crate::htmltheme::testmode::Feeder>,
     overlay: OverlayRuntime,
 }
 
@@ -786,7 +788,11 @@ impl ForzaApp {
         _cc.egui_ctx.set_fonts(fonts);
         crate::theme::apply(&_cc.egui_ctx);
 
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        // Test mode (`--test-overlay`): the overlay on with the chosen theme, in memory only.
+        if let Some(test) = crate::htmltheme::testmode::active() {
+            test.apply(&mut config);
+        }
         // The map loaders (here and on the overlay thread) find the install through this.
         crate::gamedata::install::set_user_dir(
             Some(config.fh6_install_dir.trim()).filter(|d| !d.is_empty()).map(Into::into),
@@ -797,7 +803,11 @@ impl ForzaApp {
         // Two hops: UDP thread → listener thread (Backfire + gearbox) → UI. The second hop
         // is the listener's capped packet mailbox, not a channel — see `worker.rs`.
         let (packet_tx, packet_rx) = mpsc::channel();
-        let network = start_receiver(config.listen_port, packet_tx.clone());
+        // Test mode: a fake game replaces the UDP socket (the port stays free for a real session).
+        let (network, fake_feed) = match crate::htmltheme::testmode::active() {
+            Some(test) => (None, Some(crate::htmltheme::testmode::Feeder::spawn(test.scenario, packet_tx.clone()))),
+            None => (Some(start_receiver(config.listen_port, packet_tx.clone())), None),
+        };
         let pending_port = config.listen_port;
 
         // Spawn background thread to load the seasonal map image (skip if Map module disabled)
@@ -1001,6 +1011,7 @@ impl ForzaApp {
             listener,
             last_toggle_gen: 0,
             _network: network,
+            _fake_feed: fake_feed,
             overlay: OverlayRuntime::default(),
         }
     }
@@ -1009,7 +1020,9 @@ impl ForzaApp {
     /// handle (its thread exits within its 200 ms read timeout). The listener thread keeps
     /// its receiver — and therefore its calibration and shift state — right through.
     pub fn restart_receiver(&mut self, port: u16) {
-        self._network = start_receiver(port, self.packet_tx.clone());
+        if crate::htmltheme::testmode::active().is_none() {
+            self._network = Some(start_receiver(port, self.packet_tx.clone()));
+        }
         self.config.listen_port = port;
     }
 

@@ -137,6 +137,12 @@ pub fn loaded_line(url: &str, status: i32) -> String {
     json!({"t": "loaded", "url": url, "status": status}).to_string()
 }
 
+/// A data frame reached the page and its `onData` callbacks ran (`--forza-report-delivery` only).
+/// `ns` is `CLOCK_MONOTONIC`, the clock of a frame's `paint_ns`.
+pub fn delivered_line(ns: u64) -> String {
+    json!({"t": "delivered", "ns": ns}).to_string()
+}
+
 pub fn resized_line(w: i32, h: i32) -> String {
     json!({"t": "resized", "w": w, "h": h}).to_string()
 }
@@ -256,6 +262,7 @@ mod tests {
             error_reply(9, "rate limited"),
             loaded_line("forza-theme://theme/index.html", 200),
             resized_line(1280, 720),
+            delivered_line(123),
             state_line(true),
             state_line(false),
             suppressed_line("console", 5),

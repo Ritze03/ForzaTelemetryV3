@@ -903,6 +903,9 @@ fn parse_car_calibrations(data: &str) -> (HashMap<i32, CarCalibration>, bool) {
 }
 
 pub fn save_car_calibrations(map: &HashMap<i32, CarCalibration>) {
+    if read_only() {
+        return;
+    }
     let path = car_calibrations_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
@@ -1684,6 +1687,9 @@ fn from_value_lenient(val: serde_json::Value, fallback: &AppConfig) -> (AppConfi
 /// return the copy's path. Called before anything can overwrite a file we couldn't fully
 /// read, so the user's data survives. Backups are never deleted by the app.
 fn backup_bad_file(path: &Path) -> Option<PathBuf> {
+    if read_only() {
+        return None; // the broken file stays as it is; nothing is written
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2112,6 +2118,9 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
+        if read_only() {
+            return;
+        }
         let path = Self::path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
@@ -2233,7 +2242,9 @@ impl AppConfig {
     pub fn duplicate_profile_as(&mut self, src: &str, name: &str) -> String {
         self.save();
         let name = unique_profile_name(&sanitize_profile_name(name));
-        std::fs::copy(profile_path(src), profile_path(&name)).ok();
+        if !read_only() {
+            std::fs::copy(profile_path(src), profile_path(&name)).ok();
+        }
         self.switch_profile(&name); // re-asserts active_profile inside the copied file
         name
     }
@@ -2242,7 +2253,9 @@ impl AppConfig {
     /// Rename the active profile's file and update `active_profile`.
     pub fn rename_active_profile(&mut self, new_name: &str) -> String {
         let new_name = unique_profile_name(&sanitize_profile_name(new_name));
-        std::fs::rename(profile_path(&self.active_profile), profile_path(&new_name)).ok();
+        if !read_only() {
+            std::fs::rename(profile_path(&self.active_profile), profile_path(&new_name)).ok();
+        }
         self.active_profile = new_name.clone();
         self.save();
         new_name
@@ -2251,7 +2264,9 @@ impl AppConfig {
     /// Delete `name`. If it was active, switch to the first remaining profile.
     /// The caller must ensure at least one profile always remains.
     pub fn delete_profile(&mut self, name: &str) {
-        std::fs::remove_file(profile_path(name)).ok();
+        if !read_only() {
+            std::fs::remove_file(profile_path(name)).ok();
+        }
         if self.active_profile == name {
             if let Some(first) = list_profiles().into_iter().next() {
                 self.load_profile(&first); // no flush — the active profile is gone
@@ -2342,6 +2357,36 @@ fn unique_profile_name(base: &str) -> String {
     (2..).map(|n| format!("{base} ({n})")).find(|n| !profile_path(n).exists()).unwrap()
 }
 
+
+/// Read-only mode (the theme test mode, `--test-overlay` / `--screenshot`): while set, nothing in
+/// this file writes to the data folder -- `config.json`, the profile files, the per-car calibrations
+/// and the `.bad-` backups are all skipped (see [`read_only`]). Set it **before** `AppConfig::load()`,
+/// which writes a first config on a fresh data folder.
+/// Why here and not a check at each call site: every writer of the config funnels through the
+/// functions below, so one test of the flag covers them all.
+#[cfg(not(test))]
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests run in parallel in one process: the flag is per test thread there.
+    static TEST_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_read_only(on: bool) {
+    #[cfg(not(test))]
+    READ_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_READ_ONLY.with(|c| c.set(on));
+}
+
+/// True while the app must not write its data folder (see [`set_read_only`]).
+pub fn read_only() -> bool {
+    #[cfg(not(test))]
+    return READ_ONLY.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_READ_ONLY.with(|c| c.get())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -3951,5 +3996,34 @@ mod forward_compat_tests {
         assert!(!parses_to_object("[1, 2]"));
         assert!(!parses_to_object("not json"));
         assert!(!parses_to_object(""));
+    }
+
+    /// Read-only mode (the theme test mode): none of the writers touches the data folder, and
+    /// `load()` on an empty folder does not create a first config either.
+    #[test]
+    fn read_only_mode_writes_nothing_to_the_data_dir() {
+        let dir = use_data_dir("readonly");
+        set_read_only(true);
+        let cfg = AppConfig::load(); // a fresh folder: normally writes config.json and the profile
+        let mut cfg2 = cfg;
+        cfg2.save();
+        let mut cals = HashMap::new();
+        cals.insert(1, CarCalibration { gear_redline_speeds: [0.0; 11], max_rpm: 7000.0 });
+        save_car_calibrations(&cals);
+        let name = cfg2.new_profile("Other");
+        cfg2.duplicate_profile_as(&name, "Copy");
+        cfg2.rename_active_profile("Renamed");
+        cfg2.delete_profile("Renamed");
+        std::fs::write(dir.join("broken.json"), "x").unwrap(); // the one file this test itself makes
+        assert!(backup_bad_file(&dir.join("broken.json")).is_none());
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["broken.json", "profiles"], "only the folder the test made and its own file");
+        assert_eq!(std::fs::read_dir(profiles_dir()).unwrap().count(), 0, "no profile file");
+        // With the flag off again, the same call writes (the flag is what stopped it).
+        set_read_only(false);
+        cfg2.save();
+        assert!(AppConfig::path().exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

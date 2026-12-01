@@ -547,13 +547,19 @@ fn run(ctx: Ctx) {
                 // change or a restored profile changes it. See `MaxRpmChecks::unlocked`.
                 dynamic_max_rpm = next_max_rpm(dynamic_max_rpm, &pkt, dsg.engaged);
 
-                backfire.update(&pkt, &cfg, &input, pps.rate);
+                // Test mode (fake packets): never press keys, and never relay a fake car to co-op.
+                let real = crate::htmltheme::testmode::active().is_none();
+                if real {
+                    backfire.update(&pkt, &cfg, &input, pps.rate);
+                }
                 // No grace here: `echo_grace` exists for consumers that read the window a
                 // frame late behind an FPS limit, and this thread reads it the instant the
                 // packet lands. See `backfire::echo_grace`.
                 let suppress_gearbox_accel =
                     cfg.dsg_ignore_backfire_accel && input.synthetic_active(Duration::ZERO);
-                dsg.update(&pkt, &cfg, &input, dynamic_max_rpm, suppress_gearbox_accel, pause);
+                if real {
+                    dsg.update(&pkt, &cfg, &input, dynamic_max_rpm, suppress_gearbox_accel, pause);
+                }
 
                 // Opt-in: keep the in-memory per-car calibration current; written to its own
                 // file on car change and on exit.
@@ -572,7 +578,9 @@ fn run(ctx: Ctx) {
 
                 // Co-Op relay to peers. Here, not in `drain_packets`, because the UI loop stops
                 // while the game covers the window — exactly while we're driving.
-                coop.push_local(&crate::coop::outgoing(&pkt, &mut coop_car));
+                if real {
+                    coop.push_local(&crate::coop::outgoing(&pkt, &mut coop_car));
+                }
 
                 // Everything else (stats, telemetry, widgets) stays UI-side. Hand the
                 // packet over and drop the oldest if the UI isn't draining (hidden window);
@@ -627,7 +635,10 @@ fn run(ctx: Ctx) {
             let calibrated = if dsg.engaged { dynamic_max_rpm } else { 0.0 };
             let mut snap = hud.snapshot(facts, &hud_cfg, &cfg, calibrated, now);
             notifier.hold_unseen(snap.visible, now);
-            snap.notifications = notifier.items().to_vec();
+            snap.notifications = match crate::htmltheme::testmode::active() {
+                Some(test) => test.notifications(&snap, now), // test mode: the script's, not ours
+                None => notifier.items().to_vec(),
+            };
             if got_packet || hud_force || snap.visible != hud_visible {
                 hud_visible = snap.visible;
                 hud_force = false;

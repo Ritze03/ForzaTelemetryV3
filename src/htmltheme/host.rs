@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use super::testmode::{self, Watcher};
 use super::{Theme, ThemeState, ThemeStatus};
 
 /// The shared-memory wire format, included from the helper's crate by path so the app needs no
@@ -64,6 +65,9 @@ pub enum HostEvent {
     Frame,
     /// A page finished loading; `status` is the main document's HTTP-like status.
     Loaded(i64),
+    /// A data frame reached the page and its handlers ran; `ns` is `CLOCK_MONOTONIC` then, the
+    /// clock of a frame's `paint_ns`. Only sent when the host was started with `screenshot`.
+    Delivered(u64),
     Error { kind: String, msg: String },
     /// The helper's stdout closed: it is gone (or going).
     Eof,
@@ -108,8 +112,15 @@ pub fn find_runtime() -> Result<PathBuf, String> {
 /// Extra Chromium switches for every helper process: `FORZA_WEB_FLAGS` if set (even empty), else
 /// `disable-gpu`. *Why the default:* it halves the helper's CPU and keeps it off the GPU the game
 /// is using (measured in the spike, "Flags and settings the helper ends up with").
-fn chromium_flags() -> String {
-    std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string())
+fn chromium_flags(headless: bool) -> String {
+    let flags = std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string());
+    // `ozone-platform=headless` = no display connection at all (the screenshot mode). Chromium
+    // would otherwise exit when neither a Wayland nor an X display is there.
+    match (headless, flags.is_empty()) {
+        (false, _) => flags,
+        (true, true) => "ozone-platform=headless".to_string(),
+        (true, false) => format!("{flags},ozone-platform=headless"),
+    }
 }
 
 /// Second part of a profile folder / shm name (`<app pid>-<n>`): one per helper this process starts.
@@ -283,6 +294,12 @@ impl Host {
     /// Start the helper for `theme` with a view of `size` px. Fast (a spawn); the helper's own start
     /// is announced later by [`HostEvent::Ready`] on `tx`.
     pub fn start(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx) -> Result<Self, String> {
+        Self::start_with(gen, theme, allow_network, size, tx, false)
+    }
+
+    /// [`Self::start`]; `screenshot` = no display (the helper runs headless) and it reports
+    /// [`HostEvent::Delivered`].
+    pub fn start_with(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx, screenshot: bool) -> Result<Self, String> {
         let helper = find_helper()?;
         let runtime = find_runtime()?;
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -319,13 +336,16 @@ impl Host {
             .arg(format!("--forza-size={}x{}", size[0], size[1]))
             .arg(format!("--forza-profile={}", profile.display()))
             .arg(format!("--forza-runtime={}", runtime.display()))
-            .arg(format!("--forza-chromium-flags={}", chromium_flags()))
+            .arg(format!("--forza-chromium-flags={}", chromium_flags(screenshot)))
             .arg(format!("--forza-theme-dir={}", theme.dir.display()))
             .arg(format!("--forza-page={}", theme.manifest.pages.overlay))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if allow_network {
             cmd.arg("--forza-allow-network");
+        }
+        if screenshot {
+            cmd.arg("--forza-report-delivery");
         }
         // libcef.so is linked at build time, so the loader must find it: the runtime folder first.
         let mut ld = runtime.clone().into_os_string();
@@ -392,6 +412,11 @@ impl Host {
             self.size = size;
             self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{}}}", size[0], size[1]));
         }
+    }
+
+    /// The theme's files changed (test mode): load the page again.
+    pub fn reload(&self) {
+        self.out.cmd(r#"{"t":"reload"}"#.into());
     }
 
     /// The overlay is hidden: the helper stops painting (measured: 0.00 % CPU for its whole tree).
@@ -465,6 +490,17 @@ fn debug_on() -> bool {
     *ON.get_or_init(|| std::env::var("FORZA_OVERLAY_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// The theme test mode (`--test-overlay`) and `--screenshot`: what a page prints, what was blocked
+/// and every page load go to stderr, because the person running it is the theme's author.
+fn testing() -> bool {
+    testmode::page_log()
+}
+
+/// A page's own file name for a log line: the `forza-theme://theme/` prefix is noise.
+fn short_src(src: &str) -> &str {
+    src.strip_prefix("forza-theme://theme/").unwrap_or(src)
+}
+
 /// The reader thread: one JSON line at a time from the helper's stdout. Page calls are answered
 /// here (nothing consumes them yet: settings and the minimap are later steps), `console` and
 /// `blocked` are logged, the rest becomes a [`HostEvent`] for the overlay thread.
@@ -495,7 +531,14 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                 }
                 HostEvent::Frame
             }
-            Some("loaded") => HostEvent::Loaded(m.get("status").and_then(|v| v.as_i64()).unwrap_or(0)),
+            Some("loaded") => {
+                let status = m.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
+                if testing() {
+                    eprintln!("theme: page loaded (status {status})");
+                }
+                HostEvent::Loaded(status)
+            }
+            Some("delivered") => HostEvent::Delivered(m.get("ns").and_then(|v| v.as_u64()).unwrap_or(0)),
             Some("error") => {
                 let (kind, msg) = (text("kind"), text("msg"));
                 if matches!(kind.as_str(), "renderer-terminated" | "load") {
@@ -518,9 +561,13 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                 continue;
             }
             Some(kind @ ("console" | "blocked")) => {
-                if debug_on() {
-                    let what = if kind == "console" { text("msg") } else { format!("{} ({})", text("url"), text("why")) };
-                    eprintln!("overlay: theme {kind}: {what}");
+                if debug_on() || testing() {
+                    let what = if kind == "console" {
+                        format!("[{}] {} ({}:{})", text("level"), text("msg"), short_src(&text("src")), m.get("line").and_then(|v| v.as_i64()).unwrap_or(0))
+                    } else {
+                        format!("{} ({})", text("url"), text("why"))
+                    };
+                    eprintln!("{} theme {kind} {what}", if testing() { "theme:" } else { "overlay:" });
                 }
                 continue;
             }
@@ -559,6 +606,10 @@ pub struct Supervisor {
     first_frame_at: Option<Instant>,
     /// The surface exists (shown); false = the helper should be paused.
     shown: bool,
+    /// Test mode: the theme folder being watched for changes (`testmode::Watcher`).
+    watch: Option<Watcher>,
+    /// The page the running helper was started with (a changed `pages.overlay` needs a new helper).
+    page: String,
 }
 
 impl Supervisor {
@@ -576,6 +627,8 @@ impl Supervisor {
             got_frame: false,
             first_frame_at: None,
             shown: false,
+            watch: None,
+            page: String::new(),
         }
     }
 
@@ -603,6 +656,11 @@ impl Supervisor {
             self.failures = 0;
             self.gave_up = None;
             self.retry_at = None;
+            self.watch = self
+                .want
+                .as_ref()
+                .and_then(|w| testmode::active().and_then(|s| s.watch_dir(&w.theme)))
+                .map(Watcher::new);
             self.set(if self.want.is_some() { ThemeState::Starting } else { ThemeState::Off });
         }
         if self.host.is_none() && self.gave_up.is_none() && self.retry_at.is_none_or(|t| Instant::now() >= t) {
@@ -617,7 +675,7 @@ impl Supervisor {
     }
 
     fn start(&mut self, w: &Want, size: [u32; 2]) {
-        let theme = match super::load(&w.theme) {
+        let theme = match super::resolve(&w.theme) {
             Ok(t) if t.overlay_path().is_file() => t,
             Ok(t) => return self.give_up(format!("the theme's page {} does not exist", t.manifest.pages.overlay)),
             Err(e) => return self.give_up(e.to_string()),
@@ -625,6 +683,7 @@ impl Supervisor {
         self.gen += 1;
         match Host::start(self.gen, &theme, w.allow_network, size, self.tx.clone()) {
             Ok(mut h) => {
+                self.page = theme.manifest.pages.overlay.clone();
                 if !self.shown {
                     h.pause();
                 }
@@ -691,7 +750,7 @@ impl Supervisor {
             HostEvent::Loaded(status) if status >= 400 => {
                 self.give_up(format!("the theme's page did not load (status {status})"));
             }
-            HostEvent::Loaded(_) => {}
+            HostEvent::Loaded(_) | HostEvent::Delivered(_) => {}
             HostEvent::Error { kind, msg } if kind == "load" => self.give_up(format!("the theme's page did not load: {msg}")),
             HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
             HostEvent::Eof => {
@@ -706,6 +765,59 @@ impl Supervisor {
     /// returns when the next check is due, `None` = nothing is waiting.
     pub fn tick(&mut self) -> Option<Duration> {
         let now = Instant::now();
+        let watch = self.watch_tick(now);
+        let other = self.deadlines(now);
+        match (watch, other) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Test mode: look at the theme folder when its poll is due; act on a change. Returns when the
+    /// next look is due.
+    fn watch_tick(&mut self, now: Instant) -> Option<Duration> {
+        let changed = self.watch.as_mut()?.changed(now);
+        if changed {
+            self.files_changed();
+        }
+        self.watch.as_ref().map(|w| w.next_in(now))
+    }
+
+    /// Files of the theme folder changed (test mode). A manifest or page that is broken is
+    /// reported on stderr and what is shown stays; the next change that makes it valid again
+    /// reloads the page (or starts a helper again after a give-up, or when the page file named
+    /// in `theme.json` changed, which the running helper was not started with).
+    fn files_changed(&mut self) {
+        let Some(want) = self.want.clone() else { return };
+        let theme = match super::resolve(&want.theme) {
+            Ok(t) if t.overlay_path().is_file() => t,
+            Ok(t) => {
+                eprintln!("theme: the page {} does not exist; what is shown stays until it is back", t.manifest.pages.overlay);
+                return;
+            }
+            Err(e) => {
+                eprintln!("theme: the theme is not valid: {e}; what is shown stays until it is fixed");
+                return;
+            }
+        };
+        match &self.host {
+            Some(h) if self.gave_up.is_none() && self.page == theme.manifest.pages.overlay => {
+                eprintln!("theme: files changed, reloading");
+                h.reload();
+            }
+            _ => {
+                eprintln!("theme: files changed, starting the theme again");
+                self.stop_host();
+                self.failures = 0;
+                self.gave_up = None;
+                self.retry_at = None;
+                self.set(ThemeState::Starting);
+            }
+        }
+    }
+
+    /// The deadlines of the supervisor itself (ready timeout, restart backoff).
+    fn deadlines(&mut self, now: Instant) -> Option<Duration> {
         if let Some(h) = &self.host {
             if !self.ready {
                 let left = READY_TIMEOUT.saturating_sub(h.started.elapsed());
