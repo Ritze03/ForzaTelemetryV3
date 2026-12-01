@@ -18,6 +18,7 @@ pub mod fake;
 #[cfg(target_os = "linux")]
 pub mod host;
 pub mod manifest;
+pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod screenshot;
 pub mod testmode;

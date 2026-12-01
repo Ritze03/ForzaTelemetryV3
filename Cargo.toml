@@ -40,6 +40,10 @@ base64 = "0.22"
 async-channel = "2"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 flate2 = "1"
+# Chromium runtime download (src/htmltheme/runtime.rs): the official CEF archive is a .tar.bz2.
+# Both pure Rust (bzip2 without bzip2-sys uses libbz2-rs-sys), no system tar or bzip2 needed.
+tar = { version = "0.4", default-features = false }
+bzip2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
 # HUD overlay (src/overlay/): wlr-layer-shell surface + EGL + egui_glow. All already built by
