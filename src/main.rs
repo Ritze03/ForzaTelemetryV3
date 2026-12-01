@@ -8,8 +8,8 @@ mod focus;
 mod gamepad;
 mod gamedata;
 mod hotkeys;
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // drawn only by the overlay (Linux, Windows)
 mod htmltheme;
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // drawn only by the overlay (Linux, Windows)
 mod hud;
 mod i18n;
 mod iconcache;
