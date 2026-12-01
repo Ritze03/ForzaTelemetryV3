@@ -1,0 +1,61 @@
+/* The page background stays transparent: the game shows through everywhere except what is drawn. */
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  font-family: sans-serif;
+  color: #ffffff;
+}
+
+/* Where the minimap goes: top left, 320 x 220, rounded corners. The element has no background of
+   its own. Its border is semi-transparent and its outline lies outside the rectangle:
+   - with layer "below" the app's map is drawn under this element, so the border tints the map
+     and the label sits on it;
+   - with layer "above" the map is drawn over the element, so only the outline (outside the
+     rectangle) stays visible. */
+#map-frame {
+  position: absolute;
+  left: 40px;
+  top: 40px;
+  width: 320px;
+  height: 220px;
+  box-sizing: border-box;
+  border: 10px solid rgba(255, 176, 46, 0.55);
+  border-radius: 28px;
+  outline: 4px solid rgba(255, 176, 46, 0.95);
+}
+
+#chip {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: rgba(16, 18, 24, 0.85);
+  font-size: 14px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.panel {
+  position: fixed;
+  left: 40px;
+  top: 290px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 16px;
+  background: rgba(16, 18, 24, 0.75);
+  border-radius: 12px;
+}
+
+.big {
+  font-size: 36px;
+  font-weight: bold;
+  font-variant-numeric: tabular-nums;
+}
+
+.label {
+  font-size: 13px;
+  color: #a0a8b8;
+}

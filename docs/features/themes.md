@@ -3,7 +3,9 @@
 Status 2026-12-01. **Read "The app side (I7)" first: it is what the app does now** (config
 fields, host, pacing, hide / pause, fallback), then "Test mode (I8)" (`--test-overlay`,
 `--screenshot`), "The runtime download (I10)" (how the Chromium runtime gets onto the machine)
-and "The sandbox (I23)" (Chromium's sandbox, on by default, and what it does not cover).
+"The sandbox (I23)" (Chromium's sandbox, on by default, and what it does not cover) and "The
+minimap for themes (I13)" (a theme places the app's minimap; the page-side API is
+`docs/themes/api.md`).
 Everything from "What was built" down to "Verdict
 on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
 "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
@@ -118,7 +120,8 @@ packet's time, see `docs/themes/data.md` `time`).
   not render. It sends the `data` line **first** (so the page can start working at once) and the
   overlay presents when the helper's `frame` line arrives (`web_event`). The helper paints at most
   60 times a second, so presented frames per second equal packets per second (measured 60.0 / 60.0;
-  a page that ignores data and does not animate presents nothing).
+  a page that ignores data and does not animate presents nothing, **except** that a page that
+  placed the minimap gets it drawn on the packet: see "The minimap for themes", "Pacing").
 * The existing rule stays: a new frame waits for the compositor's frame callback of the previous
   one (`frame_pending`), swap interval 0. A frame that was not committed (torn read, nothing new)
   does not request a callback.
@@ -1037,9 +1040,22 @@ the real feature still has to decide about restarting the helper or falling back
 ## The runtime download (I10, D9, D23)
 
 Status 2026-12-01. `src/htmltheme/runtime.rs` installs the Chromium runtime into
-`<app data>/web-runtime/` (the folder `host::find_runtime` already looks in). **Nothing calls it
-yet:** the Overlay tab's Theme page (I12) does, and shows the progress. Until then
-`FORZA_WEB_RUNTIME` (a folder) is the way to point the helper at a runtime.
+`<app data>/web-runtime/` (the folder `host::find_runtime` already looks in). **The Overlay tab's
+Theme page (I12) calls it:** `status`, `install` (on its own thread, with the progress bar),
+`remove` and `missing_system_libs`. `FORZA_WEB_RUNTIME` (a folder) still points the helper at a
+runtime that was not installed by the app (development). The Theme page edits `overlay.renderer`,
+`overlay.theme` and `theme_network` (see "The Theme page" in `docs/features/overlay.md`), and its
+test-mode switch starts a second instance of the app with `--test-overlay <id> --scenario <name>`.
+`host::find_runtime` is unchanged; the gate that keeps the Html renderer from being used without a
+runtime lives in `app.rs` (`ThemePage::html_allowed`, checked where the overlay's renderer is
+chosen).
+
+**Development override.** `FORZA_WEB_RUNTIME_DEV=1` together with
+`FORZA_WEB_RUNTIME_URL=http://127.0.0.1:PORT/<archive>.tar.bz2` makes `install()` fetch that
+archive over plain http from a local server (one stderr line says so). Checksum, size and file list
+stay pinned, so only the pinned archive can be installed this way; without the `DEV` flag the URL
+variable is ignored. *Why:* the Theme page's download can be tried end to end (progress, cancel,
+errors) without the 300 MB going over the network each time.
 
 ### API (what the Theme page builds on)
 
@@ -1200,17 +1216,186 @@ The real run is the ignored test `htmltheme::runtime::tests::real_install`
 (`FORZA_RUNTIME_E2E_DIR=<scratch app data> cargo test --release htmltheme::runtime::tests::real_install -- --ignored --nocapture`;
 with `FORZA_RUNTIME_E2E_URL=http://...` it takes the pinned archive from a local server instead).
 
-### Not done / for the following steps
+### Not done
 
-- **Nothing in the app calls it yet** (I12). `host::find_runtime` still only checks for `libcef.so`,
-  not the marker, so a folder that `status()` calls `Partial` is accepted by the helper start-up. The
-  Theme page should offer *install* on anything but `Ready`, and call `missing_system_libs`.
+- `host::find_runtime` still only checks for `libcef.so`, not the marker, so a folder that
+  `status()` calls `Partial` is accepted by the helper start-up. The Theme page offers *install* on
+  anything but `Ready` and shows `missing_system_libs`, which is what keeps a user away from it.
 - **Windows** (I19): the module compiles there (no free-space check, no strip step) but the pinned
   archive is the Linux one; a Windows pin and file list are still to be added.
 - `chrome-sandbox` is installed but not made setuid (that needs root) and **not used** (I23: the
   namespace sandbox needs no file, and Chromium looks for the setuid one next to the helper, not
   in the runtime). It could be dropped from the file list (32 KB).
 - Two app processes installing at once are not guarded.
+
+## The minimap for themes (I13, D12, D19)
+
+Status 2026-12-01. A theme can ask the app to draw **the app's own minimap** (the HUD minimap,
+`hud/minimap.rs`, on the shared renderer `maprender`) at a rectangle of its choosing, **below or
+above the theme's own picture**. The page-side API and what a theme author needs to know is
+`docs/themes/api.md`; this section is the app side.
+
+**Decisions and why.**
+
+* **D12: the theme uses the app's minimap, with its own map settings. It cannot build the map
+  itself.** The satellite image, the terrain and the 3D view are big, come from the user's game
+  install and cost a GPU pass; a theme that needs a map says where, how it looks and which layers.
+* **D19: the theme tells the app where; the picture is not handed into the page.** A page that got
+  the map as pixels would also get the raw satellite image (D11: never handed to a theme) and the
+  app would pay for a texture upload per frame. The theme only places a rectangle, so the map is
+  drawn on the overlay surface by the app, in the same GL context as the page's picture.
+* **D10: with the HTML renderer no built-in HUD module is drawn except this minimap.** The module
+  selector, Drive cluster, Race and notifications do not exist for a theme.
+* **D11 stays:** the page sees only `{ok: true}` (plus warnings about its own input) or an error
+  about its own input. No pixels, no map data, no file paths, no co-op join codes.
+
+### Message flow
+
+```
+page   forza.minimap.set({x,y,width,height, shape, radius, layer, settings})        forza.js
+         -> forza.call("minimap.set", opts)         (the existing call path: id, 256 KiB, 500/s)
+helper   browser process re-checks size / name / rate, forwards {"t":"call",...} on stdout
+host     reader thread (htmltheme/host.rs, `answer_call`) -> hud::placement::parse   <- the trust boundary
+           ok:  Shared.map (MapSlot).set(rect, style)  -> {"t":"reply","ok":true,"result":{"ok":true[,"warnings":[...]]}}
+           err: {"t":"reply","ok":false,"error":"x must be a number, got null (...)"}
+         HostEvent::Placement (queued once, only when the slot changed in a way the overlay has to
+           look at: first placement, a new style, a clear)
+overlay  WebHub (overlay/web.rs) reads the slot at each draw: Supervisor::placement()
+           -> map_rect(), merged_cfg(), Renderer::frame_theme_map()  (overlay/render.rs)
+           -> hud::Hud::draw_map_only() -> hud::minimap::draw(...)  the built-in minimap's own code
+```
+
+The helper does not know the call: it forwards any `forza.call` and the app answers. The only
+helper changes are additive: `{"t":"loading"}` (a main frame starts loading: see "State
+lifetime") and `ready.api` `"1.1"`. An app that predates the `loading` line would only keep a
+placement of the page before a reload until the next `minimap.set`.
+
+### The trust boundary: `hud/placement.rs`
+
+`placement::parse(&serde_json::Value) -> Result<Parsed, String>` is the only place the page's
+values are looked at. **Strict struct, finite and clamped numbers, whitelisted enums, bounded
+lists.** `x`, `y`, `width` and `height` are required numbers. NaN and Infinity cannot be sent over
+JSON (they arrive as `null`), and the message says so. `width`/`height` of 0 or less is refused;
+too big or too small is **clamped with a warning** (`width 1e9 is outside 20 to 2000, using
+2000`) instead of refused, because a rectangle that changes size with the page's layout should
+degrade, not vanish: the clamps are `SIZE_RANGE` 20..2000 px, `POS_LIMIT` ±32768, zoom 50..6000
+m, angle 5..80°. Unknown keys are a warning (the page's text is capped in the message), a wrong
+type or an unknown enum value is an error that names the field, the allowed values and the value
+the page sent. Lists (`poiCategories`) are bounded to 64 items and refused before they are
+iterated (a 10 000-item list costs one length check). Colours are `#rgb` / `#rrggbb` only.
+
+**The theme's settings sit on the user's config, they do not replace it** (`Style::apply`): the
+page's choice wins for what it set, everything it left out stays the user's value (a theme that
+says only `zoom` still gets the user's layers and view mode). The merge is made once per
+(style, user config) pair (`merged_cfg`, keyed on `Arc` pointers) and not per frame.
+
+**`MapSlot`** (`Mutex<{current, pending, style_at}>`, one per helper start) holds the placement.
+The rectangle is stored as it comes (cheap, per frame: `follow` sends one per frame while the
+element moves). The **style** (shape, radius, layer, settings) is held behind an `Arc` that stays
+the same while it does not change, and a *changed* style is applied at most every 250 ms
+(`STYLE_INTERVAL`, the newest wins), so a page that flips settings every frame costs one config
+merge and one 3D-scene rebuild four times a second at most. A moving rectangle never wakes the
+overlay by itself: it is read at the next draw.
+
+### Draw order and GL state
+
+The overlay surface has one framebuffer. `WebHub::draw` makes two passes and the one that comes
+first clears it:
+
+* `layer: "below"`: `Renderer::frame_theme_map(.., clear = true)` (the minimap, with the clear),
+  then the page's quad (`GlParts::draw(.., clear = false)`), which is premultiplied alpha, so the
+  page's transparent pixels let the map show through and its opaque frame covers the map's edge.
+* `layer: "above"`: the page's quad (clear), then the minimap over it.
+
+The minimap pass is `egui_glow` plus, in the 3D view, the `gl3d` scene (the same code and
+`Painter` as the built-in HUD's minimap, in the `Renderer` that exists anyway; `Renderer`
+gained a second `Hud` (`theme_hud`) and `CoopLayer` so the theme's minimap and the Internal
+path's never share animation state). **State in both directions** (`GlParts::prepare`): before
+the quad, framebuffer 0, scissor, depth, stencil, cull face, depth mask, colour mask, blend
+equation, active texture and viewport are reset, because `egui_glow` leaves the scissor test on
+and the `gl3d` scene can leave the depth mask, the stencil test and the blend equation changed;
+the other direction needs nothing (`egui_glow` sets all of its state at the start of its pass and
+only needs framebuffer 0 bound, which `prepare` guarantees). `Renderer::paint` got a
+`clear: Option<[f32; 4]>` so a pass over an earlier one does not wipe it.
+
+* **The minimap's rectangle** is drawn at the fixed scale 1 (`design px = surface px`, which is
+  also what the 20..2000 clamp assumes). **`circle`** is the biggest centred square of the
+  rectangle. A rectangle fully off the surface draws nothing; one partly off is clipped by the
+  surface.
+* **The same fade as the page:** the map's alpha is `fade * settings.opacity`, `fade` being the
+  page's own fade (`hud::anim::fade_step`). A hidden overlay (hotkey, game paused) fades both out
+  together, and when the fade has ended and the surface is destroyed the placement is kept (the
+  page does not know it was hidden); a show draws it again.
+* **Not touched:** the built-in renderer. The `Internal` path calls `frame_at` as before: its
+  body is the old closure moved verbatim into `feed_map`, the order of calls is unchanged, and
+  `paint` gets `Some(clear)` where it used to clear. Proof: `cargo test render_spec_states
+  -- --ignored`.
+
+### Pacing: when is the minimap drawn?
+
+The rule of the HTML path stays: **one picture per telemetry packet, presented when the helper's
+`frame` line arrives** ("Pacing and order"). The minimap moves with every packet (the car), but a
+**static page** (one that does not repaint when data arrives) produces no helper frame, so nothing
+would be presented and the map would freeze.
+
+`WebHub` therefore learns from the page, per placement (`Pace`):
+
+* **Default: the page's pictures carry the minimap** (the page changes with data; measured
+  frames = packets = 60/s, the map is drawn in the same pass as the picture).
+* A packet that is **not followed by a picture within 25 ms** (`MAP_CHECK`; the helper paints
+  within about 20 ms of data) switches this placement to **per packet**: the minimap is drawn on
+  the packet itself, at most every 8 ms (`MAP_MIN_GAP`), drawing the helper's *last* picture
+  under or over it (the texture is kept). A picture that arrives within 25 ms of a packet
+  switches back.
+* The overlay wakes by the same timers as before (`ANIM_FRAME` for the fade, `pacing::next_wake`
+  for easing while no packets come, plus the end of the 25 ms wait), so a map that is still easing
+  (the camera catching up, 3D data still loading) keeps frames coming for as long as it needs.
+
+*Why this and not "draw the minimap at every packet always":* with a page that repaints on every
+packet that would draw the map twice per packet (once for the packet, once for the helper's
+picture), doubling the GPU time of the minimap. *Why not "only with the page's pictures":* a static
+page with a map (the first version of most themes) would show a frozen map. Measured (headless
+sway, 1080p, debug app build, overlay thread CPU, `FORZA_OVERLAY_THEME_STATS=1`): no minimap 5.4 to
+6.6 %; minimap, page repaints on data 9.9 to 10.9 % (60.0 frames/s = 60.0 packets/s); minimap,
+static page 6.5 to 7.8 % (60.0 minimap-only draws/s = 60.0 packets/s); minimap, page animated
+by CSS 9.9 to 11.1 %.
+
+The stats line has a new count, `minimap-only draws`, for those draws.
+
+### State lifetime
+
+The placement belongs to the **page load**: it is dropped, and the page must place it again, when
+
+* the page **reloads** or navigates (the helper sends `{"t":"loading"}` for every main frame
+  that starts loading; `reader` clears the slot and queues `HostEvent::Placement`),
+* the theme's **files change** (test mode: that is a reload),
+* the **helper restarts** (the slot lives in the host's `Shared`, which is made per helper
+  start; between the helper dying and the new page loading no map is drawn),
+* the theme or the renderer **changes** (the supervisor stops the host; the slot goes with it).
+
+It is **kept** over hide / show (the surface is destroyed and made again, the page and its slot
+live on). `Renderer::theme_map_off()` frees the minimap's GPU objects (3D scene, textures) when
+the placement goes away, so a theme that stops placing it leaves nothing behind.
+
+### Test mode, screenshots, no game install
+
+* `--test-overlay`: the minimap is the real one with **fake data** (`htmltheme::fake`): the car at
+  about x -8540, z 6738, a fake navigation route and three fake co-op players, read-only (nothing
+  is written to the user's config or the co-op state; the fake inputs are the same `nav_at` /
+  `coop_at` that the data line carries, taken from `Feed::last` so the map and the page agree).
+* `--screenshot` renders **the page only**: there is no overlay and no GL there, and building a
+  second renderer for it was rejected (it would drift from the real one). When a placement was
+  set, one line goes to stderr (`note: the page placed the app's minimap at ...`) and the
+  rectangle stays transparent. See `docs/themes/testing.md`.
+* **No game install** (or no map data): the minimap degrades visibly but cleanly: the satellite
+  image and the roads are not there, so the rectangle shows the map's frame, compass, the
+  navigation route and the co-op players over whatever is behind it (the theme's picture
+  below, the game above), and the log says `overlay: season map failed to load: no Forza
+  Horizon 6 install found`. Nothing crashes and the page gets the same `{ok: true}`.
+* **First start:** the map layers and the 3D terrain load in the background (about 2 s and 5 s
+  with a warm cache, about 5 s and 12 s on the first start of a new data folder). Until then the
+  map shows what is ready (the satellite image, the route, the players), as the built-in minimap
+  does.
 
 ## Helper protocol (I4)
 
@@ -1288,8 +1473,9 @@ those two plain words are accepted in both modes.
 
 | Line | When, and fields |
 |---|---|
-| `{"t":"ready","protocol":1,"api":"1.0","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
+| `{"t":"ready","protocol":1,"api":"1.1","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
 | `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
+| `{"t":"loading"}` | A main frame starts loading a document (first load, `reload`, a navigation). Added in I13 (additive): what the previous page asked of the app (the minimap's place) is gone. |
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
 | `{"t":"call","id":N,"name":"...","payload":<JSON>}` | The page called `forza.call(name, payload)`. `id` is unique per page load. Answer with a `reply`, or ignore it (the page's promise rejects after 30 s). `name` is 1 to 128 bytes, `payload` defaults to `null`, the page's whole message is at most 256 KiB. |
 | `{"t":"console","level":"debug"\|"info"\|"warning"\|"error","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page (`console.log` arrives as `info`, `console.warn` as `warning`). |
@@ -1559,7 +1745,7 @@ helper's processes; local TCP and UDP listeners standing in for "the outside"):
 | Granted page that tries the local listener every way (`fetch`, WebSocket, beacon, image, stylesheet, favicon link, prefetch, preconnect, iframes made three ways, a form into an iframe, `localhost`, `[::1]`, `192.168.1.1`, workers from a file, a `blob:` and a `data:` URL with `fetch`, WebSocket and `WebTransport`, `WebTransport` and WebSocket from the page, WebRTC) and navigates the top frame six ways | listener: **0 TCP connections, 0 UDP datagrams**; every top-frame navigation refused (`blocked`, `navigation: true`); the page still at its own URL; `RTCPeerConnection`, `RTCDataChannel` and `WebTransport` are `undefined` |
 | The same page, network off | listener: 0 connections, 0 datagrams; the workers' `WebTransport` refused by the CSP |
 
-### The `forza` script API, version 1.0
+### The `forza` script API, version 1.1
 
 `assets/theme-api/forza.js`, embedded in the helper with `include_str!` (rebuild the helper after
 changing it). It is **one function expression** `(function (send) { ... })`.
@@ -1574,12 +1760,22 @@ only `window.forza`: `send` and `deliver` are an argument and a closure variable
 (verified: no `send`, `deliver` or `__forza` on `window`). Other frames (`about:blank`) get no API.
 
 ```
-forza.version          "1.0"
+forza.version          "1.1"
 forza.data             latest data object (the "d" of the app's data line), null before the first
 forza.onData(cb)       cb(data) for each data object that arrives from now on; returns unsubscribe()
 forza.call(name, p)    send {name, payload} to the app; Promise of the app's reply (its result),
                        rejected on an error reply, after 30 s, over 256 KiB, or for a bad name
+forza.minimap.set(o)   place the app's minimap (1.1, see "The minimap for themes"): Promise of
+                       {ok:true[,warnings]}, rejected with the reason
+forza.minimap.clear()  take it away
+forza.minimap.follow(element[, o])   keep it on a DOM element; returns stop()
 ```
+
+Version 1.1 (I13) only **added** `forza.minimap`; it is built on `forza.call` (`minimap.set`,
+`minimap.clear`) and keeps `forza` frozen, `send` and `deliver` private. `follow` reads the
+element's rectangle and CSS corner radius with `requestAnimationFrame` and sends only when
+they changed. The API also captures `console.warn`, `requestAnimationFrame`,
+`cancelAnimationFrame` and `getComputedStyle` before the page runs, like the other functions.
 
 * `forza` is frozen and defined on `globalThis` as non-writable and non-configurable: a theme
   cannot replace it by accident (assigning to it is ignored; in strict mode it throws).
@@ -1588,9 +1784,11 @@ forza.call(name, p)    send {name, payload} to the app; Promise of the app's rep
   is logged with `console.error` and does not stop the others.
 * The API captures `JSON.parse`, `JSON.stringify`, `setTimeout`, `clearTimeout` and
   `console.error` before the page runs, so a page that replaces them cannot break the API.
-* `forza.call` that nobody answers is just a message; add `.catch(() => {})` when the promise is
-  not used, or its rejection is reported in the console.
-* **Adding to the API later** (settings, minimap placement ...): add a member to `forza`; for
+* Since I13 the app answers every `forza.call`: `minimap.set` and `minimap.clear` as described
+  in "The minimap for themes", anything else with the error `unknown call` (so a call with another
+  name rejects at once instead of after 30 s). Add `.catch(() => {})` when the promise is not
+  used, or its rejection is reported in the console.
+* **Adding to the API later** (settings ...): add a member to `forza`; for
   something the app pushes into the page, a handler `handlers.<kind>` in `forza.js` and a new
   command type in `ctl.rs` that `browser.rs` forwards as the process message `forza.msg
   [kind, json]` (`reply` is the model). Page to app needs only a new `name` for `forza.call`; the

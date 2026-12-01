@@ -19,13 +19,17 @@ use egui_glow::glow::{self, HasContext};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{LoopHandle, RegistrationToken};
 
+use super::pacing::{next_wake, ANIM_FRAME};
+use super::render::{Renderer, ThemeMap};
 use super::snapshot::{hud_clock, HudSnapshot};
-use crate::config::OverlayRenderer;
+use crate::config::{OverlayConfig, OverlayRenderer};
 use crate::coop::CoopReader;
 use crate::htmltheme::data::{ThemeFrame, ThemeInputs, UserSettings};
 use crate::htmltheme::host::{proto, EventTx, HostEvent, Supervisor, Want};
 use crate::htmltheme::ThemeStatus;
 use crate::hud::minimap::CoopInput;
+use crate::hud::placement::{Layer, Placement, Shape, Style};
+use crate::nav::NavView;
 
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -40,13 +44,17 @@ fn thread_cpu_ns() -> u64 {
 /// fake notifications).
 struct Feed {
     coop: Option<CoopReader>,
+    /// The route and the co-op players the **last** data frame was built from: the minimap a
+    /// theme placed is drawn from the same state, so the page and the map never disagree (and in
+    /// test mode the map shows the fake route and players too).
+    last: Option<(NavView, CoopInput)>,
 }
 
 impl Feed {
     /// The `data` payload for one packet: the listener's snapshot, the route (`nav::view()`) and
     /// the co-op players, read here on the overlay thread because the UI loop stops while the game
     /// covers the window. Empty when it cannot be serialised (nothing is sent then).
-    fn json(&self, snap: &HudSnapshot, now: f64) -> String {
+    fn json(&mut self, snap: &HudSnapshot, now: f64) -> String {
         let (nav, coop) = match crate::htmltheme::testmode::active() {
             // Test mode: the script's route and teammates for the packet's own script time.
             Some(s) => {
@@ -63,11 +71,53 @@ impl Feed {
         };
         let u = snap.user;
         let settings = UserSettings { use_mph: snap.use_mph, use_fahrenheit: u.use_fahrenheit, use_bar: u.use_bar, language: u.language };
-        serde_json::to_string(&ThemeFrame::build(&ThemeInputs { snapshot: snap, nav: &nav, coop: &coop, settings, now })).unwrap_or_default()
+        let json = serde_json::to_string(&ThemeFrame::build(&ThemeInputs { snapshot: snap, nav: &nav, coop: &coop, settings, now })).unwrap_or_default();
+        self.last = Some((nav, coop));
+        json
     }
 }
 
-/// What [`WebHub::draw`] did.
+/// A packet's wake may redraw the minimap only this soon after the last drawn frame (a picture
+/// of the page drawn just before it already used nearly the same data).
+const MAP_MIN_GAP: Duration = Duration::from_millis(8);
+/// How long after a packet the page may take to answer it with a picture. Past it, the page is
+/// taken not to answer data with pictures (a static page), and the minimap is redrawn on every
+/// packet by itself. The helper paints within about 20 ms of data (measured, "Latency").
+const MAP_CHECK: Duration = Duration::from_millis(25);
+
+/// The user's config with the theme's minimap choices on top, kept while neither changed
+/// (`hud::placement::Style::apply`), so a moving rectangle clones nothing.
+struct Merged {
+    style: Arc<Style>,
+    user: Arc<OverlayConfig>,
+    cfg: Arc<OverlayConfig>,
+}
+
+fn merged_cfg(cache: &mut Option<Merged>, style: &Arc<Style>, user: &Arc<OverlayConfig>) -> Arc<OverlayConfig> {
+    if let Some(m) = cache.as_ref().filter(|m| Arc::ptr_eq(&m.style, style) && Arc::ptr_eq(&m.user, user)) {
+        return m.cfg.clone();
+    }
+    let mut c = (**user).clone();
+    style.apply(&mut c);
+    let cfg = Arc::new(c);
+    *cache = Some(Merged { style: style.clone(), user: user.clone(), cfg: cfg.clone() });
+    cfg
+}
+
+/// Where on the surface a placement is drawn: its rectangle, a circle as the biggest centred
+/// square of it. `None` = nothing of it is on the surface.
+fn map_rect(p: &Placement, [sw, sh]: [u32; 2]) -> Option<egui::Rect> {
+    let r = p.rect;
+    let (x, y, w, h) = if p.style.shape == Shape::Circle {
+        let d = r.w.min(r.h);
+        (r.x + (r.w - d) / 2.0, r.y + (r.h - d) / 2.0, d, d)
+    } else {
+        (r.x, r.y, r.w, r.h)
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+    rect.intersects(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sw as f32, sh as f32))).then_some(rect)
+}
+
 /// After a show (or a helper start) no picture is presented until this long after the first data
 /// line that followed: the helper's first frame after a `resume` is the page as it was before the
 /// hide, painted before it had seen any new data (measured: 4 s old values). The page needs the
@@ -76,6 +126,7 @@ impl Feed {
 /// then shows its resume frame, which is right for it. The show's fade-in (160 ms) hides the wait.
 const SETTLE: Duration = Duration::from_millis(50);
 
+/// What [`WebHub::draw`] did.
 pub enum Draw {
     /// Nothing to show yet (the helper is starting, or no frame newer than the show has arrived,
     /// or the upload was torn): the caller neither swaps nor asks for a frame callback, and keeps
@@ -101,6 +152,8 @@ struct Stats {
     swap: Vec<u32>,
     pkt: Vec<u32>,
     frames: u64,
+    /// Draws without a new picture of the page (the minimap alone, on a packet).
+    map_only: u64,
     packets: u64,
     skipped: u64,
     torn: u64,
@@ -134,10 +187,12 @@ impl Stats {
         }
         let cpu = 100.0 * (thread_cpu_ns() - c0) as f64 / (secs * 1e9);
         eprintln!(
-            "overlay: theme stats: {:.1} s, {} frames presented ({:.1}/s), {} data lines sent ({:.1}/s), skipped {}, torn {}, us min/med/p95/max: paint->swap {} | copy {} | upload {} | swap {} | packet->swap {}, overlay thread cpu {cpu:.1}%",
+            "overlay: theme stats: {:.1} s, {} frames presented ({:.1}/s), {} minimap-only draws ({:.1}/s), {} data lines sent ({:.1}/s), skipped {}, torn {}, us min/med/p95/max: paint->swap {} | copy {} | upload {} | swap {} | packet->swap {}, overlay thread cpu {cpu:.1}%",
             secs,
             self.frames,
             self.frames as f64 / secs,
+            self.map_only,
+            self.map_only as f64 / secs,
             self.packets,
             self.packets as f64 / secs,
             self.skipped,
@@ -151,7 +206,7 @@ impl Stats {
         for v in [&mut self.total, &mut self.copy, &mut self.upload, &mut self.swap, &mut self.pkt] {
             v.clear();
         }
-        (self.frames, self.packets, self.skipped, self.torn) = (0, 0, 0, 0);
+        (self.frames, self.map_only, self.packets, self.skipped, self.torn) = (0, 0, 0, 0, 0);
         self.window = Some((Instant::now(), thread_cpu_ns()));
     }
 }
@@ -214,13 +269,52 @@ pub struct WebHub {
     pending: Option<Pending>,
     /// The supervisor's deadline timer (ready timeout, restart backoff).
     timer: Option<RegistrationToken>,
+    // ---- the minimap the page placed (`hud::placement`) ----
+    /// The merged config of the minimap drawn last ([`merged_cfg`]).
+    merged: Option<Merged>,
+    /// A placement was drawn on the last frame (so its GPU objects have to go when it is not).
+    map_on: bool,
+    /// The last minimap pass was still easing or waiting for 3D data: frames are wanted.
+    map_busy: bool,
+    /// When the minimap is drawn: on the page's pictures, or on packets ([`Pace`]).
+    pace: Pace,
+}
+
+/// The minimap moves with every packet, and a static page produces no picture for it. Pictures
+/// of the page are the usual pace (a page that shows data changes with every packet), and a page
+/// that does not answer a packet with a picture within [`MAP_CHECK`] is taken to be static: then
+/// the minimap is drawn on each packet by itself. A picture arriving after a packet flips back.
+#[derive(Default)]
+struct Pace {
+    /// When a packet last came while a placement existed (to tell if the page answered it).
+    last_packet: Option<Instant>,
+    /// The page does not answer data with pictures: the minimap is drawn on each packet.
+    per_packet: bool,
+    /// After this, a packet that no picture answered flips `per_packet` on.
+    check_due: Option<Instant>,
+    last_draw: Option<Instant>,
+}
+
+impl Pace {
+    /// Learn from a draw whether the page answers data with pictures (`new_frame` = this draw
+    /// uploaded a picture): one within [`MAP_CHECK`] of a packet says yes (pictures carry the
+    /// minimap again), the check running out with none says no (packets do).
+    fn observe(&mut self, new_frame: bool, now: Instant) {
+        if new_frame && self.last_packet.is_some_and(|t| now.duration_since(t) < MAP_CHECK) {
+            self.per_packet = false;
+            self.check_due = None;
+        } else if !new_frame && self.check_due.is_some_and(|t| now >= t) {
+            self.per_packet = true;
+            self.check_due = None;
+        }
+    }
 }
 
 impl WebHub {
     pub fn new(coop: Option<CoopReader>, status: ThemeStatus, tx: EventTx) -> Self {
         Self {
             sup: Supervisor::new(status, tx),
-            feed: Feed { coop },
+            feed: Feed { coop, last: None },
             gl: None,
             seen_host: None,
             last_frame: 0,
@@ -239,6 +333,10 @@ impl WebHub {
             stats: Stats::from_env(),
             pending: None,
             timer: None,
+            merged: None,
+            map_on: false,
+            map_busy: false,
+            pace: Pace::default(),
         }
     }
 
@@ -277,24 +375,42 @@ impl WebHub {
     /// One telemetry packet: build the theme frame and hand it to the helper. **First thing the
     /// packet's wake does** (before anything else), because the picture it will produce is only
     /// presented when the helper reports it, a few ms later. Never blocks.
-    pub fn on_packet(&mut self, snap: &HudSnapshot) {
+    ///
+    /// Returns true when the overlay should draw **now**, for the minimap's sake: the page placed
+    /// one, and the page does not answer data with pictures (a static page), so no helper frame
+    /// will carry this packet's minimap (see "The minimap for themes" in `docs/features/themes.md`).
+    pub fn on_packet(&mut self, snap: &HudSnapshot) -> bool {
         if !self.up || self.sup.shm().is_none() {
-            return; // hidden (the helper would drop it) or nothing running
+            return false; // hidden (the helper would drop it) or nothing running
         }
         let json = self.feed.json(snap, hud_clock());
-        if !json.is_empty() {
-            self.sup.send_data(&json);
-            self.stats.packets += 1;
-            let gen = Some(self.sup.generation());
-            if self.data_gen != gen {
-                self.data_gen = gen; // a new helper: its first picture is held back like after a show
-                self.awaiting_data = true;
-                self.settle_until = None;
-            }
-            if std::mem::take(&mut self.awaiting_data) {
-                self.settle_until = Some(Instant::now() + SETTLE);
-            }
+        if json.is_empty() {
+            return false;
         }
+        self.sup.send_data(&json);
+        self.stats.packets += 1;
+        let gen = Some(self.sup.generation());
+        if self.data_gen != gen {
+            self.data_gen = gen; // a new helper: its first picture is held back like after a show
+            self.awaiting_data = true;
+            self.settle_until = None;
+        }
+        if std::mem::take(&mut self.awaiting_data) {
+            self.settle_until = Some(Instant::now() + SETTLE);
+        }
+        if self.sup.placement().is_none() {
+            self.pace.last_packet = None;
+            self.pace.check_due = None;
+            return false;
+        }
+        let now = Instant::now();
+        self.pace.last_packet = Some(now);
+        if self.pace.per_packet {
+            return self.have_fresh && self.pace.last_draw.is_none_or(|t| now.duration_since(t) >= MAP_MIN_GAP);
+        }
+        // The page is taken to answer with a picture; if none comes in time, it does not.
+        self.pace.check_due.get_or_insert(now + MAP_CHECK);
+        false
     }
 
     /// Holding the picture back (see [`SETTLE`]): no frame of this show / helper may be presented yet.
@@ -302,12 +418,23 @@ impl WebHub {
         !self.have_fresh && (self.awaiting_data || self.settle_until.is_some_and(|t| Instant::now() < t))
     }
 
-    /// When the overlay must try again although no helper frame will wake it: the end of the hold.
+    /// When the overlay must try again although no helper frame will wake it: the end of the hold,
+    /// or the end of the wait for a picture that answers a packet (minimap only).
     pub fn wake_in(&self) -> Option<Duration> {
-        if self.have_fresh {
-            return None;
+        let now = Instant::now();
+        let hold = if self.have_fresh { None } else { self.settle_until.map(|t| t.saturating_duration_since(now)).filter(|d| !d.is_zero()) };
+        let check = self.pace.check_due.map(|t| t.saturating_duration_since(now));
+        match (hold, check) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        self.settle_until.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
+    /// When the overlay must draw again after a frame although no picture or packet may come: the
+    /// fade is running, the minimap is easing (as the built-in HUD's pacing: only when packets
+    /// stopped), or [`Self::wake_in`]. `since_ping` = time since the last packet's wake.
+    pub fn wake(&self, fading: bool, since_ping: Option<Duration>) -> Option<Duration> {
+        [fading.then_some(ANIM_FRAME), next_wake(self.map_busy, since_ping), self.wake_in()].into_iter().flatten().min()
     }
 
     /// The snapshot's target visibility differs from the one of the last wake: a fade starts, and
@@ -323,6 +450,9 @@ impl WebHub {
 
     /// The helper said something. True = a picture newer than the last presented one is waiting.
     pub fn on_event(&mut self, gen: u64, ev: HostEvent) -> bool {
+        if ev == HostEvent::Placement {
+            return self.sup.on_placement(gen); // the minimap appeared, vanished or changed: draw
+        }
         let frame = self.sup.on_event(gen, ev);
         frame && self.sup.shm().and_then(|s| s.latest()).is_some_and(|m| m.frame > self.last_frame)
     }
@@ -367,7 +497,7 @@ impl WebHub {
     /// Upload the newest frame (if there is a new one) and draw it over the whole surface with the
     /// fade as alpha. Needs the context current with the window surface bound. After a `Drew`, GL
     /// state is left as `GlParts::draw` documents.
-    pub fn draw(&mut self, gl: &Arc<glow::Context>, size: [u32; 2], snap: Option<&HudSnapshot>) -> Draw {
+    pub fn draw(&mut self, gl: &Arc<glow::Context>, rend: &mut Renderer, size: [u32; 2], snap: Option<&HudSnapshot>) -> Draw {
         let draw0 = proto::now_ns();
         self.follow_host();
         if self.gl.is_none() {
@@ -430,6 +560,7 @@ impl WebHub {
             self.stats.torn += 1;
             self.tex_torn = true; // the texture now holds a mix of two frames
         }
+        self.pace.observe(fresh.is_some(), Instant::now());
         if !self.have_fresh {
             // The helper has no picture for us yet: clear what is on the surface (the built-in HUD
             // of before the theme took over, or an old picture), once.
@@ -450,7 +581,39 @@ impl WebHub {
         if self.fade <= 0.0 && target == 0.0 {
             self.last_now = None; // fully hidden: the next show starts its fade from 0 again
         }
-        parts.draw(gl, size, self.fade);
+        // The minimap the page placed (`hud::placement`), under or over the page's picture. Both
+        // are drawn by the same code as the built-in HUD's minimap; the passes share the surface,
+        // so the one that comes first clears it and the other draws over what is there.
+        let placed = self.sup.placement();
+        if placed.is_none() && std::mem::take(&mut self.map_on) {
+            rend.theme_map_off(); // the page took its minimap away: free its GPU objects
+        }
+        let map = placed.as_ref().zip(snap).filter(|_| self.fade > 0.0).and_then(|(p, s)| map_rect(p, size).map(|r| (p, s, r)));
+        match map {
+            None => {
+                parts.draw(gl, size, self.fade, true);
+                self.map_busy = false;
+            }
+            Some((p, snap, rect)) => {
+                self.map_on = true;
+                let cfg = merged_cfg(&mut self.merged, &p.style, &snap.cfg);
+                let themed = HudSnapshot { cfg, ..snap.clone() };
+                let (nav, coop) = self.feed.last.clone().unwrap_or_else(|| (NavView::default(), CoopInput { in_session: false, remotes: Vec::new(), waypoints: Vec::new() }));
+                let m = ThemeMap { snap: &themed, rect, alpha: self.fade * p.style.settings.opacity(), nav, coop };
+                self.map_busy = match p.style.layer {
+                    Layer::Below => {
+                        let out = rend.frame_theme_map(size, m, true);
+                        parts.draw(gl, size, self.fade, false);
+                        out.busy
+                    }
+                    Layer::Above => {
+                        parts.draw(gl, size, self.fade, true);
+                        rend.frame_theme_map(size, m, false).busy
+                    }
+                };
+            }
+        }
+        self.pace.last_draw = Some(Instant::now());
         if self.stats.finish {
             // SAFETY: the context is current.
             unsafe { gl.finish() };
@@ -473,7 +636,15 @@ impl WebHub {
             return;
         }
         let swapped = proto::now_ns();
-        let Some(p) = self.pending.take() else { return };
+        let map_only = self.pending.is_none() && self.map_on;
+        let Some(p) = self.pending.take() else {
+            if map_only {
+                self.stats.window.get_or_insert_with(|| (Instant::now(), thread_cpu_ns()));
+                self.stats.map_only += 1;
+                self.stats.report();
+            }
+            return;
+        };
         let st = &mut self.stats;
         st.window.get_or_insert_with(|| (Instant::now(), thread_cpu_ns()));
         let us = |a: u64, b: u64| (b.saturating_sub(a) / 1000) as u32;
@@ -601,35 +772,50 @@ impl GlParts {
 
     /// Set the state every clear and draw here depends on, so whatever the egui painter left
     /// behind does not matter.
-    fn prepare(gl: &glow::Context, [w, h]: [u32; 2]) {
+    ///
+    /// `clear` = also clear the surface to transparent; false when something was drawn on it before
+    /// this pass (the minimap under the page's picture). Besides what the quad itself needs, it
+    /// undoes what the passes of the minimap leave behind: `egui_glow` leaves the scissor test on
+    /// and the 3D scene (`maprender::gl3d`) can leave the depth mask, the stencil test and the
+    /// blend equation changed. The reverse direction needs nothing: `egui_glow` sets all of its
+    /// own state at the start of its pass, and only needs framebuffer 0 bound, which this does.
+    fn prepare(gl: &glow::Context, [w, h]: [u32; 2], clear: bool) {
         // SAFETY: the context is current.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
             gl.disable(glow::CULL_FACE);
+            gl.depth_mask(true);
             gl.color_mask(true, true, true, true);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.active_texture(glow::TEXTURE0);
             gl.viewport(0, 0, w as i32, h as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            if clear {
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
         }
     }
 
     /// A transparent frame.
     fn clear(&self, gl: &glow::Context, size: [u32; 2]) {
-        Self::prepare(gl, size);
+        Self::prepare(gl, size, true);
     }
 
-    /// Draw the texture over the whole surface, scaled by `alpha` (the fade).
+    /// Draw the texture over the whole surface, scaled by `alpha` (the fade). `clear` = on a
+    /// cleared surface (the usual); false = over what an earlier pass of this frame drew (the
+    /// minimap under the page's picture).
     ///
     /// **State left changed** (not restored, on purpose: the egui painter sets its own before it
     /// draws, and a restore would need a state query per frame): BLEND is enabled with
     /// `ONE, ONE_MINUS_SRC_ALPHA`, the viewport is `0,0,w,h`, the clear colour is transparent
     /// black, SCISSOR_TEST / DEPTH_TEST / CULL_FACE are disabled, framebuffer 0 is bound and
-    /// texture unit 0 has our texture bound. A caller that draws something else in the same frame
-    /// (the later phases layer egui's minimap over or under this quad) must set what it needs first.
-    fn draw(&self, gl: &glow::Context, size: [u32; 2], alpha: f32) {
-        Self::prepare(gl, size);
+    /// texture unit 0 has our texture bound. A pass that follows (the minimap over the picture:
+    /// `egui_glow`) sets all of its own state, see [`Self::prepare`].
+    fn draw(&self, gl: &glow::Context, size: [u32; 2], alpha: f32, clear: bool) {
+        Self::prepare(gl, size, clear);
         // SAFETY: the context is current; every state the quad depends on is set here or in `prepare`.
         unsafe {
             // Premultiplied alpha, as Wayland expects.
@@ -651,4 +837,66 @@ impl GlParts {
 /// backend. Kept here so both create it the same way.
 pub fn event_channel() -> (EventTx, smithay_client_toolkit::reexports::calloop::channel::Channel<(u64, HostEvent)>) {
     smithay_client_toolkit::reexports::calloop::channel::channel()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placement(v: serde_json::Value) -> Placement {
+        let p = crate::hud::placement::parse(&v).unwrap();
+        Placement { rect: p.rect, style: Arc::new(p.style) }
+    }
+
+    #[test]
+    fn a_circle_is_the_biggest_centred_square_and_a_rect_off_the_surface_is_nothing() {
+        let c = placement(serde_json::json!({"x": 100, "y": 50, "width": 300, "height": 200, "shape": "circle"}));
+        assert_eq!(map_rect(&c, [1920, 1080]).unwrap(), egui::Rect::from_min_size(egui::pos2(150.0, 50.0), egui::vec2(200.0, 200.0)));
+        let r = placement(serde_json::json!({"x": 100, "y": 50, "width": 300, "height": 200}));
+        assert_eq!(map_rect(&r, [1920, 1080]).unwrap().size(), egui::vec2(300.0, 200.0));
+        let off = placement(serde_json::json!({"x": 5000, "y": 50, "width": 300, "height": 200}));
+        assert!(map_rect(&off, [1920, 1080]).is_none());
+        let partly = placement(serde_json::json!({"x": -100, "y": 50, "width": 300, "height": 200}));
+        assert!(map_rect(&partly, [1920, 1080]).is_some(), "partly off: still drawn, the surface clips it");
+    }
+
+    #[test]
+    fn the_merged_config_is_made_once_while_neither_the_style_nor_the_users_config_changed() {
+        let user = Arc::new(OverlayConfig::default());
+        let a = placement(serde_json::json!({"x": 1, "y": 1, "width": 100, "height": 100, "settings": {"zoom": 400}}));
+        let mut cache = None;
+        let c1 = merged_cfg(&mut cache, &a.style, &user);
+        assert!(c1.minimap_on);
+        // a moved rectangle keeps the style Arc (the slot's rule): the same config comes back
+        let c2 = merged_cfg(&mut cache, &a.style, &user);
+        assert!(Arc::ptr_eq(&c1, &c2));
+        // a new style, or a changed user config, makes a new one
+        let b = placement(serde_json::json!({"x": 1, "y": 1, "width": 100, "height": 100, "settings": {"zoom": 500}}));
+        assert!(!Arc::ptr_eq(&c1, &merged_cfg(&mut cache, &b.style, &user)));
+        let user2 = Arc::new(OverlayConfig::default());
+        assert!(!Arc::ptr_eq(&c1, &merged_cfg(&mut cache, &b.style, &user2)));
+    }
+
+    #[test]
+    fn a_page_that_answers_packets_with_pictures_keeps_the_pictures_pace_and_a_static_one_gets_packets() {
+        let t0 = Instant::now();
+        // a picture 10 ms after the packet: the page answers; the check is over
+        let mut p = Pace { last_packet: Some(t0), check_due: Some(t0 + MAP_CHECK), ..Pace::default() };
+        p.observe(true, t0 + Duration::from_millis(10));
+        assert!(!p.per_packet && p.check_due.is_none());
+        // no picture, and the check has run out: static page
+        let mut p = Pace { last_packet: Some(t0), check_due: Some(t0 + MAP_CHECK), ..Pace::default() };
+        p.observe(false, t0 + Duration::from_millis(10));
+        assert!(!p.per_packet, "too early to tell");
+        p.observe(false, t0 + MAP_CHECK);
+        assert!(p.per_packet && p.check_due.is_none());
+        // the page starts answering again (an animation began): back to the pictures' pace
+        p.last_packet = Some(t0);
+        p.observe(true, t0 + Duration::from_millis(5));
+        assert!(!p.per_packet);
+        // a picture long after the last packet says nothing
+        let mut q = Pace { per_packet: true, last_packet: Some(t0), ..Pace::default() };
+        q.observe(true, t0 + Duration::from_millis(500));
+        assert!(q.per_packet);
+    }
 }

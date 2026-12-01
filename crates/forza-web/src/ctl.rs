@@ -121,9 +121,9 @@ pub fn error_reply(id: u64, why: &str) -> String {
 /// (a member `sandbox_why`, left out otherwise). Additive: an app that does not know them ignores them.
 pub fn ready_line(sandbox: &str, why: &str) -> String {
     if why.is_empty() {
-        json!({"t": "ready", "protocol": 1, "api": "1.0", "sandbox": sandbox}).to_string()
+        json!({"t": "ready", "protocol": 1, "api": "1.1", "sandbox": sandbox}).to_string()
     } else {
-        json!({"t": "ready", "protocol": 1, "api": "1.0", "sandbox": sandbox, "sandbox_why": why}).to_string()
+        json!({"t": "ready", "protocol": 1, "api": "1.1", "sandbox": sandbox, "sandbox_why": why}).to_string()
     }
 }
 
@@ -137,6 +137,13 @@ pub fn error_line(kind: &str, msg: &str) -> String {
 
 pub fn blocked_line(url: &str, why: &str, nav: bool) -> String {
     json!({"t": "blocked", "url": url, "why": why, "navigation": nav}).to_string()
+}
+
+/// A main frame starts loading a document (a first load, a reload, a navigation): what the page
+/// before it asked the app for (the minimap's place) is gone. Additive: an app that does not
+/// know the line ignores it.
+pub fn loading_line() -> String {
+    json!({"t": "loading"}).to_string()
 }
 
 pub fn loaded_line(url: &str, status: i32) -> String {
@@ -267,6 +274,7 @@ mod tests {
             error_line("load", "x\ny"),
             blocked_line("https://example.com/?a=\"b\"", "network is off for this theme", false),
             error_reply(9, "rate limited"),
+            loading_line(),
             loaded_line("forza-theme://theme/index.html", 200),
             resized_line(1280, 720),
             delivered_line(123),

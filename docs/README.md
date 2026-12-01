@@ -43,6 +43,7 @@ The navigation reference — read these to move around the source efficiently.
 
 - [Theme folders and `theme.json`](themes/manifest.md) — the folder layout, every `theme.json` field, installing a theme and when an install is refused.
 - [The data a theme receives](themes/data.md) — every field of `forza.data`: name, type, unit, meaning, when it is `null`.
+- [The `forza` script API](themes/api.md) — everything a theme page can use: `forza.version`, `forza.data` / `onData`, `forza.call` and its limits, and the minimap (`forza.minimap.set` / `clear` / `follow`: every field, below or above the page, what a theme cannot do, reload, test mode, no game install).
 - [Testing a theme without the game](themes/testing.md) — `--test-overlay`, `--scenario`, `--screenshot`: the fake game, live reload on file changes, one picture to a PNG with no display, exit codes.
 
 ## protocol/ — the wire format

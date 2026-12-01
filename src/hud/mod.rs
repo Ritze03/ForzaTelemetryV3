@@ -14,6 +14,9 @@ pub mod layout;
 pub mod map_shared;
 pub mod minimap;
 pub mod notify;
+// Only the Linux overlay and the HTML theme host use it; Windows has no HTML renderer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod placement;
 pub mod prims;
 pub mod race;
 
@@ -136,6 +139,21 @@ impl Hud {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn scene3d_busy(&self) -> bool {
         self.map_anim.scene3d_busy()
+    }
+
+    /// Draw **only the Minimap**, at `rect` (px of the surface, one design px = one px), for an
+    /// HTML theme that placed it (`placement`, plan step I13). The same [`minimap::draw`] as the
+    /// HUD's own, with the frame size of the rectangle instead of the config's; `a` is the whole
+    /// map's alpha (the theme's fade). Returns true while the view still eases. A `Hud` used this
+    /// way draws nothing else, and nothing here touches the built-in HUD's state.
+    #[cfg(target_os = "linux")]
+    pub fn draw_map_only(&mut self, p: &Painter, rect: Rect, snap: &HudSnapshot, now: f64, a: f32, map: Option<minimap::MapTex>, coop: &minimap::CoopLayer) -> bool {
+        if a <= 0.0 {
+            *self = Self::default(); // fully faded out: forget the eased view, the next show snaps it
+            return false;
+        }
+        self.map_anim.set_frame_size(Some((rect.width(), rect.height())));
+        minimap::draw(p, &Xf { o: rect.min, s: 1.0, a }, snap, now, &mut self.map_anim, map, coop)
     }
 
     /// The cluster speed to show. With `speed_hold` the last shown value holds for

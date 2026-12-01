@@ -50,6 +50,13 @@ pub struct Renderer {
     /// `HudSnapshot`: the UI loop stops while the game covers the window); the PNG harness swaps in
     /// a synthetic view, like `layers_fn`.
     nav_fn: fn() -> crate::nav::NavView,
+    /// What draws the minimap an HTML theme placed ([`Renderer::frame_theme_map`]): its own HUD
+    /// state and co-op layer (eased view, trails), so the built-in HUD's are never touched. The
+    /// map image, the icons and the 3D objects above are shared: one season map in the GPU.
+    #[cfg(target_os = "linux")]
+    theme_hud: Hud,
+    #[cfg(target_os = "linux")]
+    theme_layer: CoopLayer,
 }
 
 impl Renderer {
@@ -73,6 +80,10 @@ impl Renderer {
             terrain_fn: crate::maprender::store::terrain,
             mesh_fn: crate::maprender::store::road_mesh,
             nav_fn: crate::nav::view,
+            #[cfg(target_os = "linux")]
+            theme_hud: Hud::default(),
+            #[cfg(target_os = "linux")]
+            theme_layer: CoopLayer::default(),
         })
     }
 
@@ -120,7 +131,7 @@ impl Renderer {
         // The 3D inputs that are still on their way (terrain loading, road mesh building): poll
         // them with frames, since nothing else would wake the overlay for them.
         let mut waiting3d = false;
-        let animating = paint(&self.ctx, &mut self.painter, self.start, size, clear, |ctx, p| {
+        let animating = paint(&self.ctx, &mut self.painter, self.start, size, Some(clear), |ctx, p| {
             if test_pattern {
                 draw_test_pattern(p, ctx.content_rect(), ctx.cumulative_pass_nr());
             }
@@ -128,56 +139,149 @@ impl Renderer {
                 hud.set_scene3d(None); // nothing is drawn, so nothing may keep asking for frames
                 return false;
             };
-            let tex = map.poll(ctx, now, snap.cfg.minimap_on);
-            // Co-op layer: teammates, trails, waypoints (empty without a session or with the
-            // minimap off). The overlay thread records the trails itself, see `CoopLayer`.
-            layer.update(coop.as_ref().map(coop_input), snap, Instant::now());
-            // Roads / POIs / race lines from the process-wide store, polled here on the overlay
-            // thread (the UI frame loop stops while the game covers the window). Only asked for
-            // while the minimap draws a layer, so nothing loads for a user who never enables one.
-            let mut layers_status = None;
-            let mut layers_data = None;
-            if snap.cfg.minimap_on && snap.cfg.map_layers.wants_layers() {
-                let l = layers_fn();
-                hud.set_icons(icons.ensure(ctx, l.data.as_ref().and_then(|d| d.icons.as_ref())));
-                layers_status = Some(l.status);
-                layers_data = l.data.clone();
-                hud.set_layers(l.data);
-            } else {
-                hud.set_layers(None);
-                hud.set_icons(icons.ensure(ctx, None));
-            }
-            // The navigation route and destination (phase L): one lock + an `Arc` clone, only while
-            // the minimap shows it. The route needs no layer data, so it is read in any case.
-            hud.set_nav(if snap.cfg.minimap_on && snap.cfg.map_layers.nav_route.on { nav_fn() } else { Default::default() });
-            // 3D: the terrain is requested only now (the store loads it lazily), the mesh needs
-            // the layers. Anything missing = the 2D map (tilted: `Camera::from_cfg` ignores the
-            // relief) while it loads, which is also the fallback for no install / an error.
-            let mut scene = None;
-            if want3d {
-                match terrain_fn() {
-                    TerrainStatus::Ready(t) => {
-                        let mesh = layers_data.as_ref().and_then(|d| mesh_fn(d, &t));
-                        // A missing or stale mesh (layers or terrain changed) is replaced by the
-                        // builder thread soon: keep frames coming until it lands.
-                        waiting3d = snap.visible
-                            && match (&layers_data, &mesh) {
-                                (Some(d), Some(m)) => (m.rev, m.terrain_rev) != (d.rev, t.rev),
-                                (Some(_), None) => true,
-                                (None, _) => layers_status == Some(LayerStatus::Loading),
-                            };
-                        scene = Some(Scene3dIn { gl3d: gl3d.clone(), terrain: t, mesh });
-                    }
-                    TerrainStatus::Loading => waiting3d = snap.visible,
-                    TerrainStatus::NoInstall | TerrainStatus::Error(_) => {}
-                }
-            }
-            hud.set_scene3d(scene);
+            let src = MapSrc { hud: &mut *hud, map: &mut *map, layer: &mut *layer, icons: &mut *icons, layers_fn, gl3d, terrain_fn, mesh_fn };
+            let (tex, waiting) = feed_map(src, ctx, snap, now, want3d, coop.as_ref().map(coop_input), nav_fn);
+            waiting3d = waiting;
             hud.draw(p, ctx.content_rect(), snap, now, tex, layer)
         });
         // After the paint: the callbacks have run, so `busy` is this frame's (staged init).
         animating || waiting3d || self.hud.scene3d_busy()
     }
+
+    /// Draw **only the minimap** an HTML theme placed, at `m.rect`, under (`clear` = true: the first
+    /// pass of the frame, it clears the surface) or over (`clear` = false) the theme's picture, which
+    /// the caller draws with its own GL code before or after. The map is the same code as the
+    /// HUD's minimap (`hud::minimap::draw` through [`feed_map`]), fed with the theme's config
+    /// (`m.snap.cfg`, see `hud::placement`) and the inputs the theme's own data frame was built from
+    /// (`m.nav`, `m.coop`: in test mode the fake ones). Needs the context current with the window
+    /// surface bound; leaves GL state as `egui_glow` does (the caller resets what it needs).
+    #[cfg(target_os = "linux")]
+    pub fn frame_theme_map(&mut self, size: [u32; 2], m: ThemeMap, clear: bool) -> MapOut {
+        let want3d = minimap::wants_3d(&m.snap.cfg);
+        if !want3d {
+            self.gl3d.destroy(self.painter.gl()); // a no-op when nothing was created
+        }
+        let now = hud_clock();
+        let (hud, map, layer, icons, layers_fn) = (&mut self.theme_hud, &mut self.map, &mut self.theme_layer, &mut self.icons, self.layers_fn);
+        let (gl3d, terrain_fn, mesh_fn) = (&self.gl3d, self.terrain_fn, self.mesh_fn);
+        let mut waiting3d = false;
+        let mut easing = false;
+        let (snap, rect, alpha) = (m.snap, m.rect, m.alpha);
+        let (mut nav, mut coop) = (Some(m.nav), Some(m.coop));
+        paint(&self.ctx, &mut self.painter, self.start, size, clear.then_some([0.0; 4]), |ctx, p| {
+            let src = MapSrc { hud: &mut *hud, map: &mut *map, layer: &mut *layer, icons: &mut *icons, layers_fn, gl3d, terrain_fn, mesh_fn };
+            let nav = nav.take().unwrap_or_default();
+            let (tex, waiting) = feed_map(src, ctx, snap, now, want3d, coop.take(), move || nav);
+            waiting3d = waiting;
+            easing = hud.draw_map_only(p, rect, snap, now, alpha, tex, layer);
+        });
+        MapOut { busy: easing || waiting3d || self.theme_hud.scene3d_busy() }
+    }
+
+    /// The theme took its minimap away (or the theme went): give the GPU its 3D objects back and
+    /// forget the eased view and the trails of that minimap.
+    #[cfg(target_os = "linux")]
+    pub fn theme_map_off(&mut self) {
+        self.gl3d.destroy(self.painter.gl());
+        self.theme_hud = Hud::default();
+        self.theme_layer = CoopLayer::default();
+    }
+}
+
+/// What [`Renderer::frame_theme_map`] draws: the config-carrying snapshot, the rectangle on the
+/// surface (px), the alpha of the whole map and the navigation / co-op state to draw.
+#[cfg(target_os = "linux")]
+pub struct ThemeMap<'a> {
+    pub snap: &'a HudSnapshot,
+    pub rect: Rect,
+    pub alpha: f32,
+    pub nav: crate::nav::NavView,
+    pub coop: CoopInput,
+}
+
+/// What a themed minimap pass reports.
+#[cfg(target_os = "linux")]
+pub struct MapOut {
+    /// The view still eases, or the 3D inputs are still arriving: more frames are wanted even
+    /// when no packet comes.
+    pub busy: bool,
+}
+
+/// The pieces [`feed_map`] works on (borrowed from the `Renderer`: the built-in HUD's, or the
+/// theme's minimap's own `Hud` and co-op layer next to the shared map image, icons and 3D objects).
+struct MapSrc<'a> {
+    hud: &'a mut Hud,
+    map: &'a mut MapLoader,
+    layer: &'a mut CoopLayer,
+    icons: &'a mut IconTex,
+    layers_fn: fn() -> crate::maprender::store::Layers,
+    gl3d: &'a Gl3dHandle,
+    terrain_fn: fn() -> TerrainStatus,
+    mesh_fn: fn(&Arc<MapLayers>, &Arc<Terrain>) -> Option<Arc<RoadMesh>>,
+}
+
+/// Everything the minimap needs before it is drawn, from this frame's inputs: the season image,
+/// the co-op layer (`coop`), the roads / POIs / race lines (only while a layer is on), the route
+/// (`nav`, only while it is shown) and the 3D scene's inputs. Returns the image and whether 3D
+/// inputs are still on their way. **The body of what `frame_at` always did**, moved here so the
+/// theme's minimap runs the same steps (the order of the calls is unchanged).
+fn feed_map(
+    s: MapSrc,
+    ctx: &egui::Context,
+    snap: &HudSnapshot,
+    now: f64,
+    want3d: bool,
+    coop: Option<CoopInput>,
+    nav: impl FnOnce() -> crate::nav::NavView,
+) -> (Option<minimap::MapTex>, bool) {
+    let MapSrc { hud, map, layer, icons, layers_fn, gl3d, terrain_fn, mesh_fn } = s;
+    let mut waiting3d = false;
+    let tex = map.poll(ctx, now, snap.cfg.minimap_on);
+    // Co-op layer: teammates, trails, waypoints (empty without a session or with the
+    // minimap off). The overlay thread records the trails itself, see `CoopLayer`.
+    layer.update(coop, snap, Instant::now());
+    // Roads / POIs / race lines from the process-wide store, polled here on the overlay
+    // thread (the UI frame loop stops while the game covers the window). Only asked for
+    // while the minimap draws a layer, so nothing loads for a user who never enables one.
+    let mut layers_status = None;
+    let mut layers_data = None;
+    if snap.cfg.minimap_on && snap.cfg.map_layers.wants_layers() {
+        let l = layers_fn();
+        hud.set_icons(icons.ensure(ctx, l.data.as_ref().and_then(|d| d.icons.as_ref())));
+        layers_status = Some(l.status);
+        layers_data = l.data.clone();
+        hud.set_layers(l.data);
+    } else {
+        hud.set_layers(None);
+        hud.set_icons(icons.ensure(ctx, None));
+    }
+    // The navigation route and destination (phase L): one lock + an `Arc` clone, only while
+    // the minimap shows it. The route needs no layer data, so it is read in any case.
+    hud.set_nav(if snap.cfg.minimap_on && snap.cfg.map_layers.nav_route.on { nav() } else { Default::default() });
+    // 3D: the terrain is requested only now (the store loads it lazily), the mesh needs
+    // the layers. Anything missing = the 2D map (tilted: `Camera::from_cfg` ignores the
+    // relief) while it loads, which is also the fallback for no install / an error.
+    let mut scene = None;
+    if want3d {
+        match terrain_fn() {
+            TerrainStatus::Ready(t) => {
+                let mesh = layers_data.as_ref().and_then(|d| mesh_fn(d, &t));
+                // A missing or stale mesh (layers or terrain changed) is replaced by the
+                // builder thread soon: keep frames coming until it lands.
+                waiting3d = snap.visible
+                    && match (&layers_data, &mesh) {
+                        (Some(d), Some(m)) => (m.rev, m.terrain_rev) != (d.rev, t.rev),
+                        (Some(_), None) => true,
+                        (None, _) => layers_status == Some(LayerStatus::Loading),
+                    };
+                scene = Some(Scene3dIn { gl3d: gl3d.clone(), terrain: t, mesh });
+            }
+            TerrainStatus::Loading => waiting3d = snap.visible,
+            TerrainStatus::NoInstall | TerrainStatus::Error(_) => {}
+        }
+    }
+    hud.set_scene3d(scene);
+    (tex, waiting3d)
 }
 
 /// The session state M2′ draws from (one lock per read; `remote_players` also advances the
@@ -199,7 +303,7 @@ fn paint<R: Default>(
     painter: &mut egui_glow::Painter,
     start: Instant,
     [w, h]: [u32; 2],
-    clear: [f32; 4],
+    clear: Option<[f32; 4]>,
     mut draw: impl FnMut(&egui::Context, &Painter) -> R,
 ) -> R {
     let mut raw = egui::RawInput {
@@ -222,7 +326,10 @@ fn paint<R: Default>(
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
     // Premultiplied clear (transparent for the overlay); egui_glow blends premultiplied, as
     // Wayland expects.
-    painter.clear([w, h], clear);
+    // `None`: paint over what the surface already holds (the theme's minimap over its picture).
+    if let Some(clear) = clear {
+        painter.clear([w, h], clear);
+    }
     painter.paint_and_update_textures([w, h], out.pixels_per_point, &prims, &out.textures_delta);
     result
 }

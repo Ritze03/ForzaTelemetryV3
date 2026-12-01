@@ -32,7 +32,7 @@ use x11rb::xcb_ffi::XCBConnection;
 
 use super::gl::{Gl, WinSurface};
 use super::render::Renderer;
-use super::pacing::{next_wake, ANIM_FRAME};
+use super::pacing::next_wake;
 use super::snapshot::{HudSnapshot, SnapshotSlot};
 use super::web::{event_channel, Draw, WebHub};
 use super::{capability_x11, DisabledReason, OverlayCmd, OverlayOptions};
@@ -272,12 +272,16 @@ impl Overlay {
         self.follow_snapshot();
         if self.web.draws_theme() {
             let visible = self.latest.as_ref().is_some_and(|s| s.visible);
-            if let Some(snap) = &self.latest {
-                self.web.on_packet(snap);
-            }
-            if !was_theme || self.web.visibility_changed(visible) {
+            let map_now = self.latest.as_ref().is_some_and(|snap| self.web.on_packet(snap));
+            if !was_theme || self.web.visibility_changed(visible) || map_now {
+                // `map_now`: the page placed the minimap and does not answer data with pictures
+                // (`WebHub::on_packet`), so the minimap is drawn on the packet itself.
                 self.dirty = true;
                 self.maybe_render();
+            } else if self.anim_timer.is_none() {
+                // The wait for a picture that answers this packet (minimap pacing) ends by itself.
+                let wake = self.web.wake_in();
+                self.arm_anim_timer(wake);
             }
             return;
         }
@@ -538,7 +542,7 @@ impl Overlay {
         let result = gl.make_current(egl).map(|()| {
             // The HTML theme's picture instead of the HUD; `NotYet` = nothing to show, no swap.
             if theme {
-                return match self.web.draw(&gl.glow, size, self.latest.as_ref()) {
+                return match self.web.draw(&gl.glow, &mut self.renderer, size, self.latest.as_ref()) {
                     Draw::NotYet => None,
                     Draw::Drew { animating } => Some(animating),
                 };
@@ -575,7 +579,7 @@ impl Overlay {
                 }
                 // The theme's fade runs on our own ~60 Hz clock: its pictures come from the helper,
                 // not from packets (see `wayland.rs`).
-                let wake = if theme { animating.then_some(ANIM_FRAME).or(self.web.wake_in()) } else { next_wake(animating, self.last_ping.map(|t| t.elapsed())) };
+                let wake = if theme { self.web.wake(animating, self.last_ping.map(|t| t.elapsed())) } else { next_wake(animating, self.last_ping.map(|t| t.elapsed())) };
                 self.arm_anim_timer(wake);
             }
             Err(e) => self.egl_failed(&e),

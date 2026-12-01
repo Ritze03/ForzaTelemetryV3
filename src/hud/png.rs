@@ -190,7 +190,7 @@ fn tile(r: &mut Renderer, size: Vec2, s: f32, draw: impl FnMut(&Painter, &Xf)) -
 /// [`tile`] over the background `bg`.
 fn tile_on(r: &mut Renderer, size: Vec2, s: f32, bg: Color32, mut draw: impl FnMut(&Painter, &Xf)) -> ColorImage {
     let px = [((size.x + 20.0) * s).round() as u32, ((size.y + 20.0) * s).round() as u32];
-    paint(&r.ctx, &mut r.painter, r.start, px, bg.to_normalized_gamma_f32(), |_, p| {
+    paint(&r.ctx, &mut r.painter, r.start, px, Some(bg.to_normalized_gamma_f32()), |_, p| {
         draw(p, &Xf { o: pos2(10.0 * s, 10.0 * s), s, a: 1.0 });
     });
     r.painter.read_screen_rgba(px)
@@ -1091,7 +1091,7 @@ impl Rig3d<'_> {
         let size = minimap::size(&snap.cfg);
         let px = [((size.x + 20.0) * s).round() as u32, ((size.y + 20.0) * s).round() as u32];
         let r = &mut *self.r;
-        paint(&r.ctx, &mut r.painter, r.start, px, GAME_BG.to_normalized_gamma_f32(), |_, p| {
+        paint(&r.ctx, &mut r.painter, r.start, px, Some(GAME_BG.to_normalized_gamma_f32()), |_, p| {
             let mut anim = MapAnim::default();
             anim.set_layers(Some(layers.clone()));
             anim.set_icons(atlas.clone());

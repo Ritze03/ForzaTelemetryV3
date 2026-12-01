@@ -31,6 +31,7 @@ use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use super::testmode::{self, Watcher};
 use super::{Theme, ThemeState, ThemeStatus};
+use crate::hud::placement::{self, MapSlot, Placement};
 
 /// The shared-memory wire format, included from the helper's crate by path so the app needs no
 /// `cef` dependency and the two sides cannot drift.
@@ -65,6 +66,9 @@ pub enum HostEvent {
     Frame,
     /// A page finished loading; `status` is the main document's HTTP-like status.
     Loaded(i64),
+    /// The page's minimap placement appeared, vanished or changed its style (`hud::placement`).
+    /// Coalesced like `Frame`. A moved rectangle sends nothing: the next frame uses it.
+    Placement,
     /// A data frame reached the page and its handlers ran; `ns` is `CLOCK_MONOTONIC` then, the
     /// clock of a frame's `paint_ns`. Only sent when the host was started with `screenshot`.
     Delivered(u64),
@@ -316,6 +320,12 @@ struct Shared {
     frame_queued: AtomicBool,
     /// The helper's `ready` said this (set before the `Ready` event is sent); `None` until then.
     sandbox: Mutex<Option<Sandbox>>,
+    /// Where the page put the app's minimap (`forza.minimap.set`): written by the reader thread,
+    /// read by the overlay thread per drawn frame. Dies with the helper, so a restarted helper or
+    /// another theme starts without one.
+    map: MapSlot,
+    /// A `Placement` event is queued and the overlay has not looked at it yet (coalescing).
+    place_queued: AtomicBool,
 }
 
 /// One running `forza-web`. See the module doc.
@@ -414,13 +424,13 @@ impl Host {
             runtime.display()
         );
         let out = Arc::new(Outbox::default());
-        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None) });
+        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false) });
         let (o, s) = (out.clone(), shared.clone());
         // Detached on purpose: both end by themselves once the helper is gone (EOF / broken pipe /
         // the closed flag), and a joined reader could wait on a pipe some Chromium child still holds.
         let spawned = std::thread::Builder::new()
             .name("theme-read".into())
-            .spawn(move || reader(stdout, gen, tx, o, s))
+            .spawn(move || reader(stdout, gen, tx, o, s, screenshot))
             .and_then(|_| {
                 let o = out.clone();
                 std::thread::Builder::new().name("theme-write".into()).spawn(move || writer(stdin, o))
@@ -443,6 +453,12 @@ impl Host {
             paused: false,
             exited: false,
         })
+    }
+
+    /// The minimap placement the page asked for, if any (a style change that waited its turn is
+    /// applied here). One lock and an `Arc` clone: called once per drawn frame.
+    pub fn placement(&self) -> Option<Arc<Placement>> {
+        self.shared.map.get(Instant::now())
     }
 
     /// The sandbox the helper reported in `ready`; `None` before that (or from a helper that says nothing).
@@ -550,10 +566,48 @@ fn short_src(src: &str) -> &str {
     src.strip_prefix("forza-theme://theme/").unwrap_or(src)
 }
 
+/// Answer one page call. Today the only calls are the minimap's (`minimap.set`, `minimap.clear`);
+/// anything else is refused. **The page gets back `{"ok":true}` (plus warnings about its own
+/// input), or an error text about its own input, and nothing else** (D11): no pixels, no map
+/// data, no paths. Returns the `reply` line for the helper; `noted` = the screenshot note about
+/// the minimap was already printed.
+#[allow(clippy::too_many_arguments)]
+fn answer_call(id: u64, name: &str, payload: &serde_json::Value, shared: &Shared, gen: u64, tx: &EventTx, screenshot: bool, noted: &mut bool) -> String {
+    let wake = |changed: bool| {
+        if changed && !shared.place_queued.swap(true, Ordering::AcqRel) {
+            let _ = tx.send((gen, HostEvent::Placement));
+        }
+    };
+    let result = match name {
+        "minimap.set" => placement::parse(payload).map(|p| {
+            if screenshot && !std::mem::replace(noted, true) {
+                eprintln!(
+                    "note: the page placed the app's minimap at x {}, y {}, {} x {}. The screenshot has no minimap: the app draws it on the overlay, not the page, so that area shows only what the page itself painted there.",
+                    p.rect.x, p.rect.y, p.rect.w, p.rect.h
+                );
+            }
+            wake(shared.map.set(p.rect, p.style, Instant::now()));
+            p.warnings
+        }),
+        "minimap.clear" => {
+            wake(shared.map.clear());
+            Ok(Vec::new())
+        }
+        _ => Err("unknown call".to_string()),
+    };
+    match result {
+        Ok(warnings) if warnings.is_empty() => serde_json::json!({"t": "reply", "id": id, "ok": true, "result": {"ok": true}}),
+        Ok(warnings) => serde_json::json!({"t": "reply", "id": id, "ok": true, "result": {"ok": true, "warnings": warnings}}),
+        Err(e) => serde_json::json!({"t": "reply", "id": id, "ok": false, "error": e}),
+    }
+    .to_string()
+}
+
 /// The reader thread: one JSON line at a time from the helper's stdout. Page calls are answered
-/// here (nothing consumes them yet: settings and the minimap are later steps), `console` and
-/// `blocked` are logged, the rest becomes a [`HostEvent`] for the overlay thread.
-fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: Arc<Shared>) {
+/// here ([`answer_call`]), `console` and `blocked` are logged, the rest becomes a [`HostEvent`]
+/// for the overlay thread.
+fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: Arc<Shared>, screenshot: bool) {
+    let mut noted = false;
     let mut r = BufReader::with_capacity(64 * 1024, stdout);
     let mut buf = Vec::new();
     let mut page_errors = 0u32;
@@ -609,12 +663,21 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                 }
             }
             Some("call") => {
-                // Nothing in the app answers page calls yet: say so, so the page's promise does not
-                // hang until its 30 s timeout. `id` is the only thing taken from the line.
-                if let Some(id) = m.get("id").and_then(|v| v.as_u64()) {
-                    out.cmd(format!("{{\"t\":\"reply\",\"id\":{id},\"ok\":false,\"error\":\"unknown call\"}}"));
+                // Every call gets an answer, so the page's promise does not wait for its 30 s timeout.
+                if let (Some(id), Some(name)) = (m.get("id").and_then(|v| v.as_u64()), m.get("name").and_then(|v| v.as_str())) {
+                    let payload = m.get("payload").unwrap_or(&serde_json::Value::Null);
+                    out.cmd(answer_call(id, name, payload, &shared, gen, &tx, screenshot, &mut noted));
                 }
                 continue;
+            }
+            Some("loading") => {
+                // A page (re)loads: the placement of the one before is gone; the new page sets its
+                // own while it runs.
+                if shared.map.clear() && !shared.place_queued.swap(true, Ordering::AcqRel) {
+                    HostEvent::Placement
+                } else {
+                    continue;
+                }
             }
             Some(kind @ ("console" | "blocked")) => {
                 if debug_on() || testing() {
@@ -819,7 +882,7 @@ impl Supervisor {
             HostEvent::Loaded(status) if status >= 400 => {
                 self.give_up(format!("the theme's page did not load (status {status})"));
             }
-            HostEvent::Loaded(_) | HostEvent::Delivered(_) => {}
+            HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement => {}
             HostEvent::Error { kind, msg } if kind == "load" => self.give_up(format!("the theme's page did not load: {msg}")),
             HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
             HostEvent::Eof => {
@@ -930,6 +993,23 @@ impl Supervisor {
         self.gen
     }
 
+    /// A `Placement` event was seen: the next one may be queued. True = it belongs to the running
+    /// helper, so the overlay should draw (the minimap appeared, vanished or changed its style).
+    pub fn on_placement(&mut self, gen: u64) -> bool {
+        match &self.host {
+            Some(h) if gen == self.gen => {
+                h.shared.place_queued.store(false, Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The minimap the page placed, for the drawing code (`None` = no host, or none placed).
+    pub fn placement(&self) -> Option<Arc<Placement>> {
+        self.host.as_ref().and_then(Host::placement)
+    }
+
     /// The helper's shared memory for the drawing code, while there is a host.
     pub fn shm(&self) -> Option<&proto::Shm> {
         self.host.as_ref().map(|h| &h.shm)
@@ -959,6 +1039,55 @@ mod tests {
         assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), Some(true));
         assert_eq!(buf, b"last");
         assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), None);
+    }
+
+    fn shared() -> Shared {
+        Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false) }
+    }
+
+    fn call(sh: &Shared, name: &str, payload: serde_json::Value, tx: &EventTx) -> serde_json::Value {
+        let mut noted = false;
+        serde_json::from_str(&answer_call(7, name, &payload, sh, 3, tx, false, &mut noted)).unwrap()
+    }
+
+    #[test]
+    fn a_minimap_call_is_answered_with_ok_or_an_error_and_nothing_else() {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let sh = shared();
+        let r = call(&sh, "minimap.set", serde_json::json!({"x": 1, "y": 2, "width": 300, "height": 200}), &tx);
+        assert_eq!(r, serde_json::json!({"t": "reply", "id": 7, "ok": true, "result": {"ok": true}}));
+        assert!(sh.map.get(Instant::now()).is_some());
+        // clamped input: still ok, with the page's own numbers in the warnings
+        let r = call(&sh, "minimap.set", serde_json::json!({"x": 1, "y": 2, "width": 5000, "height": 200}), &tx);
+        assert_eq!(r["ok"], true);
+        assert!(r["result"]["warnings"][0].as_str().unwrap().contains("5000"));
+        assert_eq!(r["result"].as_object().unwrap().len(), 2, "only ok and warnings: {r}");
+        // refused: an error text, no result
+        let r = call(&sh, "minimap.set", serde_json::json!({"x": null, "y": 2, "width": 300, "height": 200}), &tx);
+        assert_eq!((r["ok"].clone(), r.get("result")), (serde_json::json!(false), None));
+        assert!(r["error"].as_str().unwrap().contains("x must be a number"));
+        let r = call(&sh, "minimap.clear", serde_json::json!(null), &tx);
+        assert_eq!(r["result"], serde_json::json!({"ok": true}));
+        assert!(sh.map.get(Instant::now()).is_none());
+        // anything else is refused, and a refused set does not touch what is placed
+        let r = call(&sh, "minimap.get", serde_json::json!({}), &tx);
+        assert_eq!((r["ok"].clone(), r["error"].clone()), (serde_json::json!(false), serde_json::json!("unknown call")));
+    }
+
+    #[test]
+    fn a_placement_wake_up_is_queued_once_and_only_for_what_the_overlay_must_look_at() {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let sh = shared();
+        let p = |x: u32| serde_json::json!({"x": x, "y": 2, "width": 300, "height": 200});
+        call(&sh, "minimap.set", p(1), &tx);
+        assert!(sh.place_queued.load(Ordering::Acquire), "a new placement wakes the overlay");
+        sh.place_queued.store(false, Ordering::Release); // what `Supervisor::on_placement` does
+        for x in 0..50 {
+            call(&sh, "minimap.set", p(x), &tx);
+        }
+        assert!(!sh.place_queued.load(Ordering::Acquire), "a moving rectangle wakes nobody: it is read at the next draw");
+        call(&sh, "minimap.clear", serde_json::json!(null), &tx);
+        assert!(sh.place_queued.load(Ordering::Acquire), "taking it away does");
     }
 
     #[test]

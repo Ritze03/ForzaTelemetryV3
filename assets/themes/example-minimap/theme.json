@@ -1,0 +1,10 @@
+{
+  "id": "example-minimap",
+  "name": "Example theme with a minimap",
+  "version": "1.0",
+  "author": "Forza Telemetry V3",
+  "pages": {
+    "overlay": "index.html"
+  },
+  "data": []
+}

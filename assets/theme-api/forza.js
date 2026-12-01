@@ -1,4 +1,4 @@
-// The `forza` script API of an overlay theme page (API version 1.0).
+// The `forza` script API of an overlay theme page (API version 1.1).
 //
 // The helper (`crates/forza-web`) evaluates this file in every theme page's JavaScript context
 // as soon as the context exists, before any script of the page runs. The file is ONE function
@@ -6,9 +6,9 @@
 // a text to the app, and keeps the function it returns, `deliver(kind, json)`, in Rust: the page
 // only ever gets `window.forza`, never `send` or `deliver`.
 //
-// Adding to the API later (settings, minimap placement ...) means: add a member to `forza`
-// below and, if the app pushes something new into the page, a handler under `handlers` (the
-// helper delivers a message of kind K by calling `handlers[K](json)`).
+// Adding to the API later (settings ...) means: add a member to `forza` below and, if the app
+// pushes something new into the page, a handler under `handlers` (the helper delivers a message
+// of kind K by calling `handlers[K](json)`).
 (function (send) {
   "use strict";
 
@@ -19,6 +19,10 @@
   const setTimer = globalThis.setTimeout.bind(globalThis);
   const clearTimer = globalThis.clearTimeout.bind(globalThis);
   const logError = typeof console !== "undefined" && console.error ? console.error.bind(console) : function () {};
+  const logWarn = typeof console !== "undefined" && console.warn ? console.warn.bind(console) : function () {};
+  const requestFrame = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame.bind(globalThis) : function (f) { return setTimer(f, 16); };
+  const cancelFrame = typeof globalThis.cancelAnimationFrame === "function" ? globalThis.cancelAnimationFrame.bind(globalThis) : clearTimer;
+  const computedStyle = typeof globalThis.getComputedStyle === "function" ? globalThis.getComputedStyle.bind(globalThis) : null;
 
   const MAX_CALL = 256 * 1024; // the helper refuses bigger messages too
   const CALL_TIMEOUT_MS = 30000;
@@ -55,6 +59,66 @@
       pending.set(id, { resolve: resolve, reject: reject, timer: timer });
       send(text);
     });
+  }
+
+  // ---- the minimap ------------------------------------------------------------------------
+
+  // The app draws its own minimap where the page says (the picture is never handed into the page).
+  // set(placement) -> Promise: resolved with {ok: true[, warnings: [...]]} (warnings are also
+  // printed with console.warn), rejected with an Error saying what is wrong with the placement.
+  // The checks are the app's; nothing is checked here. A call per frame is fine.
+  function setMinimap(placement) {
+    return call("minimap.set", placement).then(function (result) {
+      const w = result && result.warnings;
+      if (Array.isArray(w)) {
+        for (let i = 0; i < w.length; i++) logWarn("forza.minimap: " + w[i]);
+      }
+      return result;
+    });
+  }
+
+  function clearMinimap() {
+    return call("minimap.clear");
+  }
+
+  // The corner radius of an element's CSS, in px (a percentage is of the shorter side).
+  function cssRadius(el, w, h) {
+    if (!computedStyle) return 0;
+    const v = String(computedStyle(el).borderTopLeftRadius || "");
+    const n = parseFloat(v);
+    if (!isFinite(n)) return 0;
+    return v.indexOf("%") >= 0 ? (n / 100) * Math.min(w, h) : n;
+  }
+
+  // follow(element[, options]): keep the minimap on a DOM element: its rectangle (and its CSS
+  // corner radius, unless options.radius is given) is read every frame and sent when it changed.
+  // options: the rest of a placement (shape, radius, layer, settings). Returns stop(), which
+  // stops following and removes the minimap.
+  function followMinimap(el, options) {
+    if (!el || typeof el.getBoundingClientRect !== "function") {
+      throw new TypeError("forza.minimap.follow: the first argument must be a DOM element");
+    }
+    let stopped = false;
+    let frame = 0;
+    let last = "";
+    function tick() {
+      if (stopped) return;
+      frame = requestFrame(tick);
+      const r = el.getBoundingClientRect();
+      const p = Object.assign({}, options, { x: r.left, y: r.top, width: r.width, height: r.height });
+      if (p.radius === undefined && p.shape !== "circle") p.radius = cssRadius(el, r.width, r.height);
+      const key = [p.x, p.y, p.width, p.height, p.radius].join(",");
+      if (key === last) return;
+      last = key;
+      setMinimap(p).catch(logError);
+    }
+    tick();
+    return function stop() {
+      if (stopped) return;
+      stopped = true;
+      cancelFrame(frame);
+      clearMinimap().catch(function () {});
+    };
   }
 
   // ---- app -> page ------------------------------------------------------------------------
@@ -103,6 +167,7 @@
       };
     },
     call: call,
+    minimap: Object.freeze({ set: setMinimap, clear: clearMinimap, follow: followMinimap }),
   };
   Object.freeze(forza);
   // Not writable, not configurable: a theme cannot replace the API by accident.

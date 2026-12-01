@@ -140,7 +140,7 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
                 HostEvent::Delivered(_) if delivered.is_none() => delivered = Some(Instant::now()),
                 HostEvent::Error { kind, msg } => return Err(format!("the page did not run ({kind}: {msg})")),
                 HostEvent::Eof => return Err("the helper stopped unexpectedly (see its messages above)".into()),
-                HostEvent::Frame | HostEvent::Delivered(_) => {}
+                HostEvent::Frame | HostEvent::Delivered(_) | HostEvent::Placement => {}
             }
         }
         if loaded && sent.is_none() {

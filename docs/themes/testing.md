@@ -42,6 +42,14 @@ forza-telemetry --test-overlay                 # the built-in example theme
   theme: theme console [warning] a warning (extra.js:1)
   theme: theme console [error] Uncaught ReferenceError: undefinedFunction is not defined (extra.js:1)
   ```
+- **The minimap works here**, with fake data: if your page places the app's minimap
+  (see [the `forza` API](api.md#the-minimap)), the real minimap is drawn where you put it,
+  below or above your page, with your map settings. The car is at about x -8540, z 6738, there is
+  a fake navigation route and there are three fake co-op players, so you can see all the layers.
+  Change `layer`, `zoom`, `view` and save: the page reloads and the map follows. Without a Forza
+  install on the machine there is no satellite image or roads (see
+  [no game install](api.md#without-a-game-install)); the frame, compass, route and players still
+  show.
 - **Nothing you do in the app is saved** while it runs in test mode: the settings, the profiles
   and the overlay choice stay as they were. The overlay shows your theme for this run only.
 - **Nothing reaches the game or other players**: the fake data does not press keys (no
@@ -104,6 +112,13 @@ forza-telemetry --screenshot big.png --size 3840x2160
   gets one warning, and the picture is a moment of the animation, so it is not reproducible. Use
   `animation-play-state: paused` or let your theme's animation depend only on the data if you want
   identical pictures.
+- **The minimap is not in the picture.** The picture is made from your page alone; the app draws
+  the minimap on the overlay, not in the page. When your page placed the minimap, the command
+  prints one note, for example `note: the page placed the app's minimap at x 40, y 40, 320 x 220.
+  The screenshot has no minimap: ...`, and **the rectangle stays as your page left it** (transparent
+  where the page paints nothing there). Look at the placement with `--test-overlay`.
+  *Why:* making a second map renderer for screenshots would mean two that can differ; the overlay's
+  is the one that counts.
 - Like the test mode, it **saves no setting** and nothing else the app owns. It prints your
   page's `console` messages to the terminal too.
 

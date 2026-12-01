@@ -54,13 +54,20 @@ pub struct Frame {
 
 impl Frame {
     pub fn of(cfg: &crate::config::OverlayConfig) -> Frame {
+        Self::sized(cfg, cfg.map_width, cfg.map_height)
+    }
+
+    /// The frame of `cfg` (shape, corner radius, outline) at a size of its own: what [`Frame::of`]
+    /// does with the config's size, and what an HTML theme's rectangle is drawn with
+    /// ([`MapAnim::set_frame_size`]).
+    pub fn sized(cfg: &crate::config::OverlayConfig, map_w: f32, map_h: f32) -> Frame {
         use crate::config::{MapShape, OverlayConfig as O};
         let fin = |v: f32, d: f32| if v.is_finite() { v } else { d };
         let circle = cfg.map_shape == MapShape::Circle;
-        let w = fin(cfg.map_width, O::DEFAULT_MAP_W).clamp(20.0, 2000.0);
+        let w = fin(map_w, O::DEFAULT_MAP_W).clamp(20.0, 2000.0);
         // Why the circle takes its diameter from the width alone: one size control, and a
         // "height" that does nothing would only confuse (D75).
-        let h = if circle { w } else { fin(cfg.map_height, O::DEFAULT_MAP_H).clamp(20.0, 2000.0) };
+        let h = if circle { w } else { fin(map_h, O::DEFAULT_MAP_H).clamp(20.0, 2000.0) };
         let half = w.min(h) / 2.0;
         let radius = if circle { half } else { fin(cfg.map_corner_radius, O::DEFAULT_MAP_RADIUS).clamp(0.0, half) };
         let border = fin(cfg.map_border_width, 3.0).clamp(0.0, half / 2.0);
@@ -247,9 +254,20 @@ pub struct MapAnim {
     /// The 3D scene's inputs; `None` = the 2D map ([`Scene3dIn`]).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     scene3d: Option<Scene3dIn>,
+    /// A frame size (design px) that replaces the config's `map_width` / `map_height`: the
+    /// rectangle an HTML theme placed the minimap in. `None` (always, for the built-in HUD) =
+    /// the config's own size.
+    frame_size: Option<(f32, f32)>,
 }
 
 impl MapAnim {
+    /// Draw at this size instead of the config's (an HTML theme's rectangle, `Hud::draw_map_only`).
+    /// A setter for the same reason as [`MapAnim::set_layers`]: `draw`'s signature is fixed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_frame_size(&mut self, size: Option<(f32, f32)>) {
+        self.frame_size = size;
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn set_scene3d(&mut self, scene: Option<Scene3dIn>) {
         self.scene3d = scene;
@@ -329,6 +347,7 @@ fn map_target_yaw(pkt: &crate::packet::ForzaPacket, cfg: &crate::config::Overlay
 
 /// What the overlay thread reads from the co-op session each frame (see
 /// `overlay::render::coop_input`). Plain data so [`CoopLayer::update`] is testable.
+#[derive(Clone)]
 pub struct CoopInput {
     pub in_session: bool,
     pub remotes: Vec<(crate::coop::PlayerInfo, crate::packet::ForzaPacket)>,
@@ -467,7 +486,7 @@ pub fn draw(p: &Painter, xf: &Xf, snap: &HudSnapshot, now: f64, anim: &mut MapAn
     let animating = anim.step(snap, now);
     let (yaw, zoom) = (anim.view, anim.zoom.unwrap_or(snap.cfg.zoom_driving_m));
     let cfg = &*snap.cfg;
-    let fr = Frame::of(cfg);
+    let fr = anim.frame_size.map_or_else(|| Frame::of(cfg), |(w, h)| Frame::sized(cfg, w, h));
     let (w, h) = (fr.w, fr.h);
     let lc = &cfg.map_layers;
     let car = (snap.pkt.position_x, snap.pkt.position_z);

@@ -564,8 +564,10 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
             if frame.is_some_and(|f| f.is_main() == 1) {
-                // A new document: an unacknowledged frame belonged to the old one.
+                // A new document: an unacknowledged frame belonged to the old one, and so does
+                // whatever the old page asked of the app (the minimap's place).
                 UI.with_borrow_mut(|ui| ui.in_flight = None);
+                self.state.out.line(ctl::loading_line());
             }
         }
 
