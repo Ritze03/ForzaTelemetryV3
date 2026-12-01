@@ -13,6 +13,7 @@
 
 pub mod cli;
 pub mod data;
+pub mod fake;
 pub mod manifest;
 
 use std::fmt;
