@@ -18,7 +18,7 @@ use egui::{RichText, Ui};
 use crate::config::{AppConfig, OverlayRenderer};
 use crate::htmltheme::fake::Scenario;
 use crate::htmltheme::runtime::{self, InstallError, Phase, Progress, Status};
-use crate::htmltheme::{host, ThemeState};
+use crate::htmltheme::ThemeState;
 use crate::i18n::tr;
 use crate::theme;
 use crate::ui::overlay_tab::{control_row, status_line, THREE_COLS_MIN_W};
@@ -100,6 +100,14 @@ impl Default for ThemePage {
     }
 }
 
+/// The `forza-web` helper next to the app (the page only exists on Linux for now).
+fn find_helper() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return crate::htmltheme::host::find_helper().map(|_| ());
+    #[cfg(not(target_os = "linux"))]
+    Ok(())
+}
+
 /// `FORZA_WEB_RUNTIME` points at a runtime folder: it is used as it is, nothing is downloaded.
 fn runtime_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("FORZA_WEB_RUNTIME").filter(|p| !p.is_empty()).map(Into::into)
@@ -168,7 +176,7 @@ impl ThemePage {
         }
         if self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
             self.runtime = runtime::status();
-            self.helper = host::find_helper().map(|_| ());
+            self.helper = find_helper();
             self.checked = Some(Instant::now());
         }
         if let Some(t) = &mut self.test {

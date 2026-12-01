@@ -990,7 +990,7 @@ the card says the runtime is installed, says so when `Installed.stripped` is fal
 the runtime takes about 1.5 GB), and lists `runtime::missing_system_libs` (run on the same thread,
 off the UI thread) as "These system libraries are missing: ...". On failure the error is shown
 (`error_text`: the sentence translated, the variable parts inserted) with **Retry**; a cancel is a
-quiet "The download was cancelled." with the download button again. **Remove runtime** is offered
+quiet "The download was cancelled." with the download button again. (A cancel while unpacking keeps the verified archive, so the next try skips the download; a cancel while downloading deletes it: `runtime.rs` design.) **Remove runtime** is offered
 only while the renderer is Internal and no test window runs, behind the app's inline confirm
 (question, red Remove, Cancel). With `FORZA_WEB_RUNTIME` set the card says the runtime comes from
 that variable and offers no download; when `host::find_helper` fails it says the helper `forza-web`
