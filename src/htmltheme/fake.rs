@@ -10,7 +10,9 @@
 //! - what does **not** come from packets, in the exact types the overlay and the theme data
 //!   use: [`notifications_at`], [`nav_at`], [`coop_at`];
 //! - [`state_at`]: all of it at once for one time (snapshot built by replaying the packets
-//!   through the real `HudTracker`), for screenshots, which need no real-time pipeline.
+//!   through the real `HudTracker` and `SessionTracker`), for screenshots, which need no
+//!   real-time pipeline;
+//! - [`car`]: the fake car, a fixed name that never looks at the game install.
 //!
 //! **The loop** ([`Scenario::All`], 120 s): free roam 0–30 s, race 30–78 s, drift 78–108 s,
 //! pause 108–120 s; then it starts again. Each part can be played alone ([`Scenario`]). Parts
@@ -28,14 +30,16 @@
 //! `t` (the table depends on constants only).
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, GearboxMode, OverlayConfig};
 use crate::coop::PlayerInfo;
 use crate::hud::minimap::CoopInput;
 use crate::listeners::hud::{HudTracker, PauseRule, VisFacts};
 use crate::listeners::notify::{Event, Notifier};
+use crate::listeners::session::SessionTracker;
 use crate::nav::{Dest, DestSource, NavLine, NavProgress, NavStatus, NavView};
-use crate::overlay::snapshot::{HudSnapshot, Notification};
+use crate::overlay::snapshot::{CarInfo, HudSnapshot, Notification};
 use crate::packet::ForzaPacket;
 
 // ---- public API ----------------------------------------------------------------------------
@@ -228,6 +232,20 @@ pub fn coop_at(sc: Scenario, t: f64) -> CoopInput {
     CoopInput { in_session: true, remotes, waypoints }
 }
 
+/// The fake packets' car.
+const FAKE_CAR_ORDINAL: i32 = 1731;
+
+/// The fake car of test mode and screenshots. A fixed name that belongs to no real car and does
+/// not look at the game install: the same picture on every machine (the screenshot guarantee).
+pub fn car() -> Arc<CarInfo> {
+    Arc::new(CarInfo {
+        ordinal: FAKE_CAR_ORDINAL,
+        name: Some("Example Test Coupe".into()),
+        make: Some("Example".into()),
+        model: Some("Test Coupe".into()),
+    })
+}
+
 /// Everything the theme data frame is built from, for one script time.
 pub struct FakeState {
     pub snapshot: HudSnapshot,
@@ -257,15 +275,21 @@ pub fn state_at(sc: Scenario, t: f64, overlay: &Arc<OverlayConfig>, app: &AppCon
     let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
     let tf = t % sc.len_secs();
     let mut tracker = HudTracker::new();
+    let mut session = SessionTracker::default();
     let rule = PauseRule { experimental: false, houses: &[] };
     let n = (tf * f64::from(FRAME_HZ)).floor() as u64;
+    let t0 = Instant::now(); // only differences are used: the stats depend on the script alone
     for i in 0..=n {
         let now = i as f64 / f64::from(FRAME_HZ);
-        tracker.on_packet(&frame(sc, i), overlay, rule, now);
+        let pkt = frame(sc, i);
+        tracker.on_packet(&pkt, overlay, rule, now);
+        session.on_packet(&pkt, t0 + Duration::from_secs_f64(now));
     }
     let facts = VisFacts { enabled: true, ..VisFacts::default() };
     let mut snapshot = tracker.snapshot(facts, overlay, app, 0.0, tf);
     snapshot.notifications = notifications_at(sc, tf, 0.0);
+    snapshot.session = session.stats();
+    snapshot.car = Some(car());
     FakeState { snapshot, nav: nav_at(sc, tf), coop: coop_at(sc, tf) }
 }
 
@@ -761,7 +785,7 @@ fn driving_packet(part: Part, lt: f64, odo: f64) -> ForzaPacket {
         suspension_travel_meters_fr: q(sfr * 0.15),
         suspension_travel_meters_rl: q(srl * 0.15),
         suspension_travel_meters_rr: q(srr * 0.15),
-        car_ordinal: 1731,
+        car_ordinal: FAKE_CAR_ORDINAL,
         car_class: 4,
         car_performance_index: 812,
         drivetrain_type: 2,
@@ -927,6 +951,7 @@ mod tests {
     use super::*;
     use crate::htmltheme::data::{ThemeFrame, UserSettings};
     use crate::overlay::snapshot::HudMode;
+    use serde_json::Value;
 
     const DT: f64 = 1.0 / FRAME_HZ as f64;
 
@@ -1249,6 +1274,47 @@ mod tests {
         assert_eq!((a.position_x, a.position_z, a.yaw), (b.position_x, b.position_z, b.yaw));
         let (a, b) = (mate_packet(2, LOOP_SECS - 0.01), mate_packet(2, LOOP_SECS + 0.01));
         assert!(f64::from(a.position_x - b.position_x).hypot(f64::from(a.position_z - b.position_z)) < 2.0);
+    }
+
+    #[test]
+    fn session_stats_and_the_car_come_out_of_the_replay_deterministically() {
+        let (cfg, app) = cfgs();
+        let j = |sc, t| serde_json::to_value(ThemeFrame::build(&state_at(sc, t, &cfg, &app).inputs(UserSettings::default()))).unwrap();
+        // Before the car moves nothing is recorded and no 0→100 run is done.
+        let start = j(Scenario::Freeroam, 0.0);
+        assert!(start["session"]["maxSpeed"].is_null() && start["session"]["sprint"]["zeroToHundred"].is_null());
+        // Ten seconds of free roam: standstill → 100 km/h is one finished run (the script reaches
+        // 27.8 m/s in about 4.5 s), and every maximum has a plausible value.
+        let free = j(Scenario::Freeroam, 10.0);
+        let se = &free["session"];
+        let run = se["sprint"]["zeroToHundred"].as_f64().expect("a completed 0-100 run");
+        assert!((2.0..8.0).contains(&run), "0-100 in {run} s");
+        assert!(se["sprint"]["hundredToTwoHundred"].is_null(), "the script never reaches 200 km/h");
+        let top = se["maxSpeed"].as_f64().unwrap();
+        assert!(top >= 100.0, "max speed {top}");
+        assert!(se["maxPower"].as_f64().unwrap() > 50.0 && se["maxTorque"].as_f64().unwrap() > 50.0, "{se}");
+        assert!(se["gForce"]["max"]["lateral"].is_number() || se["gForce"]["max"]["longitudinal"].is_number(), "{se}");
+        // Later in the loop the maximum is at least what it was (same car, no reset).
+        assert!(j(Scenario::Freeroam, 20.0)["session"]["maxSpeed"].as_f64().unwrap() >= top);
+        // The fake car does not depend on the game install; its name is fixed.
+        let car = &free["car"];
+        assert_eq!((&car["ordinal"], &car["name"], &car["make"]), (&Value::from(1731), &Value::from("Example Test Coupe"), &Value::from("Example")));
+        assert_eq!(free["car"]["ordinal"], free["packet"]["carOrdinal"], "the car belongs to the fake packets");
+        // Same time, same values (the screenshot guarantee), whatever the wall clock does.
+        assert_eq!(j(Scenario::All, 50.0), j(Scenario::All, 50.0));
+    }
+
+    #[test]
+    fn the_real_session_tracker_fed_the_fake_loop_agrees_with_state_at() {
+        // The test-mode pipeline (worker → SessionTracker) sees the same packets as state_at.
+        let (cfg, app) = cfgs();
+        let mut tr = SessionTracker::default();
+        let t0 = Instant::now();
+        for i in 0..=(25.0 * 60.0) as u64 {
+            tr.on_packet(&frame(Scenario::All, i), t0 + Duration::from_secs_f64(i as f64 / 60.0));
+        }
+        assert_eq!(tr.stats(), state_at(Scenario::All, 25.0, &cfg, &app).snapshot.session);
+        assert!(tr.stats().sprint[0].is_some() && tr.stats().max_speed_kmh > 100.0);
     }
 
     #[test]

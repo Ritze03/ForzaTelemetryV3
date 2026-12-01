@@ -55,6 +55,7 @@ use crate::listeners::dsg::{DsgListener, DsgView};
 use crate::listeners::houses::{House, HousePoller};
 use crate::listeners::hud::{hud_paused, HudTracker, PauseRule, VisFacts};
 use crate::listeners::notify::Notifier;
+use crate::listeners::session::{CarResolver, SessionTracker};
 use crate::overlay::snapshot::{hud_clock, HudSink};
 use crate::packet::ForzaPacket;
 
@@ -358,6 +359,11 @@ fn run(ctx: Ctx) {
     // HUD overlay: per-packet derived state, the attached mailbox, the Hide HUD toggle, and
     // the last published visibility (a change without a packet still has to be published).
     let mut hud = HudTracker::new();
+    // Session maxima / G-force / sprint times and the car's name for an HTML theme: here and not
+    // in `drain_packets` because the UI loop stops while the game covers the window. Always on
+    // (a few compares per packet); the name loads on a thread of its own, once.
+    let mut session = SessionTracker::default();
+    let mut car = CarResolver::new();
     let mut hud_sink: Option<HudSink> = None;
     let mut hud_hidden = false;
     let mut hud_visible = false;
@@ -501,6 +507,7 @@ fn run(ctx: Ctx) {
                     hud.on_packet(&pkt, &cfg.overlay, pause, hud_clock());
                 }
                 pps.on_packet(Instant::now());
+                session.on_packet(&pkt, Instant::now());
 
                 if pkt.is_race_on != 0 {
                     in_race = pkt.race_position != 0;
@@ -635,9 +642,22 @@ fn run(ctx: Ctx) {
             let calibrated = if dsg.engaged { dynamic_max_rpm } else { 0.0 };
             let mut snap = hud.snapshot(facts, &hud_cfg, &cfg, calibrated, now);
             notifier.hold_unseen(snap.visible, now);
+            snap.session = session.stats();
             snap.notifications = match crate::htmltheme::testmode::active() {
-                Some(test) => test.notifications(&snap, now), // test mode: the script's, not ours
-                None => notifier.items().to_vec(),
+                Some(test) => {
+                    // Test mode: the script's notifications, and a fixed fake car (the game
+                    // install must not change what a theme sees).
+                    snap.car = Some(crate::htmltheme::fake::car());
+                    test.notifications(&snap, now)
+                }
+                None => {
+                    // Only a theme reads the name: no game-install scan for the built-in HUD.
+                    if cfg.overlay.renderer == crate::config::OverlayRenderer::Html {
+                        car.update(last_car_ordinal, cfg.language, &cfg.fh6_install_dir);
+                        snap.car = car.current();
+                    }
+                    notifier.items().to_vec()
+                }
             };
             if got_packet || hud_force || snap.visible != hud_visible {
                 hud_visible = snap.visible;

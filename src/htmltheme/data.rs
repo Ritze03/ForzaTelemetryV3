@@ -12,8 +12,7 @@
 //! contract (camelCase names, raw game units) should not change when that struct does.
 //!
 //! Layout rule: top-level objects are independent groups (`packet`, `extras`, `units`, `hud`,
-//! `nav`, `coop`), so a later group (session stats, car name) is one more field on
-//! [`ThemeFrame`]. Missing or unknown values are `null`, never a magic number; a NaN or
+//! `nav`, `coop`, `session`, `car`), so a later group is one more field on [`ThemeFrame`]. Missing or unknown values are `null`, never a magic number; a NaN or
 //! infinite float serialises as `null` (serde_json does that for floats).
 //!
 //! Never in a frame (D11): co-op join codes, room codes, addresses, player ids, file paths,
@@ -93,6 +92,8 @@ pub struct ThemeFrame<'a> {
     pub hud: Hud<'a>,
     pub nav: Nav<'a>,
     pub coop: Coop<'a>,
+    pub session: Session,
+    pub car: Car<'a>,
 }
 
 impl<'a> ThemeFrame<'a> {
@@ -114,6 +115,8 @@ impl<'a> ThemeFrame<'a> {
             hud: Hud::build(s, i.now),
             nav: Nav::build(i.nav),
             coop: Coop::build(i.coop),
+            session: Session::build(s, &u),
+            car: Car::build(s),
         }
     }
 }
@@ -503,6 +506,125 @@ impl<'a> Coop<'a> {
     }
 }
 
+// ---- session stats and the car -----------------------------------------------------------
+
+/// What the app measures over a session (`listeners::session`, the Dashboard's definitions),
+/// measured on the listener thread so it is current while the app window is covered. Every
+/// maximum is `null` until something was recorded.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    /// Highest speed of this car, in `units.speed`.
+    pub max_speed: Option<f32>,
+    /// Highest engine power of this car, in PS and in kW.
+    pub max_power: Option<f32>,
+    pub max_power_kw: Option<f32>,
+    /// Highest torque of this car, Nm.
+    pub max_torque: Option<f32>,
+    /// Highest boost of this car, in `units.boost`.
+    pub max_boost: Option<f32>,
+    pub g_force: GForce,
+    pub sprint: Sprint,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GForce {
+    /// G-force right now, from the packet's acceleration (÷ 9.81).
+    pub current: GCurrent,
+    /// The strongest combined pull lately; `null` while nothing was recorded.
+    pub peak: Option<GPeak>,
+    /// Largest absolute value; each `null` until it passed its noise threshold.
+    pub max: GMax,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GCurrent {
+    /// Positive to the right.
+    pub lateral: f32,
+    /// Positive forward (accelerating).
+    pub longitudinal: f32,
+    /// Positive up.
+    pub vertical: f32,
+}
+
+#[derive(Serialize)]
+pub struct GPeak {
+    pub lateral: f32,
+    pub longitudinal: f32,
+}
+
+#[derive(Serialize)]
+pub struct GMax {
+    pub lateral: Option<f32>,
+    pub longitudinal: Option<f32>,
+    pub vertical: Option<f32>,
+}
+
+/// Sprint split times, seconds; `null` until done. Always measured in km/h.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sprint {
+    pub zero_to_hundred: Option<f32>,
+    pub hundred_to_two_hundred: Option<f32>,
+    pub two_hundred_to_three_hundred: Option<f32>,
+    pub three_hundred_to_four_hundred: Option<f32>,
+    pub four_hundred_to_five_hundred: Option<f32>,
+}
+
+impl Session {
+    fn build(s: &HudSnapshot, u: &UserSettings) -> Self {
+        let m = &s.session;
+        let p = &s.pkt;
+        let some = |v: f32| (v > 0.0).then_some(v);
+        let g = |v: f32| v / 9.81;
+        Self {
+            max_speed: some(if u.use_mph { m.max_speed_kmh / 1.609_34 } else { m.max_speed_kmh }),
+            max_power: some(m.max_power_ps),
+            max_power_kw: some(m.max_power_ps * 0.735_499),
+            max_torque: some(m.max_torque_nm),
+            max_boost: some(if u.use_bar { m.max_boost_psi * PSI_TO_BAR } else { m.max_boost_psi }),
+            g_force: GForce {
+                current: GCurrent { lateral: g(p.acceleration_x), longitudinal: g(p.acceleration_z), vertical: g(p.acceleration_y) },
+                peak: (m.peak_lateral_g != 0.0 || m.peak_longitudinal_g != 0.0)
+                    .then_some(GPeak { lateral: m.peak_lateral_g, longitudinal: m.peak_longitudinal_g }),
+                max: GMax { lateral: some(m.max_lateral_g), longitudinal: some(m.max_longitudinal_g), vertical: some(m.max_vertical_g) },
+            },
+            sprint: Sprint {
+                zero_to_hundred: m.sprint[0],
+                hundred_to_two_hundred: m.sprint[1],
+                two_hundred_to_three_hundred: m.sprint[2],
+                three_hundred_to_four_hundred: m.sprint[3],
+                four_hundred_to_five_hundred: m.sprint[4],
+            },
+        }
+    }
+}
+
+/// The car, resolved off the packet path. Never a file path.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Car<'a> {
+    /// The game's id of the car; stays on the last car through menus; `null` before the first.
+    pub ordinal: Option<i32>,
+    /// Make and model as the game names it, in the user's language; `null` without a game
+    /// install or for a car the game's list does not have.
+    pub name: Option<&'a str>,
+    pub make: Option<&'a str>,
+    /// The model alone.
+    pub model: Option<&'a str>,
+}
+
+impl<'a> Car<'a> {
+    fn build(s: &'a HudSnapshot) -> Self {
+        match s.car.as_deref() {
+            Some(c) => Self { ordinal: Some(c.ordinal), name: c.name.as_deref(), make: c.make.as_deref(), model: c.model.as_deref() },
+            None => Self { ordinal: None, name: None, make: None, model: None },
+        }
+    }
+}
+
 // ---- tests -------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -510,7 +632,7 @@ mod tests {
     use super::*;
     use crate::coop::PlayerInfo;
     use crate::nav::{Dest, NavLine, NavProgress};
-    use crate::overlay::snapshot::{DriftChip, DriftInfo, Notification, PlaceChange as SnapPlace};
+    use crate::overlay::snapshot::{CarInfo, DriftChip, DriftInfo, Notification, PlaceChange as SnapPlace, SessionStats};
     use serde_json::Value;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -715,6 +837,75 @@ mod tests {
         near(&list[0]["ageSeconds"], 1.0);
     }
 
+    fn full_session() -> SessionStats {
+        SessionStats {
+            max_speed_kmh: 216.0,
+            max_power_ps: 424.0,
+            max_torque_nm: 520.0,
+            max_boost_psi: 14.5,
+            max_lateral_g: 1.4,
+            max_longitudinal_g: 0.9,
+            max_vertical_g: 0.5,
+            peak_lateral_g: -1.2,
+            peak_longitudinal_g: 0.3,
+            sprint: [Some(3.4), Some(5.5), Some(9.0), Some(14.0), Some(21.5)],
+        }
+    }
+
+    fn car_info() -> Arc<CarInfo> {
+        Arc::new(CarInfo { ordinal: 3114, name: Some("Acme Roadster".into()), make: Some("Acme".into()), model: Some("Roadster".into()) })
+    }
+
+    #[test]
+    fn session_stats_and_the_car_reach_the_frame_in_the_users_units() {
+        let mut s = snap(ForzaPacket { acceleration_x: 9.81 * 0.5, acceleration_z: -9.81 * 1.5, acceleration_y: 9.81 * 0.25, ..driving() });
+        s.session = full_session();
+        s.car = Some(car_info());
+        let f = frame_of(&s, UserSettings::default());
+        let (se, g) = (&f["session"], &f["session"]["gForce"]);
+        near(&se["maxSpeed"], 216.0);
+        near(&se["maxPower"], 424.0);
+        near(&se["maxPowerKw"], 311.8);
+        near(&se["maxTorque"], 520.0);
+        near(&se["maxBoost"], 14.5 * 0.068_947_6);
+        near(&g["current"]["lateral"], 0.5);
+        near(&g["current"]["longitudinal"], -1.5);
+        near(&g["current"]["vertical"], 0.25);
+        near(&g["peak"]["lateral"], -1.2);
+        near(&g["max"]["longitudinal"], 0.9);
+        near(&se["sprint"]["zeroToHundred"], 3.4);
+        near(&se["sprint"]["fourHundredToFiveHundred"], 21.5);
+        assert_eq!(f["car"]["ordinal"], 3114);
+        assert_eq!((&f["car"]["name"], &f["car"]["make"], &f["car"]["model"]), (&Value::from("Acme Roadster"), &Value::from("Acme"), &Value::from("Roadster")));
+        // The user's imperial units.
+        let f = frame_of(&s, UserSettings { use_mph: true, use_bar: false, ..Default::default() });
+        near(&f["session"]["maxSpeed"], 216.0 / 1.609_34);
+        near(&f["session"]["maxBoost"], 14.5);
+    }
+
+    #[test]
+    fn nothing_recorded_and_no_car_are_null_not_zero() {
+        let f = frame_of(&snap(driving()), UserSettings::default());
+        let se = &f["session"];
+        for k in ["maxSpeed", "maxPower", "maxPowerKw", "maxTorque", "maxBoost"] {
+            assert_eq!(se[k], Value::Null, "{k}");
+        }
+        assert_eq!(se["gForce"]["peak"], Value::Null);
+        for k in ["lateral", "longitudinal", "vertical"] {
+            assert_eq!(se["gForce"]["max"][k], Value::Null, "{k}");
+        }
+        assert!(se["sprint"].as_object().unwrap().values().all(Value::is_null));
+        assert!(se["gForce"]["current"]["lateral"].is_number(), "the current G always has a value");
+        // No car seen yet, and a car without a known name (no game install).
+        for k in ["ordinal", "name", "make", "model"] {
+            assert_eq!(f["car"][k], Value::Null, "{k}");
+        }
+        let mut s = snap(driving());
+        s.car = Some(Arc::new(CarInfo { ordinal: 77, name: None, make: None, model: None }));
+        let f = frame_of(&s, UserSettings::default());
+        assert_eq!((&f["car"]["ordinal"], &f["car"]["name"]), (&Value::from(77), &Value::Null));
+    }
+
     /// A frame with every optional part present, to walk its whole shape.
     fn full_frame_json() -> Value {
         let mut s = snap(driving());
@@ -728,6 +919,8 @@ mod tests {
             last_rise_at: Some(99.5),
         };
         s.auto_gear = Some(DriveMode::Sport);
+        s.session = full_session();
+        s.car = Some(car_info());
         s.lap_delta = Some(-0.5);
         s.events.place_change = Some(SnapPlace { at: 99.0, gained: true });
         s.events.lap_completed_at = Some(95.0);
@@ -833,7 +1026,7 @@ mod tests {
     #[test]
     fn documented_paths_exist() {
         let real = frame_paths();
-        let roots = ["packet", "extras", "units", "hud", "nav", "coop"];
+        let roots = ["packet", "extras", "units", "hud", "nav", "coop", "session", "car"];
         let mut fenced = false;
         let mut stale = Vec::new();
         for line in DOC.lines() {
@@ -882,13 +1075,15 @@ mod tests {
         assert_eq!(v["v"], 1);
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["coop", "extras", "hud", "language", "nav", "packet", "time", "units", "v"]);
+        assert_eq!(keys, ["car", "coop", "extras", "hud", "language", "nav", "packet", "session", "time", "units", "v"]);
     }
 
     #[test]
     fn no_secrets_in_the_frame() {
         let mut s = snap(driving());
         s.notifications.clear();
+        s.session = full_session();
+        s.car = Some(car_info());
         let nav = NavView::default();
         // The co-op player's id is where a room/join code could ride along in the roster.
         let info = PlayerInfo { id: "JOINCODE-correct-horse-battery".into(), name: "Mate".into(), hue: 120.0 };
@@ -896,6 +1091,7 @@ mod tests {
         let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), now: 1.0 });
         let text = serde_json::to_string(&f).unwrap();
         assert!(text.contains("Mate"), "the player's name is meant to be there");
+        assert!(text.contains("Acme Roadster"), "the car's name is meant to be there");
         for marker in ["JOINCODE", "correct-horse", "/home/", "ws://", "wss://", "http", "127.0.0.1", ".json", "AppData"] {
             assert!(!text.contains(marker), "{marker} leaked into the frame: {text}");
         }

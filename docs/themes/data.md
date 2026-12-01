@@ -39,6 +39,8 @@ this page behaves the same with fake data and with the game.
 | `hud` | object | State that the app's built-in HUD works out: race or drift, events, notifications. |
 | `nav` | object | Navigation status. |
 | `coop` | object | Co-op teammates. |
+| `session` | object | What the app has measured this session: maxima, G-force, 0 to 100 km/h time. See [`session`](#session-what-the-app-has-measured). |
+| `car` | object | Which car it is, with its name. See [`car`](#car-which-car-it-is). |
 
 ## Packet quirks you must know
 
@@ -286,10 +288,89 @@ data is in `packet`. The object never contains room or join codes, addresses or 
 | `coop.players[].heading` | number | rad | Direction the car faces (the packet's yaw). |
 | `coop.players[].paused` | bool | | The teammate's game is paused. Their position is then 0, 0, 0 and means nothing. |
 
+## `session`: what the app has measured
+
+Numbers the app collects while the user drives, the same ones its Dashboard shows. They are
+measured by the app itself for every packet, also while the app's window is covered by the game,
+so you can draw them at any time without keeping your own record.
+
+**When they start over.** The maxima (`session.max*`) and the `session.sprint` times start over
+when the user changes car (a new `car.ordinal`); a loading screen or menu, which reports no car,
+does not count as a change. The `session.gForce` values do **not** start over on a car change:
+they drop to `null` by themselves when no stronger pull has come for 5 seconds. Nothing is
+recorded in menus or while the game is paused, and the maxima only collect while the car moves
+(faster than about 0.4 km/h). Nothing is kept between runs of the app.
+
+Every maximum is `null` until a value has been recorded.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `session` | object | | The group. |
+| `session.maxSpeed` | number \| null | `units.speed` | Highest speed of this car. |
+| `session.maxPower` | number \| null | `units.power` | Highest engine power of this car, in PS. |
+| `session.maxPowerKw` | number \| null | kW | The same, in kilowatts. |
+| `session.maxTorque` | number \| null | `units.torque` | Highest torque of this car, in Nm. |
+| `session.maxBoost` | number \| null | `units.boost` | Highest boost of this car. |
+
+### G-force: `session.gForce`
+
+In multiples of the earth's gravity (1 g is 9.81 m/s²), worked out from the packet's
+acceleration. The signs follow the car: positive lateral is to the right, positive longitudinal
+is forward (speeding up), positive vertical is up.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `session.gForce` | object | | The group. |
+| `session.gForce.current` | object | | G-force right now. Always numbers. |
+| `session.gForce.current.lateral` | number | g | Sideways. |
+| `session.gForce.current.longitudinal` | number | g | Forward (positive) or braking (negative). |
+| `session.gForce.current.vertical` | number | g | Up or down, for bumps and jumps. |
+| `session.gForce.peak` | object \| null | | The strongest combined sideways and forward pull lately, with its signs. It is replaced by a stronger one at once and cleared when no stronger one came for 5 seconds. `null` while there is none. |
+| `session.gForce.peak.lateral` | number | g | The sideways part at that moment. |
+| `session.gForce.peak.longitudinal` | number | g | The forward part at that moment. |
+| `session.gForce.max` | object | | The largest values, without sign. Cleared together with `peak`. Small values are ignored as noise: each field stays `null` until it passes its limit. |
+| `session.gForce.max.lateral` | number \| null | g | Largest sideways force (limit 0.5 g). |
+| `session.gForce.max.longitudinal` | number \| null | g | Largest forward or braking force (limit 0.1 g). |
+| `session.gForce.max.vertical` | number \| null | g | Largest up or down force (limit 0.2 g). |
+
+### Sprint times: `session.sprint`
+
+The app times the car's acceleration through speed steps on its own, whenever the car sets off
+from nearly standstill (below 5 km/h): the 0 to 100 km/h run starts when the car passes 5 km/h
+and ends at 100 km/h. The next steps start when the car passes 100, 200, 300 and 400 km/h. Each
+value is the time of **that step alone** in seconds (add them up for 0 to 200 and so on). A
+value is `null` until its step is done, and also again from the moment a new run starts. The
+steps are always in km/h, whatever speed unit the user chose.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `session.sprint` | object | | The group. |
+| `session.sprint.zeroToHundred` | number \| null | s | From setting off to 100 km/h. |
+| `session.sprint.hundredToTwoHundred` | number \| null | s | From 100 to 200 km/h. |
+| `session.sprint.twoHundredToThreeHundred` | number \| null | s | From 200 to 300 km/h. |
+| `session.sprint.threeHundredToFourHundred` | number \| null | s | From 300 to 400 km/h. |
+| `session.sprint.fourHundredToFiveHundred` | number \| null | s | From 400 to 500 km/h. |
+
+## `car`: which car it is
+
+The car the game last reported. The name comes from the user's own game installation, so it is
+`null` when the app cannot find the game (or does not know the car): show `packet.carOrdinal` or
+nothing then. The app only looks the name up when the car changes, so the object is cheap to
+read on every packet. The name follows the user's language (`language`).
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `car` | object | | The group. |
+| `car.ordinal` | integer \| null | | The game's id of the car (the same as `packet.carOrdinal`, but it stays on the last car through menus and loading screens, which report 0). `null` before the first car. |
+| `car.name` | text \| null | | Make and model as the game writes them, for example `"Acme Roadster"`. `null` if unknown. |
+| `car.make` | text \| null | | The maker alone. `null` if unknown. |
+| `car.model` | text \| null | | The model alone. `null` if unknown. |
+
 ## Example object
 
 A car in the second lap of a race, in third place, with one notification showing and one
-teammate in the room. The user chose km/h, °C and bar.
+teammate in the room. The car has gone 231 km/h so far and has done its 0 to 100 and 100 to 200
+times. The user chose km/h, °C and bar.
 
 ```json
 {
@@ -381,6 +462,31 @@ teammate in the room. The user chose km/h, °C and bar.
         "x": -1190.2, "y": 96.0, "z": 2290.1, "heading": 1.9, "paused": false
       }
     ]
+  },
+  "session": {
+    "maxSpeed": 231.4,
+    "maxPower": 428.9,
+    "maxPowerKw": 315.4,
+    "maxTorque": 531.0,
+    "maxBoost": 1.1,
+    "gForce": {
+      "current": { "lateral": 0.08, "longitudinal": 0.32, "vertical": -0.02 },
+      "peak": { "lateral": -1.21, "longitudinal": 0.35 },
+      "max": { "lateral": 1.21, "longitudinal": 0.9, "vertical": null }
+    },
+    "sprint": {
+      "zeroToHundred": 3.42,
+      "hundredToTwoHundred": 7.9,
+      "twoHundredToThreeHundred": null,
+      "threeHundredToFourHundred": null,
+      "fourHundredToFiveHundred": null
+    }
+  },
+  "car": {
+    "ordinal": 3114,
+    "name": "Acme Roadster",
+    "make": "Acme",
+    "model": "Roadster"
   }
 }
 ```
@@ -408,6 +514,10 @@ In a drift event `hud.mode` is `"drift"`, the three `extras` lap times are `null
   in a page without any shared clock, and a test mode can produce the same values every run.
 - **`null` instead of `0` or `-1`.** `0` is a real value for rpm, position and lap times; only
   `null` can say "no value".
+- **Session numbers come from the app, not from your page.** The game covers the app's window
+  while it runs, and the app's window stops updating then. The numbers are therefore measured
+  where the overlay runs, for every packet, with the same rules as the app's Dashboard, so the
+  two never disagree and a theme needs no record of its own.
 - **No secrets in the object.** Co-op join and room codes, addresses and player ids, file
   paths, and large game data (the map picture, terrain) are never sent, because a theme is
   someone else's code running on the user's machine.

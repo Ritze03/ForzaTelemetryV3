@@ -198,6 +198,41 @@ impl UserPrefs {
     }
 }
 
+/// The session stats an HTML theme reads (`htmltheme::data::Session`), measured per packet on the
+/// listener thread (`listeners::session`) so they keep running while the app window is covered.
+/// Raw units (km/h, PS, Nm, PSI, g, seconds); `0` = nothing recorded yet, the theme data turns
+/// that into `null`. The definitions are the Dashboard's (`app.rs` `drain_packets`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SessionStats {
+    /// Per-car maxima, taken while the car moves (speed ≥ 0.1 m/s) on race-on packets.
+    pub max_speed_kmh: f32,
+    pub max_power_ps: f32,
+    pub max_torque_nm: f32,
+    pub max_boost_psi: f32,
+    /// G-force maxima (absolute): lateral ≥ 0.5 g, longitudinal ≥ 0.1 g, vertical ≥ 0.2 g count.
+    pub max_lateral_g: f32,
+    pub max_longitudinal_g: f32,
+    pub max_vertical_g: f32,
+    /// Signed lateral / longitudinal G at the moment of the strongest combined pull.
+    pub peak_lateral_g: f32,
+    pub peak_longitudinal_g: f32,
+    /// Sprint splits in seconds, `None` until done: 0→100, 100→200, 200→300, 300→400, 400→500 km/h.
+    pub sprint: [Option<f32>; 5],
+}
+
+/// The car the packets belong to, for an HTML theme. Resolved off the packet path
+/// (`listeners::session::CarResolver`); never holds a file path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarInfo {
+    /// The last non-zero `car_ordinal` (a menu or loading screen sends 0).
+    pub ordinal: i32,
+    /// "Make model" as the game names it; `None` without a game install or for an unknown car.
+    pub name: Option<String>,
+    pub make: Option<String>,
+    /// The model alone.
+    pub model: Option<String>,
+}
+
 /// Everything the HUD draws from. Cheap to clone (the packet is ~200 B, the config an Arc).
 #[derive(Debug, Clone, Default)]
 pub struct HudSnapshot {
@@ -250,6 +285,10 @@ pub struct HudSnapshot {
     pub look_stick: (f32, f32),
     /// Recent notifications, oldest first (bounded; the HUD ignores expired ones).
     pub notifications: Vec<Notification>,
+    /// Session maxima, G-force and sprint times (stamped by the worker; only a theme reads them).
+    pub session: SessionStats,
+    /// The car, once a packet named one (stamped by the worker; only a theme reads it).
+    pub car: Option<Arc<CarInfo>>,
 }
 
 /// Latest-wins mailbox. Writer `lock`s and overwrites; the overlay `try_lock`s and clones,

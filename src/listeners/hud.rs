@@ -395,6 +395,9 @@ impl HudTracker {
             look_stick: (0.0, 0.0), // stamped by `HudSink::publish`
             // Filled by the worker (it owns the notifier).
             notifications: Vec::new(),
+            // Filled by the worker (it owns the session tracker and the car resolver).
+            session: Default::default(),
+            car: None,
         }
     }
 }
