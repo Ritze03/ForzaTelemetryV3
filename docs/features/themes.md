@@ -2,7 +2,8 @@
 
 Status 2026-12-01. **Read "The app side (I7)" first: it is what the app does now** (config
 fields, host, pacing, hide / pause, fallback), then "Test mode (I8)" (`--test-overlay`,
-`--screenshot`) and "The runtime download (I10)" (how the Chromium runtime gets onto the machine).
+`--screenshot`), "The runtime download (I10)" (how the Chromium runtime gets onto the machine)
+and "The sandbox (I23)" (Chromium's sandbox, on by default, and what it does not cover).
 Everything from "What was built" down to "Verdict
 on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
 "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
@@ -74,7 +75,9 @@ fake data by replacing this one function, so a theme cannot tell the difference.
 `FORZA_WEB_RUNTIME`, else `<app data>/web-runtime` (filled by `htmltheme::runtime::install`, see
 "The runtime download (I10)"); it is put on the helper's `LD_LIBRARY_PATH` and
 passed as `--forza-runtime`. Chromium flags: `FORZA_WEB_FLAGS` if set, else `disable-gpu` (the
-helper then does not touch the real GPU; this is the default because the game owns it). A missing
+helper then does not touch the real GPU; this is the default because the game owns it), plus
+`ozone-platform=headless` unless `FORZA_WEB_FLAGS` names a platform (I23, see "The sandbox").
+`FORZA_WEB_FLAGS=disable-gpu,no-sandbox` is the debugging opt-out from Chromium's sandbox. A missing
 helper or runtime is a **fallback**, not a crash. Other variables: `FORZA_OVERLAY_DEBUG=1` also
 logs the page's `console` and `blocked` lines; `FORZA_OVERLAY_THEME_STATS=1` logs, every 5 s,
 frames and data lines per second and the min / median / p95 / max microseconds of paint to swap,
@@ -88,6 +91,9 @@ packet's time, see `docs/themes/data.md` `time`).
    `O_NOFOLLOW`, 0600), an own profile folder `<app data>/web-profile/<pid>-<n>`, the helper with
    `--forza-theme-dir`, `--forza-page` (from `theme.json`) and `--forza-allow-network` only when the
    permission above is set. Profile folders of apps that are gone are swept at each start (`remove_stale_profiles`).
+   The helper's `ready` line says which Chromium sandbox it got (`Host::sandbox()`,
+   `Supervisor::sandbox()`) and the reader logs it, **once per helper start**: `overlay: theme
+   helper: Chromium's sandbox is on (namespaces)`, or `... is OFF, the theme runs without it: <why>`.
 2. **Events** come from a reader thread (JSON lines, each line capped at 512 KiB and texts at 300
    characters, control characters removed: the page is untrusted) through a calloop channel that
    wakes the overlay. Every event carries the host's generation, so a late event of a dead helper is
@@ -156,7 +162,8 @@ The texture is freed with the context current, before the painter (the existing 
 
 Theme not installed, page missing, helper or runtime missing, helper dead three times in a row, page
 did not load: the built-in HUD is drawn, `ThemeState::Fallback(reason)` is set, one log line is
-written. A helper that is merely restarting shows nothing until its first picture (never a frozen
+written. (A system that cannot give Chromium a sandbox is **not** one of these: the theme still
+runs, without the sandbox, with its own log line; "The sandbox (I23)".) A helper that is merely restarting shows nothing until its first picture (never a frozen
 last frame). `FORZA_OVERLAY_TEST=1|2` (the test card) is unchanged and never starts a helper.
 
 ### Test mode (I8, D16): `--test-overlay`, `--screenshot`
@@ -249,8 +256,9 @@ no config writes.
   through the real `HudTracker`, default configs, so no state of the person's setup leaks in) and
   starts one helper with `Host::start_with(.., size, .., screenshot = true)`, driven by its own
   `calloop::EventLoop` (the overlay thread is not used).
-- The helper gets `ozone-platform=headless` (Chromium then needs no display at all; the normal
-  overlay path does not set it) and, new in I8, `--forza-report-delivery`, see below.
+- The helper gets `ozone-platform=headless` (Chromium then needs no display at all; since I23 the
+  overlay path gets it too) and, new in I8, `--forza-report-delivery`, see below. Chromium's
+  sandbox is on here as everywhere (picture unchanged: same sha256 as before I23).
 - **Frame rule (what makes the picture deterministic):** send `resize`, then the one `data` line,
   wait for the helper's `delivered` line (the page's `onData` callbacks have run, and the helper's
   `forza.ack` followed them), then take the first `frame` that arrived **after** it and in which the
@@ -592,9 +600,10 @@ Other flag sets, helper alone, 20 s (percent of one core, total of the tree):
 
 - `Settings.windowless_rendering_enabled = 1`, `WindowInfo.windowless_rendering_enabled = 1`:
   offscreen mode, no window. *Why:* the whole point.
-- `Settings.no_sandbox = 1` (`--no-sandbox` reaches the children): **an open decision, see
-  "Sandbox" below.** The spike runs without the sandbox because it was the least work, not
-  because it is safe.
+- `Settings.no_sandbox`: **0 since I23** (Chromium's sandbox is on; the spike ran with 1 because
+  it was the least work, not because it was safe). It is 1 (and `--no-sandbox` reaches the
+  children) only where the system cannot provide a sandbox or when asked for: see "The sandbox
+  (I23)" below.
 - `Settings.background_color = 0` and `BrowserSettings.background_color = 0` (alpha 0): transparent
   until and unless the page paints a background. The page must also have a transparent
   `html`/`body`. Transparency worked first time with these two.
@@ -650,7 +659,8 @@ Tested subsets (helper alone, runtime in a folder away from the helper binary):
 - **Needed:** `libcef.so`, `icudtl.dat`, `resources.pak`, `v8_context_snapshot.bin` (without it:
   `FATAL ... Error loading V8 startup snapshot file`), a `locales/<locale>.pak` (without any: the
   helper dies), `chrome_100_percent.pak` (without it it still runs, with error lines).
-- **Not needed:** `chrome_200_percent.pak`, `chrome-sandbox` (we run `--no-sandbox`),
+- **Not needed:** `chrome_200_percent.pak`, `chrome-sandbox` (for the spike, which ran
+  `--no-sandbox`; the I23 sandbox does not use it either, see "The sandbox (I23)"),
   `libvk_swiftshader.so` + `vk_swiftshader_icd.json` + `libvulkan.so.1` (16.5 MB; they are the
   software-GPU fallback, only used when there is no usable GPU or with `use-angle=swiftshader`;
   a machine without a GPU driver would need them), the other 219 locales (51 MB), `CREDITS.html`,
@@ -850,29 +860,152 @@ the package name for the distribution, instead of letting the helper die with a 
 in a log. Verified here only that all of them resolve on this machine
 (Arch based, full desktop); the "may lack" list is an expectation, not a test.
 
-### Sandbox (open decision, not tested)
+### The sandbox (I23, D24)
 
-The helper runs with `no_sandbox = 1`. The first version of this page justified that with "the
-page is a theme file from the user's own disk". That is not honest: **themes are third-party
-HTML and JavaScript** that people download and share, and a theme may later be allowed network
-access (off by default, a later phase). With the sandbox off, a bug in Chromium's renderer that
-a page can trigger means **code running as the user**, with the user's files and session.
-Enabling the sandbox is **not decided**: it is for the user to choose before themes ship.
+Status 2026-12-01. **Chromium's own sandbox is on for every helper**, in the overlay, in
+`--test-overlay` and in `--screenshot`, with the network on or off. A theme is someone else's
+JavaScript; the sandbox limits what a bug in Chromium's renderer, triggered by a page, could do to
+the machine. Where the system cannot provide one the helper runs without it and says so (below).
+Code: `crates/forza-web/src/sandbox.rs` (the decision), `main.rs` (`no_sandbox` in `Settings`, the
+`ready` line), `src/htmltheme/host.rs` (`Sandbox`, the log line, `Host::sandbox()`).
 
-What enabling it would need, from the CEF documentation and headers, **researched, not
-tested**: remove `no_sandbox` (and the `--no-sandbox` switch it implies) and have one of the
-two Linux mechanisms: (a) **unprivileged user namespaces**, which Chromium uses when the kernel
-allows them (many distributions do, some restrict them, e.g. Ubuntu 23.10+ by AppArmor policy,
-and containers and Flatpak need their own arrangements); or (b) the **setuid-root
-`chrome-sandbox`** binary next to the helper (mode 4755, owner root), which needs root once
-and cannot be created by an app that runs as the user. The distribution contains
-`chrome-sandbox` (it is in `CEF_BINARY_FILES` of the CMake files, 32 KB), but the minimal file
-set the spike keeps leaves it out. The CEF header only says `no_sandbox` disables the sandbox
-for sub-processes and points at `cef_sandbox_win.h` for Windows; the Linux requirements above
-are Chromium's documented ones, taken from reading, not from a run: unverified. To check in that phase: that the renderer still works with the sandbox on while
-reading the theme folder and (when allowed) the network, and what the sandbox does to the GPU
-process. If neither mechanism is available at run time the feature would have to refuse to
-start, or the user would have to accept the unsandboxed mode knowingly.
+**What "on" means here, by mechanism** (all measured on this machine, Arch, kernel 7.3,
+`kernel.unprivileged_userns_clone = 1`, `user.max_user_namespaces = 127780`):
+
+- **The namespace sandbox** (Chromium's first choice): no setuid file, no root. Chromium's zygote
+  (`--type=zygote`, an exec of the helper binary) is started in a new **user, pid and net namespace**
+  and chroots into an empty, unreachable directory (`/proc/<n>/fdinfo`); every process it forks
+  (the renderers, one utility process) gets its **own pid namespace** and shares one **net
+  namespace that holds only `lo`** (0 bytes, 0 packets), runs with no capabilities, `NoNewPrivs: 1`
+  and a **seccomp-bpf filter** (`Seccomp: 2`).
+- **seccomp-bpf** only (no namespaces) is also what the **GPU process** gets, and a **second
+  zygote** (`--no-zygote-sandbox`, in the host namespaces) forks it. With `disable-gpu` the GPU
+  process still exists (software compositing).
+- **The setuid `chrome-sandbox`** is Chromium's second choice, used only when the namespace route
+  fails. It must sit **next to the helper executable** (Chromium looks in the directory of
+  `/proc/self/exe`, or in `CHROME_DEVEL_SANDBOX`), be owned by root and have mode 4755. The file
+  in the runtime download (`<app data>/web-runtime/chrome-sandbox`, 0755, the user's) is therefore
+  **never used**, and nothing in the app makes anything setuid or asks for root. It is a manual step
+  for a system without user namespaces (see "Distribution").
+
+**Which processes, measured** (`/proc/<pid>/status`, `/proc/<pid>/ns/*`; the helper started by the
+app in headless sway, runtime laid out like the installed one; process types are told apart by
+their threads because forked children keep the zygote's command line):
+
+| Process | `Seccomp` | `NoNewPrivs` | user / pid / net namespace | Sandboxed? |
+|---|---|---|---|---|
+| browser (`forza-web` itself) | 0 | 0 | the app's | **no, by design**: it is the trusted part (see below) |
+| zygote `--no-zygote-sandbox` | 0 | 1 | the app's | no (it only forks GPU and utility processes, which filter themselves) |
+| sandboxed zygote and its init | 0 | 1 | own, own, own | namespaces + chroot, no capabilities |
+| **renderers** (3 to 4 here) | **2** | 1 | **own / own each / shared empty net** | **yes, fully**; `/proc/<pid>/root` is `/proc/<n>/fdinfo`, `ls /proc/<pid>/root/` fails with `No such process` |
+| other utility process from the sandboxed zygote | 2 | 1 | own / own / shared | yes |
+| GPU process | 2 | 1 | the app's | seccomp only |
+| network service (`--utility-sub-type=network.mojom.NetworkService`) | **0** | 1 | the app's | **no**: Chromium does not sandbox it on Linux by default |
+
+Unsandboxed, for comparison (`no-sandbox`): every process has `Seccomp: 0`, the renderer's
+`/proc/<pid>/root` is `/` (listable) and it shares the app's network namespace.
+
+**What a renderer still needs, and does not.** `renderer.rs` (`on_context_created`, the V8
+injection of `forza.js`, the process messages) uses only Chromium's IPC, so it is unchanged and
+works: the 130 checks of the helper driver pass sandboxed and the page API, data frames, `call`
+and `forza.ack` behave as before. The renderer opens **no file and no socket of its own**. Fonts
+come through Chromium's font IPC with the browser process (the example screenshot is byte for byte
+the same with and without the sandbox, sha256 `691ccb71...`). **The shared-memory file** (`/dev/shm`)
+is created by the app and opened, mapped and written **only by the browser process**, which is
+never sandboxed; the renderer never sees it. The theme files are served by the browser process
+(the `forza-theme` scheme), not read by the renderer.
+
+**The decision, and the fallback** (`sandbox::decide`, browser process, before anything else
+starts, because the check forks). Chromium decides in `ZygoteHostImpl::Init`: no `--no-sandbox`:
+namespace sandbox if `Credentials::CanCreateProcessInNewUserNS()`, else the setuid one if a
+`chrome-sandbox` is found, else **`LOG(FATAL)` "No usable sandbox!" and the helper dies with
+SIGTRAP**, which would make the app's supervisor restart it three times and fall back to the
+built-in HUD. A person who asked for a theme should get it, so the helper asks the same question
+first:
+
+1. `no-sandbox` among the Chromium flags (`FORZA_WEB_FLAGS`): **off**, reason "the no-sandbox flag
+   was given". This is the opt-out for debugging
+   (`FORZA_WEB_FLAGS=disable-gpu,no-sandbox`; the list *replaces* the default `disable-gpu`).
+2. Running as root: **off** (Chromium refuses a sandbox for root and exits).
+3. The probe (`probe_userns`): fork a child; in it `unshare(CLONE_NEWUSER)`, write the id maps, then
+   what the zygote creates, `unshare(CLONE_NEWNET | CLONE_NEWPID)`, and Chromium's own nested
+   `unshare(CLONE_NEWUSER)`. All four succeed: **`namespace`**. The third step is there because
+   Ubuntu's AppArmor restriction lets the first `unshare` succeed and takes the capabilities away
+   inside the new namespace. Nothing is installed or changed.
+4. Else a root-owned, setuid `chrome-sandbox` next to the helper (4755): **`setuid`**.
+5. Else **`off`**, with the failing step and the OS error, e.g. `unprivileged user namespaces are
+   not available here (unshare(CLONE_NEWUSER): Operation not permitted) and there is no setuid
+   chrome-sandbox next to the helper`.
+
+`off` starts Chromium with `no_sandbox` (so the children get `--no-sandbox`). The result goes
+three places: the **`ready` line** (`"sandbox":"namespace"|"setuid"|"off"`, plus `sandbox_why` for
+`off`; additive, see "Helper to app"); **one log line per helper start** from the app
+(`overlay: theme helper: Chromium's sandbox is on (namespaces)` / `... is OFF, the theme runs
+without it: <why>`); and the app's state, `Host::sandbox()` and `Supervisor::sandbox()`, for the
+Theme page (I12) to show. *Why not fall back to the built-in HUD:* the theme is what the user asked
+for and the sandbox is an extra layer; the user is told, and can fix the system.
+
+*Tested without root and without touching a system setting:* a helper started under a seccomp
+filter that denies `unshare` and `clone` with `CLONE_NEWUSER` (what a container runtime's default
+profile does; a small C wrapper, `nouserns`, in the scratch folder) logged the OFF line above, ran
+with `--no-sandbox` on every process, rendered the same picture (screenshot sha256 identical; in headless sway the same pixels) and
+passed the driver (119 of its 130 checks; the `net` scenario, which sends a real request, ran only
+sandboxed). *Not tested:* a real Ubuntu 24.04 AppArmor policy, Flatpak, a real setuid
+`chrome-sandbox` (needs root); those paths are the same code as the simulated one, and the
+AppArmor check (step 3) is reasoned from Chromium's documentation, not run.
+
+**GPU process and `ozone-platform=headless`.** With the Wayland ozone platform Chromium leaves the
+GPU process **without its seccomp filter** (`Seccomp: 0`; with the headless platform it is `2`),
+measured with the same flags otherwise. The helper draws offscreen and needs no display, so the
+app now always passes `ozone-platform=headless` (`host::chromium_flags`; a platform named in
+`FORZA_WEB_FLAGS` wins). Same picture (headless sway, same pixels as with the Wayland platform), no connection to the
+compositor; the CPU was not measured again (the spike found no effect of the platform).
+
+**Cost** (helper alone, 1080p and 4K, `disable-gpu`, a page that changes every frame at 60 data
+lines/s, 20 s, medians; the machine was busy with other work, so the CPU figures carry about
++-1.5 points of noise):
+
+| | sandbox on (`namespace`) | `no-sandbox` |
+|---|---:|---:|
+| Start to first frame, 1080p (2 batches of 4 starts, page cache warm) | 201 and 212 ms (138 to 232) | 193 and 128 ms (118 to 196) |
+| Same, 4K (3 starts) | 198 ms | 141 ms |
+| Helper tree CPU, 1080p (2 batches) | 13.4 and 13.6 % of a core | 16.3 and 12.1 % |
+| Helper tree CPU, 4K | 20.7 % | 21.7 % |
+| Memory (PSS sum), 1080p / 4K | 330 / 402 MB, 11 processes | 320 / 391 MB, 9 processes |
+
+So the sandbox costs **about 50 to 80 ms of start-up** (the sandboxed zygote and its namespace
+set-up), **about 10 MB and two more processes**, and **no CPU that shows above the noise**; the
+60 frames per second are unchanged (60.0 in every run).
+
+**What the sandbox does not protect**
+- **The browser process** (our Rust code and CEF's browser side): not sandboxed, runs as the user.
+  It serves the theme files, enforces the blocking rules, runs the allow-list proxy, writes the
+  shared memory and reads the app's stdin. A bug in *it* is not contained; that is why everything a
+  renderer sends is still treated as untrusted there (sizes, names, JSON re-checked, rate limits).
+- **The network service**, which makes every connection of a granted theme, is not sandboxed by
+  Chromium on Linux. `enable-features=NetworkServiceSandbox` was tried: the process then got a
+  seccomp filter but ran in a net namespace holding only `lo` (so no network) and was started
+  twice; not used.
+- **The GPU process** has a seccomp filter but no namespaces.
+- **Our proxy and the grant** (D15): the sandbox does not decide what an allowed theme sends to an
+  allowed host; **the data we hand the theme** (player names, positions) is the theme's to use.
+- The kernel's own attack surface: user namespaces expose more of it, which is why some systems
+  turn them off.
+
+**Distribution.** Ubuntu 23.10 and later restrict unprivileged user namespaces by AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns = 1`): the helper then runs unsandboxed with the
+log line. The fixes are the user's or packager's: an AppArmor profile that grants `userns` to the
+installed helper, or a setuid `chrome-sandbox` **next to the helper** (`sudo chown root:root
+chrome-sandbox && sudo chmod 4755 chrome-sandbox`, a manual root step the app never does). Older
+Debian kernels (`kernel.unprivileged_userns_clone = 0`), `user.max_user_namespaces = 0`, container
+runtimes with a default seccomp profile (Docker, Podman, most CI) and Flatpak (its own sandbox
+forbids nested user namespaces) all end in the `off` branch. A package that installs the helper
+setuid (mode 4755, root) gets the `setuid` kind automatically. The helper's
+`/dev/shm` use is unaffected (the browser process owns it).
+
+*Known limits:* the probe is Chromium's own check plus one step, but a system where the probe
+passes and Chromium still fails to start its sandbox would end in the supervisor's three tries and
+the built-in HUD (nothing was seen here). The kind `setuid` has never run here.
 
 ### Verdict on D22 (helper process + shared memory): workable, with margin
 
@@ -998,7 +1131,8 @@ progress is the compressed bytes read, cancel is a flag in the reader, and the t
 1.6 GB (the system `tar -t` needs 37 s for the same pass).
 
 **Needed files** (from the spike, "Runtime size"), archive path below the top folder to runtime
-path: `Release/libcef.so`, `Release/chrome-sandbox` (kept, I23 turns the sandbox on),
+path: `Release/libcef.so`, `Release/chrome-sandbox` (kept; I23 found it is **not used**: Chromium looks for the setuid
+helper next to the *helper executable*, and this copy is not setuid; see "The sandbox (I23)"),
 `Release/v8_context_snapshot.bin`, `Resources/icudtl.dat`, `Resources/resources.pak`,
 `Resources/chrome_100_percent.pak` (all three flat) and `Resources/locales/en-US.pak` to
 `locales/en-US.pak`: the spike's 323,970,822 bytes plus `chrome-sandbox` (32,080) plus the marker
@@ -1073,7 +1207,9 @@ with `FORZA_RUNTIME_E2E_URL=http://...` it takes the pinned archive from a local
   Theme page should offer *install* on anything but `Ready`, and call `missing_system_libs`.
 - **Windows** (I19): the module compiles there (no free-space check, no strip step) but the pinned
   archive is the Linux one; a Windows pin and file list are still to be added.
-- `chrome-sandbox` is installed but not made setuid (that needs root; I23 decides).
+- `chrome-sandbox` is installed but not made setuid (that needs root) and **not used** (I23: the
+  namespace sandbox needs no file, and Chromium looks for the setuid one next to the helper, not
+  in the runtime). It could be dropped from the file list (32 KB).
 - Two app processes installing at once are not guarded.
 
 ## Helper protocol (I4)
@@ -1111,11 +1247,14 @@ initialize failed (runtime missing, or no display); 5 the theme scheme, the brow
 network granted) the proxy could not be created. A line on stderr says which. *Why the proxy is
 fatal:* without it the granted network would be open, not allow-listed.
 
-**A display connection is needed.** Chromium initializes its windowing platform even offscreen.
-In the app's environment (a Wayland session) this is automatic; without any display the helper
-exits with code 4 (`CEF initialize failed`). Tests without a display pass
-`--forza-chromium-flags=disable-gpu,ozone-platform=headless` (the app does the same for
-`--screenshot`). No window appears either way.
+**A display connection is needed, unless the platform is headless.** Chromium initializes its
+windowing platform even offscreen; without a display and without `ozone-platform=headless` the
+helper exits with code 4 (`CEF initialize failed`). **The app always passes
+`ozone-platform=headless`** (since I23; `host::chromium_flags`, unless `FORZA_WEB_FLAGS` names a
+platform itself), so the helper has no display connection at all in every mode. Started by
+hand, pass `--forza-chromium-flags=disable-gpu,ozone-platform=headless`. No window appears
+either way. *Why also for the overlay:* with the Wayland platform Chromium leaves the GPU process
+without its seccomp filter (see "The sandbox (I23)").
 
 ### The control channel
 
@@ -1149,7 +1288,7 @@ those two plain words are accepted in both modes.
 
 | Line | When, and fields |
 |---|---|
-| `{"t":"ready","protocol":1,"api":"1.0"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
+| `{"t":"ready","protocol":1,"api":"1.0","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
 | `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
 | `{"t":"call","id":N,"name":"...","payload":<JSON>}` | The page called `forza.call(name, payload)`. `id` is unique per page load. Answer with a `reply`, or ignore it (the page's promise rejects after 30 s). `name` is 1 to 128 bytes, `payload` defaults to `null`, the page's whole message is at most 256 KiB. |
@@ -1520,7 +1659,8 @@ forza.call(name, p)    send {name, payload} to the app; Promise of the app's rep
   usual seqlock trade (the bytes are never interpreted, only uploaded).
 - The first start after a cold disk cache took 3 s once and 0.5 s in QC's cache-dropped test; the
   real feature should show progress and not block the overlay on it.
-- **Open decisions and checks for the real feature**, described above: the sandbox
-  (`no_sandbox`), the system-library check before the helper starts (built in I10 as
-  `runtime::missing_system_libs`, not yet called), and `FORZA_WEB_FLAGS=disable-gpu` as a default.
-  The runtime download and stripping `libcef.so` on the user's machine are built (I10).
+- **Open decisions and checks for the real feature**, described above: the system-library check
+  before the helper starts (built in I10 as `runtime::missing_system_libs`, not yet called), and
+  `FORZA_WEB_FLAGS=disable-gpu` as a default. The runtime download and stripping `libcef.so` on
+  the user's machine are built (I10); the sandbox is on (I23, "The sandbox (I23)"; the Theme page
+  should show `Supervisor::sandbox()` and the manual setuid step for a system without namespaces).

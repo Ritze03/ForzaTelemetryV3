@@ -117,8 +117,14 @@ pub fn error_reply(id: u64, why: &str) -> String {
     json!({"t": "reply", "id": id, "ok": false, "error": why}).to_string()
 }
 
-pub fn ready_line() -> String {
-    json!({"t": "ready", "protocol": 1, "api": "1.0"}).to_string()
+/// `sandbox`: `namespace`, `setuid` or `off` (`sandbox::Kind`); `why` = the reason when it is off
+/// (a member `sandbox_why`, left out otherwise). Additive: an app that does not know them ignores them.
+pub fn ready_line(sandbox: &str, why: &str) -> String {
+    if why.is_empty() {
+        json!({"t": "ready", "protocol": 1, "api": "1.0", "sandbox": sandbox}).to_string()
+    } else {
+        json!({"t": "ready", "protocol": 1, "api": "1.0", "sandbox": sandbox, "sandbox_why": why}).to_string()
+    }
 }
 
 pub fn console_line(level: &str, msg: &str, src: &str, line: i32) -> String {
@@ -255,7 +261,8 @@ mod tests {
     #[test]
     fn message_lines_are_valid_one_line_json() {
         for l in [
-            ready_line(),
+            ready_line("namespace", ""),
+            ready_line("off", "no \"user\" namespaces\nhere"),
             console_line("warn", "multi\nline \"quoted\"", "forza-theme://theme/index.html", 12),
             error_line("load", "x\ny"),
             blocked_line("https://example.com/?a=\"b\"", "network is off for this theme", false),

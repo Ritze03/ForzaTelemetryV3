@@ -73,6 +73,38 @@ pub enum HostEvent {
     Eof,
 }
 
+/// Which Chromium sandbox the helper's processes run in (`sandbox` of its `ready` line, D24).
+/// `Namespace` = unprivileged user, pid and net namespaces plus seccomp-bpf; `Setuid` = the
+/// setuid-root `chrome-sandbox`; `Off` = none (the system can't provide one, or `no-sandbox` was
+/// passed in `FORZA_WEB_FLAGS`). See `docs/features/themes.md`, "The sandbox (I23)".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sandbox {
+    Namespace,
+    Setuid,
+    Off,
+}
+
+impl Sandbox {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "namespace" => Some(Self::Namespace),
+            "setuid" => Some(Self::Setuid),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// The one log line about the sandbox, per helper start: `sandbox` and `why` are the helper's
+/// `ready` members (`why` is already cleaned).
+fn sandbox_line(sandbox: Option<Sandbox>, why: &str) -> String {
+    match sandbox {
+        Some(Sandbox::Off) => format!("overlay: theme helper: Chromium's sandbox is OFF, the theme runs without it: {why}"),
+        Some(k) => format!("overlay: theme helper: Chromium's sandbox is on ({})", if k == Sandbox::Setuid { "setuid helper" } else { "namespaces" }),
+        None => "overlay: theme helper: the helper did not say whether Chromium's sandbox is on".to_string(),
+    }
+}
+
 /// Events carry the generation of the host that produced them, so what a stopped host's reader
 /// still sends is recognised and dropped.
 pub type EventTx = Sender<(u64, HostEvent)>;
@@ -112,14 +144,24 @@ pub fn find_runtime() -> Result<PathBuf, String> {
 /// Extra Chromium switches for every helper process: `FORZA_WEB_FLAGS` if set (even empty), else
 /// `disable-gpu`. *Why the default:* it halves the helper's CPU and keeps it off the GPU the game
 /// is using (measured in the spike, "Flags and settings the helper ends up with").
-fn chromium_flags(headless: bool) -> String {
-    let flags = std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string());
-    // `ozone-platform=headless` = no display connection at all (the screenshot mode). Chromium
-    // would otherwise exit when neither a Wayland nor an X display is there.
-    match (headless, flags.is_empty()) {
-        (false, _) => flags,
-        (true, true) => "ozone-platform=headless".to_string(),
-        (true, false) => format!("{flags},ozone-platform=headless"),
+///
+/// `ozone-platform=headless` is added unless `FORZA_WEB_FLAGS` names a platform itself: the helper
+/// draws offscreen and needs no display connection (the screenshot mode has none to give). *Why for
+/// the overlay too (I23):* with the Wayland platform Chromium leaves the **GPU process without its
+/// seccomp filter** (measured: `Seccomp: 0`, against `2` with the headless platform), so the
+/// default keeps every process of the helper inside the sandbox. Picture and CPU are the same
+/// (spike: "no effect"; I23: same pixels in headless sway).
+fn chromium_flags() -> String {
+    with_headless_ozone(std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string()))
+}
+
+fn with_headless_ozone(flags: String) -> String {
+    if flags.split(',').any(|f| f.starts_with("ozone-platform=")) {
+        flags
+    } else if flags.is_empty() {
+        "ozone-platform=headless".to_string()
+    } else {
+        format!("{flags},ozone-platform=headless")
     }
 }
 
@@ -272,6 +314,8 @@ fn writer(mut stdin: ChildStdin, out: Arc<Outbox>) {
 struct Shared {
     /// A `Frame` event is queued and the overlay has not looked at it yet (coalescing).
     frame_queued: AtomicBool,
+    /// The helper's `ready` said this (set before the `Ready` event is sent); `None` until then.
+    sandbox: Mutex<Option<Sandbox>>,
 }
 
 /// One running `forza-web`. See the module doc.
@@ -297,8 +341,8 @@ impl Host {
         Self::start_with(gen, theme, allow_network, size, tx, false)
     }
 
-    /// [`Self::start`]; `screenshot` = no display (the helper runs headless) and it reports
-    /// [`HostEvent::Delivered`].
+    /// [`Self::start`]; `screenshot` = the helper reports [`HostEvent::Delivered`] (it is headless
+    /// in every mode, see [`chromium_flags`]).
     pub fn start_with(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx, screenshot: bool) -> Result<Self, String> {
         let helper = find_helper()?;
         let runtime = find_runtime()?;
@@ -336,7 +380,7 @@ impl Host {
             .arg(format!("--forza-size={}x{}", size[0], size[1]))
             .arg(format!("--forza-profile={}", profile.display()))
             .arg(format!("--forza-runtime={}", runtime.display()))
-            .arg(format!("--forza-chromium-flags={}", chromium_flags(screenshot)))
+            .arg(format!("--forza-chromium-flags={}", chromium_flags()))
             .arg(format!("--forza-theme-dir={}", theme.dir.display()))
             .arg(format!("--forza-page={}", theme.manifest.pages.overlay))
             .stdin(Stdio::piped())
@@ -370,7 +414,7 @@ impl Host {
             runtime.display()
         );
         let out = Arc::new(Outbox::default());
-        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false) });
+        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None) });
         let (o, s) = (out.clone(), shared.clone());
         // Detached on purpose: both end by themselves once the helper is gone (EOF / broken pipe /
         // the closed flag), and a joined reader could wait on a pipe some Chromium child still holds.
@@ -399,6 +443,11 @@ impl Host {
             paused: false,
             exited: false,
         })
+    }
+
+    /// The sandbox the helper reported in `ready`; `None` before that (or from a helper that says nothing).
+    pub fn sandbox(&self) -> Option<Sandbox> {
+        self.shared.sandbox.lock().ok().and_then(|g| *g)
     }
 
     /// Latest-wins: the newest `data` line replaces one the writer has not sent yet. `json` is the
@@ -524,7 +573,14 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
         let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
         let text = |k: &str| m.get(k).and_then(|v| v.as_str()).map(clean).unwrap_or_default();
         let ev = match m.get("t").and_then(|v| v.as_str()) {
-            Some("ready") => HostEvent::Ready,
+            Some("ready") => {
+                let kind = m.get("sandbox").and_then(|v| v.as_str()).and_then(Sandbox::parse);
+                eprintln!("{}", sandbox_line(kind, &text("sandbox_why")));
+                if let Ok(mut g) = shared.sandbox.lock() {
+                    *g = kind;
+                }
+                HostEvent::Ready
+            }
             Some("frame") => {
                 if shared.frame_queued.swap(true, Ordering::AcqRel) {
                     continue; // one is already waiting for the overlay thread
@@ -610,6 +666,8 @@ pub struct Supervisor {
     watch: Option<Watcher>,
     /// The page the running helper was started with (a changed `pages.overlay` needs a new helper).
     page: String,
+    /// What the running helper said about Chromium's sandbox (kept for the Theme page, I12).
+    sandbox: Option<Sandbox>,
 }
 
 impl Supervisor {
@@ -629,6 +687,7 @@ impl Supervisor {
             shown: false,
             watch: None,
             page: String::new(),
+            sandbox: None,
         }
     }
 
@@ -720,9 +779,16 @@ impl Supervisor {
         self.set(ThemeState::Starting);
     }
 
+    /// Chromium's sandbox in the running helper (`None` = no helper yet, or it has not said).
+    #[allow(dead_code)] // read by the Theme page (I12)
+    pub fn sandbox(&self) -> Option<Sandbox> {
+        self.sandbox
+    }
+
     fn stop_host(&mut self) {
         self.host = None; // Drop: quit, reap, remove the shared file and the profile folder
         self.ready = false;
+        self.sandbox = None;
         self.got_frame = false;
     }
 
@@ -732,7 +798,10 @@ impl Supervisor {
             return false; // a host that was stopped or replaced
         }
         match ev {
-            HostEvent::Ready => self.ready = true,
+            HostEvent::Ready => {
+                self.ready = true;
+                self.sandbox = self.host.as_ref().and_then(Host::sandbox);
+            }
             HostEvent::Frame => {
                 if let Some(h) = &self.host {
                     h.shared.frame_queued.store(false, Ordering::Release);
@@ -896,6 +965,24 @@ mod tests {
     fn clean_strips_control_characters_and_caps() {
         assert_eq!(clean("a\u{1b}[31mb\nc"), "a?[31mb?c");
         assert_eq!(clean(&"x".repeat(1000)).len(), MAX_TEXT);
+    }
+
+    #[test]
+    fn the_sandbox_member_of_ready_is_parsed_and_logged_once_per_start() {
+        assert_eq!(Sandbox::parse("namespace"), Some(Sandbox::Namespace));
+        assert_eq!(Sandbox::parse("setuid"), Some(Sandbox::Setuid));
+        assert_eq!(Sandbox::parse("off"), Some(Sandbox::Off));
+        assert_eq!(Sandbox::parse("maybe"), None);
+        assert!(sandbox_line(Some(Sandbox::Off), "no user namespaces").contains("OFF, the theme runs without it: no user namespaces"));
+        assert!(sandbox_line(Some(Sandbox::Namespace), "").contains("is on"));
+        assert!(sandbox_line(None, "").contains("did not say"));
+    }
+
+    #[test]
+    fn the_helper_is_headless_unless_a_platform_is_named() {
+        assert_eq!(with_headless_ozone("disable-gpu".into()), "disable-gpu,ozone-platform=headless");
+        assert_eq!(with_headless_ozone(String::new()), "ozone-platform=headless");
+        assert_eq!(with_headless_ozone("a,ozone-platform=wayland".into()), "a,ozone-platform=wayland");
     }
 
     #[test]
