@@ -799,13 +799,34 @@ mod tests {
         assert_eq!(n, 88, "the wire packet has 88 fields; PacketJson must mirror ForzaPacket");
     }
 
+    /// The paths that have a row in the doc's field tables: the backticked paths in the FIRST
+    /// cell of a table row, `` | `packet.currentEngineRpm` | ... `` (a row for the four wheels
+    /// names the four paths in its first cell). Prose that names a path does not count as
+    /// documenting it: deleting its row must fail the test.
+    fn documented_rows() -> BTreeSet<String> {
+        let mut fenced = false;
+        let mut rows = BTreeSet::new();
+        for line in DOC.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if !fenced {
+                if let Some(first_cell) = line.strip_prefix("| `").and_then(|r| r.split_once(" | ")).map(|(c, _)| c) {
+                    // `first_cell` starts after "| `": the split by backticks gives path, sep, path, ...
+                    rows.extend(first_cell.split('`').step_by(2).filter(|p| !p.is_empty()).map(str::to_string));
+                }
+            }
+        }
+        rows
+    }
+
     /// Phase B acceptance: a field sent to themes but missing from `docs/themes/data.md`
-    /// fails here. The doc names each path in backticks, e.g. `` `packet.currentEngineRpm` ``.
+    /// fails here. Each field needs its own row in a field table (`` | `path` | ... ``); naming
+    /// it somewhere in the prose is not enough.
     #[test]
     fn every_field_is_documented() {
-        let missing: Vec<String> =
-            frame_paths().into_iter().filter(|p| !DOC.contains(&format!("`{p}`"))).collect();
-        assert!(missing.is_empty(), "fields missing from docs/themes/data.md (write them as `path`): {missing:#?}");
+        let rows = documented_rows();
+        let missing: Vec<String> = frame_paths().into_iter().filter(|p| !rows.contains(p)).collect();
+        assert!(missing.is_empty(), "fields without a table row in docs/themes/data.md (first cell `path`): {missing:#?}");
     }
 
     /// The other direction: a documented path that no longer exists fails too.

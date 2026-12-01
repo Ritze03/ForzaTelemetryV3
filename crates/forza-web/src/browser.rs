@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use cef::*;
 
 use crate::ctl::{self, Budget, Cmd, Take};
-use crate::{proto, theme};
+use crate::{proto, proxy, theme};
 
 // ---- the channel to the app ---------------------------------------------------------------
 
@@ -100,6 +100,8 @@ pub struct ThemeCfg {
     /// Canonical path of the theme folder.
     pub root: PathBuf,
     pub policy: theme::Policy,
+    /// With the network granted: what the page asked for, which the proxy then lets through.
+    pub gate: Option<Arc<proxy::Gate>>,
 }
 
 pub struct State {
@@ -155,15 +157,22 @@ impl State {
         }
     }
 
-    fn blocked(&self, url: &str, why: &str, nav: bool) {
+    pub(crate) fn blocked(&self, url: &str, why: &str, nav: bool) {
         self.limited(&self.blocked, "blocked", || ctl::blocked_line(url, why, nav));
     }
 
-    /// Is the page allowed to load `url`? Reports a refusal on the channel.
-    fn allow(&self, url: &str, nav: bool) -> bool {
+    /// Is the page allowed to load `url`? Reports a refusal on the channel. `nav`: a frame's
+    /// document; `main`: in the top frame. A web address that passes is also handed to the proxy,
+    /// which tunnels only to what the page asked for (`proxy.rs`).
+    fn allow(&self, url: &str, nav: bool, main: bool) -> bool {
         let Some(t) = &self.theme else { return true };
-        match t.policy.check(url, nav) {
-            Ok(()) => true,
+        match t.policy.check(url, nav, main) {
+            Ok(()) => {
+                if let Some(g) = &t.gate {
+                    g.allow_url(url);
+                }
+                true
+            }
             Err(why) => {
                 self.blocked(url, why, nav);
                 false
@@ -424,6 +433,11 @@ wrap_scheme_handler_factory! {
     }
 }
 
+/// Is this the page's top frame? (No frame, as with a worker's request, counts as not.)
+fn is_main(frame: Option<&mut Frame>) -> bool {
+    frame.is_some_and(|f| f.is_main() == 1)
+}
+
 fn url_of(request: Option<&mut Request>) -> String {
     request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default()
 }
@@ -594,24 +608,25 @@ wrap_resource_request_handler! {
         fn on_before_resource_load(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if self.state.allow(&url_of(request), self.nav) { ReturnValue::CONTINUE } else { ReturnValue::CANCEL }
+            if self.state.allow(&url_of(request), self.nav, is_main(frame)) { ReturnValue::CONTINUE } else { ReturnValue::CANCEL }
         }
 
         // A redirect to somewhere the page may not go ends at a 404 of our own scheme.
         fn on_resource_redirect(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _request: Option<&mut Request>,
             _response: Option<&mut Response>,
             new_url: Option<&mut CefString>,
         ) {
+            let main = is_main(frame);
             if let Some(u) = new_url {
-                if !self.state.allow(&u.to_string(), self.nav) {
+                if !self.state.allow(&u.to_string(), self.nav, main) {
                     *u = CefString::from("forza-theme://theme/.blocked-redirect");
                 }
             }
@@ -629,12 +644,12 @@ wrap_request_handler! {
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: c_int,
             _is_redirect: c_int,
         ) -> c_int {
-            (!self.state.allow(&url_of(request), true)) as c_int
+            (!self.state.allow(&url_of(request), true, is_main(frame))) as c_int
         }
 
         fn on_open_urlfrom_tab(

@@ -22,6 +22,7 @@ mod browser;
 mod ctl;
 #[allow(dead_code)] // the reader half is the app's
 mod proto;
+mod proxy;
 mod renderer;
 mod theme;
 
@@ -99,18 +100,9 @@ fn data_url(html: &str) -> String {
 }
 
 wrap_browser_process_handler! {
-    struct WebProcessHandler {
-        net_off: bool,
-    }
+    struct WebProcessHandler;
 
     impl BrowserProcessHandler {
-        // The render processes need to know that the network is off (see `renderer::HARDEN_JS`).
-        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
-            if let (true, Some(cl)) = (self.net_off, command_line) {
-                cl.append_switch(Some(&CefString::from(renderer::NET_OFF_SWITCH)));
-            }
-        }
-
         /// A second process that finds our profile folder locked would hand its command line to
         /// us, and Chromium would open a "New Tab" window for it. Handled = do nothing. (Each
         /// helper has its own profile, so this should never fire: belt and braces.)
@@ -126,6 +118,14 @@ wrap_browser_process_handler! {
 /// Chromium creates an empty `extensions` folder next to the executable (its external-extensions
 /// path); the rest switch off background work that writes into the profile or uses the network
 /// (none of it is needed to render a local page).
+///
+/// `disable-features` names two Chromium services that talked to Google by themselves in a helper
+/// whose page made no request at all (found with a net log; `disable-background-networking` does
+/// not cover them): the **network time check** (`NetworkTimeServiceQuerying`, a request to
+/// `clients2.google.com/time/1/current`) and the **search "AI mode" eligibility request**
+/// (`AimServerRequestOnStartupEnabled`, to `www.google.com/async/folae`). Each name was verified
+/// alone: with only the other one the request still left. They are the quiet-by-default layer;
+/// the proxy (`proxy.rs`) is what holds when a Chromium update adds the next one.
 const FIXED_SWITCHES: &[&str] = &[
     "disable-extensions",
     "noerrdialogs",
@@ -135,6 +135,7 @@ const FIXED_SWITCHES: &[&str] = &[
     "disable-background-networking",
     "disable-component-update",
     "disable-sync",
+    "disable-features=NetworkTimeServiceQuerying,AimServerRequestOnStartupEnabled,PreconnectToSearch",
 ];
 
 /// Browser-process switches of theme mode with the network off (D15). The request handlers and
@@ -150,16 +151,27 @@ const FIXED_SWITCHES: &[&str] = &[
 /// `force-webrtc-ip-handling-policy=disable_non_proxied_udp` switch and the preferences
 /// `webrtc.ip_handling_policy` and `webrtc.udp_port_range=1-1`, were tried and did NOT stop a
 /// page's STUN packets (11 packets reached a local UDP listener with all three set).
-const NO_NETWORK_SWITCHES: &[&str] = &[
-    "proxy-server=http://127.0.0.1:9",
-    "proxy-bypass-list=<-loopback>",
-    "host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-];
+fn no_network_switches() -> Vec<String> {
+    ["proxy-server=http://127.0.0.1:9", "proxy-bypass-list=<-loopback>", "host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"].map(str::to_owned).to_vec()
+}
+
+/// Browser-process switches of theme mode with the network granted: all of Chromium's connections
+/// go through the allow-list proxy on `port` (`proxy.rs`), loopback too (`<-loopback>`). No name
+/// is resolved by Chromium itself (the proxy resolves, and judges the answer), so DNS prefetch
+/// and preconnect leak no names either: `host-resolver-rules` maps every name to "not found".
+fn proxied_switches(port: u16) -> Vec<String> {
+    vec![
+        format!("proxy-server=http://127.0.0.1:{port}"),
+        "proxy-bypass-list=<-loopback>".to_owned(),
+        "host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
+    ]
+}
 
 wrap_app! {
     struct WebApp {
         flags: Vec<String>,
-        net_off: bool,
+        // Switches only the browser process gets: the network rules of theme mode (empty in phase A).
+        net_switches: Vec<String>,
     }
 
     impl App {
@@ -173,7 +185,7 @@ wrap_app! {
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(WebProcessHandler::new(self.net_off))
+            Some(WebProcessHandler::new())
         }
 
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
@@ -182,22 +194,22 @@ wrap_app! {
 
         fn on_before_command_line_processing(&self, process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
             let Some(cl) = command_line else { return };
-            let add = |f: &str| match f.split_once('=') {
-                Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
-                None => cl.append_switch(Some(&f.into())),
-            };
-            for f in FIXED_SWITCHES {
-                add(f);
-            }
-            for f in &self.flags {
-                add(f);
-            }
-            // Only the browser process (empty process type) has `net_off` set.
+            // Only the browser process (empty process type) gets the network rules.
             let browser = process_type.is_none_or(|t| t.to_string().is_empty());
-            if self.net_off && browser {
-                for f in NO_NETWORK_SWITCHES {
-                    add(f);
+            let net: &[String] = if browser { &self.net_switches } else { &[] };
+            let all = FIXED_SWITCHES.iter().copied().chain(self.flags.iter().chain(net).map(String::as_str));
+            // `disable-features` is one switch: a second one (from `--forza-chromium-flags`) would
+            // replace the first, so the values are joined.
+            let mut features: Vec<&str> = Vec::new();
+            for f in all {
+                match f.split_once('=') {
+                    Some(("disable-features", v)) => features.push(v),
+                    Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
+                    None => cl.append_switch(Some(&f.into())),
                 }
+            }
+            if !features.is_empty() {
+                cl.append_switch_with_value(Some(&"disable-features".into()), Some(&features.join(",").as_str().into()));
             }
         }
     }
@@ -234,8 +246,9 @@ fn main() -> std::process::ExitCode {
     let opts = if is_browser { parse_opts() } else { None };
 
     let flags = opts.as_ref().map(|o| o.chromium_flags.clone()).unwrap_or_default();
-    let net_off = opts.as_ref().is_some_and(|o| o.theme_dir.is_some() && !o.allow_network);
-    let mut app = WebApp::new(flags, net_off);
+    // This app is for `execute_process`, which in a sub-process is all that runs. The browser
+    // process makes its own below, once the network rules (and the proxy's port) are known.
+    let mut app = WebApp::new(flags.clone(), Vec::new());
     let ret = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
     if !is_browser {
         // A sub-process (renderer, gpu, ...): done when execute_process returns.
@@ -264,7 +277,8 @@ fn main() -> std::process::ExitCode {
                 eprintln!("forza-web: --forza-page {:?} is not a path inside the theme folder", opts.page);
                 return std::process::ExitCode::from(2);
             }
-            Some(ThemeCfg { root, policy: theme::Policy { allow_network: opts.allow_network } })
+            let gate = opts.allow_network.then(|| Arc::new(proxy::Gate::default()));
+            Some(ThemeCfg { root, policy: theme::Policy { allow_network: opts.allow_network }, gate })
         }
     };
     let theme_mode = theme_cfg.is_some();
@@ -332,6 +346,26 @@ fn main() -> std::process::ExitCode {
         background_color: 0,
         ..Default::default()
     };
+    // The network rules of theme mode. Granted: every connection goes through the allow-list
+    // proxy, started here (a thread, so after the fd juggling above). The helper must not run
+    // with an open network because the proxy could not start.
+    let net_switches = match state.theme.as_ref() {
+        None => Vec::new(),
+        Some(t) => match &t.gate {
+            None => no_network_switches(),
+            Some(gate) => {
+                gate.attach(&state);
+                match proxy::start(gate.clone()) {
+                    Ok(port) => proxied_switches(port),
+                    Err(e) => {
+                        eprintln!("forza-web: can't start the proxy for the network access: {e}");
+                        return std::process::ExitCode::from(5);
+                    }
+                }
+            }
+        },
+    };
+    let mut app = WebApp::new(flags, net_switches);
     if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut app), std::ptr::null_mut()) != 1 {
         eprintln!("forza-web: CEF initialize failed (is the runtime next to the binary, or --forza-runtime=DIR given?)");
         return std::process::ExitCode::from(4);

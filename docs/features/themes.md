@@ -174,7 +174,21 @@ separator and not "a folder of that name exists":* `--test-overlay example` must
 because the current directory has a folder called `example`. Default theme: the embedded example,
 unpacked to `<app data>/web-profile/<pid>-example` for the run (swept with the stale profile folders
 if the run is killed). The parser (`htmltheme/cli.rs`, hand-written, no dependency) accepts
-`--opt=value`; `--help` anywhere wins; every refusal is a one-line message and exit 2.
+`--opt=value`; `--help` anywhere wins; every refusal is a one-line message and exit 2. An empty
+value (`--test-overlay=`, `--theme=`) is refused there too, naming the option (`the theme is
+empty ...`), exit 2, instead of a confusing lookup of an id with no name (a test in `cli.rs`,
+`an_empty_theme_is_refused_directly`).
+
+**Helper and runtime are checked before the window opens** (`cli::check_runtime`, Linux): for
+`--test-overlay`, `host::find_helper` and `host::find_runtime` (the same read-only lookups the host
+uses; they create nothing) run before the theme is resolved or anything starts. A missing one prints
+`Cannot start the test mode: ...` and exits **1**. *Why:* the overlay's normal answer to a missing
+helper is a fallback to the built-in HUD with one log line, so a person who asked to test a theme
+would see a HUD that is not theirs and think the theme was broken. `--screenshot` has no fallback
+and fails with the same kind of message when it starts the helper (exit 1). Tested: with
+`FORZA_WEB_BIN` and `FORZA_WEB_RUNTIME` pointing at nothing, `--test-overlay` exits 1 before any
+window (`the Chromium runtime is missing (no libcef.so in ...)` / `FORZA_WEB_BIN=... does not
+exist`), with no display variables set, so no window could have opened.
 
 **How the fake game plugs in** (`testmode::Session`, a process-wide `OnceLock`, set once before
 anything else starts):
@@ -910,12 +924,13 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
 | `--forza-theme-dir=DIR` | Turns on theme mode. DIR is the theme folder; it must be an existing folder (else exit code 2). It is canonicalized once at start (symlinks resolved). |
 | `--forza-page=REL` | The page to open, relative to DIR. Default `index.html`. An absolute path, `..`, a backslash or NUL is refused at start (exit code 2). A page that does not exist is not an error at start: the helper shows an empty transparent frame, sends `loaded` with status 404 and an `error` of kind `not-found`. |
 | `--forza-report-delivery` | A flag without value (I8). The helper sends a `delivered` line after the page has handled a data frame. Used by `--screenshot`; the overlay does not pass it. |
-| `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss. Everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
+| `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss **to addresses outside this machine and the local network**, through the helper's own allow-list proxy; everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
 
 Exit codes: 0 after `quit`, EOF on stdin or a closed control channel; 2 usage error (bad
 argument, theme folder or page); 3 shared memory or profile folder could not be opened; 4 CEF
-initialize failed (runtime missing, or no display); 5 the theme scheme or the browser could not be
-created. A line on stderr says which.
+initialize failed (runtime missing, or no display); 5 the theme scheme, the browser or (with the
+network granted) the proxy could not be created. A line on stderr says which. *Why the proxy is
+fatal:* without it the granted network would be open, not allow-listed.
 
 **A display connection is needed.** Chromium initializes its windowing platform even offscreen.
 In the app's environment (a Wayland session) this is automatic; without any display the helper
@@ -960,7 +975,7 @@ those two plain words are accepted in both modes.
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
 | `{"t":"call","id":N,"name":"...","payload":<JSON>}` | The page called `forza.call(name, payload)`. `id` is unique per page load. Answer with a `reply`, or ignore it (the page's promise rejects after 30 s). `name` is 1 to 128 bytes, `payload` defaults to `null`, the page's whole message is at most 256 KiB. |
 | `{"t":"console","level":"debug"\|"info"\|"warning"\|"error","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page (`console.log` arrives as `info`, `console.warn` as `warning`). |
-| `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a main-frame navigation. The URL is the page's own text: show it in a problem list, never act on it. |
+| `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a navigation of a frame. With the network granted the proxy reports too, with `url` `proxy:host:port` and `why` `not requested by the page` or `resolves to a local address`. The URL is the page's own text: show it in a problem list, never act on it. |
 | `{"t":"error","kind":"...","msg":"..."}` | A problem. `kind`: `command` (bad line from the app), `call` (a page call the helper refused), `not-found` (a theme file or page that does not exist or was refused), `load` (the page failed to load; the helper then shows `about:blank`), `renderer-terminated` (the page's process crashed or was killed: the page is gone, the helper is alive; send `reload`). |
 | `{"t":"resized","w":W,"h":H}` | The first frame of the new size was published (after `resize`). |
 | `{"t":"paused"}` / `{"t":"resumed"}` | `pause` / `resume` took effect. |
@@ -1059,11 +1074,24 @@ is decoded as windows-1252 and `ü` shows up as `Ã¼`). `X-Content-Type-Options
 
 ### Blocking (D15)
 
-*The rule:* a theme's request to an outside address fails while its own files load. It is
-enforced in the helper **at request-handler level** (CEF `ResourceRequestHandler`, which sees
-every network request of the page: `fetch`, XHR, images, CSS, scripts, fonts, workers, `import()`,
-iframes) plus main-frame navigation (`on_before_browse`), not by a CSP alone (a CSP does not
-cover every kind of request). Without `--forza-allow-network`:
+*The rule:* a theme can load its own files and nothing else; the network is a per-theme grant
+(`--forza-allow-network`), and even then only addresses outside this machine and the local
+network. It is enforced in the helper **at request-handler level** (CEF `ResourceRequestHandler`,
+which sees every network request of the page: `fetch`, XHR, images, CSS, scripts, fonts, workers,
+`import()`, iframes) plus navigation of any frame (`on_before_browse`), and, behind the handlers,
+by the layers below. Not by a CSP alone (a CSP does not cover every kind of request).
+
+**The top frame never leaves the theme, with the network granted or not.** A navigation of the
+overlay page itself (a link, `location = ...`, a form submit, a meta refresh, a redirect) is
+refused unless it goes to `forza-theme://theme/...` or `about:blank` (`Policy::check`, `main`).
+*Why:* the overlay showing some web page is never wanted, and a form post or a redirect to a
+server is the page handing it data. Tested, granted, against a local listener: `location.href`,
+`location.replace`, a form `POST`, a meta refresh and a link click each end in a `blocked` line
+(`the page may not navigate away from the theme`, `navigation: true`) and 0 requests at the
+listener; the page is still at `forza-theme://theme/index.html` afterwards. Iframes may go to
+`http:` and `https:` with the grant (see below).
+
+Without `--forza-allow-network`:
 
 | Address | Result |
 |---|---|
@@ -1074,20 +1102,21 @@ cover every kind of request). Without `--forza-allow-network`:
 | `http:`, `https:`, `ws:`, `wss:` | **refused**, also to `127.0.0.1` and the LAN |
 | `file:`, `ftp:`, `chrome:`, `devtools:`, `chrome-extension:`, `view-source:`, any other scheme, `forza-theme://` with another host | **refused** |
 
-With `--forza-allow-network` the four network schemes are allowed; `file:`, `chrome:`,
-`devtools:` and the rest stay refused **always**. Also: popups (`window.open`, `target=_blank`)
-are cancelled, downloads refused, permission prompts (camera, microphone, geolocation,
-notifications ...) denied, JavaScript dialogs suppressed. Every refusal the handler sees produces a
-`blocked` message; refusals made earlier by Chromium itself (`fetch('file:///...')` fails inside
-the renderer with `Not allowed to load local resource`) only show up in `console`.
+Popups (`window.open`, `target=_blank`) are cancelled, downloads refused, permission prompts
+(camera, microphone, geolocation, notifications ...) denied, JavaScript dialogs suppressed, with
+the network granted or not. Every refusal the handler sees produces a `blocked` message;
+refusals made earlier by Chromium itself (`fetch('file:///...')` fails inside the renderer with
+`Not allowed to load local resource`, a request a CSP refuses) only show up in `console`.
 
-*Further layers* (defence in depth, each verified on its own by switching the others off):
+*Further layers* with the network **off** (defence in depth, each verified on its own by switching
+the others off):
 
-* **CSP header** on every response with the network off:
+* **CSP header** on every response:
   `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'`. Inline scripts and `eval` still
   work (themes are written by hand), any connection to another origin is a violation (measured:
-  `fetch`, WebSocket and `<img>` to `127.0.0.1` each log one). Not sent with `--forza-allow-network`.
-* **Dead proxy** (network off only): Chromium starts with `proxy-server=http://127.0.0.1:9` and
+  `fetch`, WebSocket, `WebTransport` and `<img>` to `127.0.0.1` each log one, also inside workers
+  made from a file, a `blob:` and a `data:` URL). Not sent with `--forza-allow-network`.
+* **Dead proxy**: Chromium starts with `proxy-server=http://127.0.0.1:9` and
   `proxy-bypass-list=<-loopback>` (removes the built-in "localhost is never proxied" rule), so a
   request that got past the handlers still fails at connect time, to loopback too.
   *Measured with the handlers switched off:* every outside request type still failed and the
@@ -1095,25 +1124,122 @@ the renderer with `Not allowed to load local resource`) only show up in `console
 * **No DNS**: `host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, so `<link
   rel=dns-prefetch>` and preconnect cannot carry data in lookups. *Not demonstrated:* a DNS leak
   cannot be observed without privileges; this is there because it is cheap.
-* **WebRTC removed**: `RTCPeerConnection`, `webkitRTCPeerConnection` and `RTCDataChannel` are
-  deleted from the global object of every frame (the page's `about:blank` iframes too) when the
-  network is off. *Why:* WebRTC sends UDP (STUN, and TURN with a username the page chooses) to
-  any address **without any request handler or CSP seeing it**, so it is a way out for data.
-  Chromium's own settings did not stop it: with the switch
+
+*Layers in both modes:*
+
+* **WebRTC and WebTransport removed**: `RTCPeerConnection`, `webkitRTCPeerConnection`,
+  `RTCDataChannel` and `WebTransport` are deleted from the global object of every frame (the
+  page's `about:blank` and `srcdoc` iframes too), **with the network granted or not**. *Why:*
+  WebRTC sends UDP (STUN, and TURN with a username the page chooses) to any address **without any
+  request handler, CSP or proxy seeing it**, and WebTransport opens QUIC the same way. A HUD
+  theme has no use for either. Chromium's own settings did not stop WebRTC: with the switch
   `force-webrtc-ip-handling-policy=disable_non_proxied_udp`, the preference
   `webrtc.ip_handling_policy=disable_non_proxied_udp` and `webrtc.udp_port_range=1-1` all set, a
   test page whose `RTCPeerConnection` named a local UDP listener as STUN server still got 5 to 11
   20-byte STUN requests through to it. With the constructors deleted the listener received 0
-  packets. With `--forza-allow-network` WebRTC is left alone (that is "the network").
+  packets. The deletion runs when the frame's script context is created **and again when its load
+  starts**: Chromium installs `RTCDataChannel` and `WebTransport` in between, so a delete at
+  context creation alone silently did nothing for them (measured: at context creation
+  `'WebTransport' in window` was false, and `typeof WebTransport` was `function` later in the page).
+  *What this does not reach:* **web workers**, because CEF has no hook for a worker's script
+  context. Measured in a dedicated worker (from a file, a `blob:` and a `data:` URL) and a shared
+  worker: `RTCPeerConnection` does not exist there; `WebTransport` and `WebSocketStream` do.
+  With the network off, the CSP covers workers (it is inherited by `blob:` and `data:` workers and
+  sent with worker files): a `WebTransport` there is refused with `violates the document's
+  Content Security Policy`. With the network granted there is no CSP, and measured: a
+  `WebTransport` to a local UDP listener from the page's workers sent **0 packets** and failed
+  with `Opening handshake failed`. *That failure comes from Chromium (QUIC does not run while a
+  proxy is configured), not from this helper*, so a Chromium update that changed it would open UDP
+  to anywhere **from workers only**. Not closed; recorded here as the residual.
+  `navigator.connection` exists (an object) but only *reads* the connection's estimated type; it
+  sends nothing, so it is left alone.
+* **Chromium's own background requests are switched off** (next section).
 
-*Known limit of `--forza-allow-network`:* with Chromium's defaults a page is still refused access
-to **loopback and LAN addresses** (Local Network Access: `Permission was denied for this request
-to access the loopback address space`), which is stricter than D15 asks. A theme that needs a
-service on the same machine needs a decision (the Chromium switch
-`disable-features=LocalNetworkAccessChecks`). Public addresses follow normal CORS rules. Only the
-tests switched the check off, to use a local server as the stand-in for "the outside": with it off
-and the network allowed, `fetch`, XHR, images, CSS, scripts, the WebSocket upgrade request,
-EventSource, beacon, iframe and module import each reached the server.
+#### What Chromium does by itself
+
+With the network granted and an idle page, the unmodified helper made requests nobody asked for:
+`http://clients2.google.com/time/1/current` (the network time check), a request to
+`www.google.com/async/folae?...&udm=50` (an AI-mode eligibility check sent at startup) and a
+preconnect to `https://www.google.com`, which held a TLS socket open. They go out of the
+**browser process**, so no CEF request handler is ever called for them (tried: a
+`RequestContextHandler` saw none of them); only the network layer sees them. They are turned
+off in `FIXED_SWITCHES` (`crates/forza-web/src/main.rs`) as one switch,
+`disable-features=NetworkTimeServiceQuerying,AimServerRequestOnStartupEnabled,PreconnectToSearch`
+(several `disable-features` values must be merged into one switch, the helper does that).
+
+| Feature | What it did |
+|---|---|
+| `NetworkTimeServiceQuerying` | asked `clients2.google.com` for the time (plain http) |
+| `AimServerRequestOnStartupEnabled` | the `folae` request with `udm=50` |
+| `PreconnectToSearch` | opened a connection to `www.google.com` |
+
+*Why a backstop as well:* those three are the ones that were seen on this Chromium version; a
+different version may start others. So the granted network goes through the allow-list proxy
+below, which does not depend on knowing the services. Measured with the three features **not**
+disabled (proxy only), 60 s idle: the three requests were each refused by the proxy
+(`proxy:www.google.com:443 not requested by the page`, and the time check as plain http) and no
+socket left the machine. Measured with the final configuration, 60 s idle, granted: 0
+`URL_REQUEST_START_JOB`, 0 non-loopback sockets, 0 resolver hosts, 0 `blocked` lines. Before:
+4 `URL_REQUEST_START_JOB` (2 real) and 1 `ESTAB` socket to a Google address.
+
+#### With `--forza-allow-network`: the allow-list proxy
+
+*Why a proxy:* the request handlers see what the page asks for. They are never asked about what
+Chromium itself fetches, and a CSP is off for a granted theme, so the only place that sees every
+connection is the connection. Chromium is pointed at a small proxy that the helper runs itself
+(`crates/forza-web/src/proxy.rs`, `127.0.0.1:<port>`, started before CEF; if it cannot start,
+the helper exits with code 5 rather than run with an open network).
+`proxy-bypass-list=<-loopback>` sends loopback traffic through it too, and
+`host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` means Chromium resolves no name itself
+(the proxy does).
+
+* A connection is tunnelled (`CONNECT host:port`; https, wss and ws) or forwarded (plain
+  `http:`, one request per connection: the request line is rewritten to the origin form and
+  `Connection: close` set, so the next request opens a new connection and is judged again) **only
+  if the page asked for that host and port**. The request handlers put the authority of every
+  `http`, `https`, `ws` and `wss` URL they let through (navigations, sub-resources, redirect
+  targets) into the allow-list **before** Chromium connects. Anything else gets `403` and a
+  `blocked` line (`url: "proxy:host:port"`, `why: "not requested by the page"`). The list is
+  bounded (4096 authorities; the page chooses them).
+* The proxy resolves the name itself and refuses the connection if **any** answer is a local
+  address (loopback, `10/8`, `172.16/12`, `192.168/16`, `169.254/16` link-local, `100.64/10`
+  shared, `0/8`, multicast and broadcast; IPv6 `::`, `::1`, `fc00::/7`, `fe80::/10`,
+  `fec0::/10`, multicast, and an IPv4 address inside an IPv6 one judged as IPv4:
+  `theme::is_local_ip`). That check survives **DNS rebinding** (a name that resolves to
+  `127.0.0.1`), and it covers every kind of connection: navigations, iframes, form posts, beacons,
+  preconnects, WebSockets.
+* The handlers refuse local **names** early, with a message the theme author sees: an IP literal
+  in a local range, `localhost`, `*.localhost`, `*.local`, and a name with no dot at all
+  (`router`, which resolves through the local network's search domain). *Best effort, by
+  design:* a name that merely resolves to a local address is only caught by the proxy, after the
+  lookup. An address that is local only on the user's network but is in no range above is not
+  known to be local.
+* The page cannot ask the proxy for anything the handlers refuse: the allow-list is fed by the
+  same `Policy::check` that decides, so a refused target never gets in.
+* **Iframes** to `http:` and `https:` stay allowed with the grant (they are "the network"), under
+  the same rules: a local target is refused, and the iframe's own sub-requests are judged like
+  the page's.
+
+**What this leaves open, exactly.** (1) A request Chromium makes **by itself** to a host and port
+the page *also* requested is indistinguishable from the page's and passes. (2) The names the page
+asked for are looked up by the proxy through the system resolver, so that resolver sees them (and
+only them). (3) Workers' `WebTransport`, as written above. (4) Everything the page sends to an
+allowed public host is the page's to send: it sees player names and positions in its data (D15's
+reason for the switch being off by default).
+
+**Tested** (scripts in `.tl-scratch/fix272/`, not committed; the helper alone, no display; a net
+log with `log-net-log` / `net-log-capture-mode=Everything`; `ss -tunap` for the sockets of the
+helper's processes; local TCP and UDP listeners standing in for "the outside"):
+
+| Check | Result |
+|---|---|
+| Granted, idle page, 60 s | 0 requests, 0 non-loopback sockets, 0 `blocked` lines |
+| Proxy only (the three features left on), idle, 60 s | the three requests refused by the proxy; 0 non-loopback sockets |
+| Granted page that fetches `https://example.com/` | exactly one request, to `https://example.com/`; one external socket (to its address, port 443); 0 `blocked` |
+| Granted page that fetches `http://example.com/` | forwarded and answered; 0 `blocked` |
+| Granted page, plain `http:`, `ws:`, an iframe and an image to a name that does not exist | each fails (`fetch` with `Failed to fetch`, the WebSocket and the image with an error); 0 non-loopback sockets; 0 `blocked` (they were asked for, so the proxy let them through to the name lookup, which failed) |
+| Granted page that tries the local listener every way (`fetch`, WebSocket, beacon, image, stylesheet, favicon link, prefetch, preconnect, iframes made three ways, a form into an iframe, `localhost`, `[::1]`, `192.168.1.1`, workers from a file, a `blob:` and a `data:` URL with `fetch`, WebSocket and `WebTransport`, `WebTransport` and WebSocket from the page, WebRTC) and navigates the top frame six ways | listener: **0 TCP connections, 0 UDP datagrams**; every top-frame navigation refused (`blocked`, `navigation: true`); the page still at its own URL; `RTCPeerConnection`, `RTCDataChannel` and `WebTransport` are `undefined` |
+| The same page, network off | listener: 0 connections, 0 datagrams; the workers' `WebTransport` refused by the CSP |
 
 ### The `forza` script API, version 1.0
 

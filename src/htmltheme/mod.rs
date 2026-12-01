@@ -56,6 +56,11 @@ use manifest::MANIFEST_FILE;
 /// can lie, so the cap is enforced again while copying.
 pub const MAX_THEME_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Cap on the number of files and folders in an installed theme. *Why:* the byte cap alone lets a
+/// zip of 60000 tiny files through, which takes 235 MB on disk (one block per file) and a long
+/// time to unpack and to scan for the reload on change.
+pub const MAX_THEME_ENTRIES: usize = 10_000;
+
 /// The theme the app ships; embedded in the binary, see [`install_example`].
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub const EXAMPLE_ID: &str = "example";
@@ -200,6 +205,7 @@ pub enum InstallError {
     /// Something that could land outside the theme folder: a symlink, an unsafe zip entry.
     Unsafe(String),
     TooLarge,
+    TooManyFiles,
     Io { what: String, err: io::Error },
 }
 
@@ -213,6 +219,9 @@ impl fmt::Display for InstallError {
                 "the theme is larger than {} MiB when unpacked, which is the limit",
                 MAX_THEME_BYTES / 1024 / 1024
             ),
+            InstallError::TooManyFiles => {
+                write!(f, "the theme has more than {MAX_THEME_ENTRIES} files and folders, which is the limit")
+            }
             InstallError::Io { what, err } => write!(f, "{what}: {err}"),
         }
     }
@@ -249,7 +258,7 @@ pub fn install_in(base: &Path, source: &Path) -> Result<Installed, InstallError>
         // Fail early, before copying anything; the staged copy is validated again below.
         Manifest::load(source)?;
         let staging = Staging::new(&themes)?;
-        copy_dir(source, &staging.path, Path::new(""), &mut Budget(MAX_THEME_BYTES))?;
+        copy_dir(source, &staging.path, Path::new(""), &mut Budget::new(MAX_THEME_BYTES))?;
         finish(&themes, staging)
     } else {
         let staging = Staging::new(&themes)?;
@@ -328,16 +337,29 @@ fn finish(themes: &Path, staging: Staging) -> Result<Installed, InstallError> {
     Ok(Installed { id: manifest.id, dir: target, replaced })
 }
 
-/// Bytes still allowed to be copied.
-struct Budget(u64);
+/// Bytes and entries (files and folders) still allowed to be copied.
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
 
 impl Budget {
+    fn new(bytes: u64) -> Self {
+        Budget { bytes, entries: MAX_THEME_ENTRIES }
+    }
+
     fn copy(&mut self, r: &mut impl Read, w: &mut impl Write) -> Result<(), InstallError> {
-        let n = io::copy(&mut r.take(self.0 + 1), w).map_err(io_err("copying a theme file"))?;
-        if n > self.0 {
+        let n = io::copy(&mut r.take(self.bytes + 1), w).map_err(io_err("copying a theme file"))?;
+        if n > self.bytes {
             return Err(InstallError::TooLarge);
         }
-        self.0 -= n;
+        self.bytes -= n;
+        Ok(())
+    }
+
+    /// One more file or folder is about to be copied.
+    fn entry(&mut self) -> Result<(), InstallError> {
+        self.entries = self.entries.checked_sub(1).ok_or(InstallError::TooManyFiles)?;
         Ok(())
     }
 }
@@ -349,6 +371,7 @@ fn copy_dir(src: &Path, dst: &Path, rel: &Path, budget: &mut Budget) -> Result<(
     let rd = fs::read_dir(src).map_err(io_err(format!("reading \"{}\"", src.display())))?;
     for entry in rd {
         let entry = entry.map_err(io_err(format!("reading \"{}\"", src.display())))?;
+        budget.entry()?;
         let name = entry.file_name();
         let rel = rel.join(&name);
         let ft = entry.file_type().map_err(io_err(format!("reading \"{}\"", rel.display())))?;
@@ -379,7 +402,11 @@ fn unpack_zip(source: &Path, dest: &Path) -> Result<(), InstallError> {
         InstallError::Source(format!("\"{}\" is neither a theme folder nor a valid .zip file ({e})", source.display()))
     })?;
 
-    // Pass 1: safety of every entry, total size, layout.
+    // Pass 1: safety of every entry, total size, layout. The count comes first: it is known from
+    // the zip's directory before any entry is read.
+    if zip.len() > MAX_THEME_ENTRIES {
+        return Err(InstallError::TooManyFiles);
+    }
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut total = 0u64;
     for i in 0..zip.len() {
@@ -428,7 +455,7 @@ fn unpack_zip(source: &Path, dest: &Path) -> Result<(), InstallError> {
     };
 
     // Pass 2: write.
-    let mut budget = Budget(MAX_THEME_BYTES);
+    let mut budget = Budget::new(MAX_THEME_BYTES);
     for (i, path) in paths.iter().enumerate() {
         if !keep(path) {
             continue;
@@ -701,12 +728,50 @@ mod tests {
 
     #[test]
     fn unpacked_size_cap() {
-        let mut b = Budget(10);
+        let mut b = Budget::new(10);
         let mut sink = Vec::new();
         b.copy(&mut &[0u8; 10][..], &mut sink).unwrap();
-        let mut b = Budget(10);
+        let mut b = Budget::new(10);
         let e = b.copy(&mut &[0u8; 11][..], &mut sink).unwrap_err().to_string();
         assert!(e.contains("256 MiB"), "{e}");
+    }
+
+    #[test]
+    fn entry_count_cap_for_zip_and_folder() {
+        let t = Tmp::new();
+        // theme.json + index.html + `extra` small files; the cap counts all of them.
+        let zip_with = |name: &str, extra: usize| {
+            let z = t.join(name);
+            let mut w = zip::ZipWriter::new(File::create(&z).unwrap());
+            let o = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (n, text) in [("theme.json", MANIFEST), ("index.html", "x")] {
+                w.start_file(n, o).unwrap();
+                w.write_all(text.as_bytes()).unwrap();
+            }
+            for i in 0..extra {
+                w.start_file(format!("f/{i}"), o).unwrap();
+            }
+            w.finish().unwrap();
+            z
+        };
+        // Zip: `f/` is not an entry of its own, so 2 + extra entries.
+        let at = zip_with("at.zip", MAX_THEME_ENTRIES - 2);
+        install_in(&t.join("base"), &at).unwrap();
+        let over = zip_with("over.zip", MAX_THEME_ENTRIES - 1);
+        let e = err(install_in(&t.join("base2"), &over));
+        assert!(e.contains("more than 10000 files") && e.contains("limit"), "{e}");
+        no_leftovers(&t.join("base2"));
+
+        // Folder: files and folders both count. 2 + 1 folder + (cap - 3) files = cap.
+        let d = theme_folder(&t, "folder"); // theme.json, index.html, sub/ and sub/a.js = 4 entries
+        for i in 0..MAX_THEME_ENTRIES - 4 {
+            write(&d, &format!("bulk/{i}"), "");
+        } // + bulk/ itself: 4 + 1 + (cap - 4) = cap + 1
+        let e = err(install_in(&t.join("base3"), &d));
+        assert!(e.contains("more than 10000 files"), "{e}");
+        no_leftovers(&t.join("base3"));
+        fs::remove_file(d.join(format!("bulk/{}", MAX_THEME_ENTRIES - 5))).unwrap(); // exactly the cap
+        install_in(&t.join("base3"), &d).unwrap();
     }
 
     #[test]

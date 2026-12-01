@@ -28,7 +28,10 @@ Rules for what is inside:
 - **No symbolic links.** An install is refused if the folder (or zip) contains one.
 - The page background must be transparent (`background: transparent` on `html` and `body`),
   or the game is hidden behind it.
-- The whole theme must be smaller than **256 MiB** unpacked.
+- The whole theme must be smaller than **256 MiB** unpacked and hold at most **10000 files and
+  folders** (in a zip, every entry counts). *Why the count:* the size alone lets 60000 tiny files
+  through, which takes 235 MB on disk (a block per file) and a long time to unpack and to watch
+  for changes in the test mode.
 
 ## `theme.json`
 
@@ -116,6 +119,7 @@ The message names the field or file at fault. These cases are refused:
 | A zip has no `theme.json` at its top or inside a single top-level folder | `the zip has no theme.json at its top level or inside a single top-level folder` |
 | The file is neither a folder nor a valid zip | `… is neither a theme folder nor a valid .zip file` |
 | The theme is larger than 256 MiB unpacked | `the theme is larger than 256 MiB when unpacked, which is the limit` |
+| The theme has more than 10000 files and folders | `the theme has more than 10000 files and folders, which is the limit` |
 
 ## Why it is built this way
 

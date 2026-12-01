@@ -116,13 +116,19 @@ helper process left running.
 |---|---|
 | `0` | Done. |
 | `1` | The job failed: the theme could not be found or is not valid, the Chromium runtime is missing, the picture could not be taken, the file could not be written. The message says which. |
-| `2` | The command line is wrong: an unknown option or scenario, a missing value, or options that do not go together. |
+| `2` | The command line is wrong: an unknown option or scenario, a missing or empty value, or options that do not go together. |
 
 Examples of what you get:
 
 ```
 $ forza-telemetry --test-overlay no-such-theme
 Cannot start the test mode: no theme with the id "no-such-theme" is installed; to run a folder give its path (./my-theme), or install it with --install-theme
+$ forza-telemetry --test-overlay=
+--test-overlay: the theme is empty (give an installed theme's id or a theme folder, or leave it out for the example)
+$ forza-telemetry --screenshot shot.png --theme=
+--theme: the theme is empty (give an installed theme's id or a theme folder)
+$ forza-telemetry --test-overlay ./my-theme        # no Chromium runtime installed
+Cannot start the test mode: the Chromium runtime is missing (no libcef.so in /home/you/.local/share/ForzaTelemetryV3/web-runtime)
 $ forza-telemetry --scenario nonsense --test-overlay
 unknown scenario "nonsense" (one of: all, freeroam, race, drift, pause)
 $ forza-telemetry --scenario race
@@ -137,7 +143,13 @@ Things that do not go together: `--test-overlay` with `--screenshot`; `--at` or 
 ## Good to know
 
 - Test mode and screenshots need the **same Chromium runtime as the overlay** does when it shows a
-  theme. Without it the message says so and the command exits with 1.
+  theme (and the `forza-web` helper program next to the app). `--test-overlay` checks for both
+  **before the window opens**: if either is missing it prints what is missing and exits with 1.
+  *Why:* you asked to test a theme, and the normal overlay would quietly show the built-in HUD
+  instead (one line in the log), which looks like a theme that does not work. `--screenshot` fails
+  with the same kind of message when it starts the helper. If the helper fails later, while the
+  test mode is running (it stops three times in a row, say), the overlay does fall back to the
+  built-in HUD, as it does in normal use, and prints one line saying why.
 - Test mode still uses the game's **files** if they are found (for the map), and may create its
   caches (the map and the car names) in the app's data folder, the way a normal start does. It
   writes no settings and no profiles.

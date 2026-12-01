@@ -163,6 +163,93 @@ pub fn is_text(mime: &str) -> bool {
     mime.starts_with("text/") || matches!(mime, "application/json" | "application/xml" | "image/svg+xml")
 }
 
+// ---- network addresses -----------------------------------------------------------------------
+
+/// Is this address one a page may never reach, even with the network granted: this machine, the
+/// local network, or a range that is not routed on the internet? (Loopback, unspecified, private
+/// RFC 1918, link-local, shared CGN 100.64/10, `0.0.0.0/8`, broadcast, multicast; for IPv6 also
+/// unique-local and link-local, and an IPv4 address inside an IPv6 one is judged as IPv4.)
+pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            // An IPv4 address inside an IPv6 one (::ffff:a.b.c.d, and NAT64's 64:ff9b::a.b.c.d)
+            // is judged as that IPv4 address.
+            let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+            if s[..5] == [0; 5] && s[5] == 0xffff || s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                return is_local_ip(IpAddr::V4(v4(s[6], s[7])));
+            }
+            s[..6] == [0; 6] // ::, ::1 and the old IPv4-compatible ::a.b.c.d
+                || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // link local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site local fec0::/10 (deprecated)
+        }
+    }
+}
+
+/// Does this host name (from a URL, so already lower-case and, for IPv6, without brackets after
+/// [`net_authority`]) name this machine or the local network? By *name*; a name that resolves
+/// to a local address is caught by the proxy after the lookup (`proxy.rs`).
+/// `localhost` and `*.localhost`, `*.local` (mDNS), a name with no dot at all (`router`: it
+/// resolves through the search domain of the local network), and every IP literal in a local range.
+pub fn is_local_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        return is_local_ip(ip);
+    }
+    host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || !host.contains('.')
+}
+
+/// `host:port` split, for a CONNECT target or the authority of a URL: `[::1]:443`, `a.b:8080`.
+/// The host comes back lower-case, without brackets and without a trailing dot.
+pub fn split_host_port(authority: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        (h, tail.strip_prefix(':')?)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains(['/', '@', ' ', '\\']) {
+        return None;
+    }
+    Some((host, port.parse().ok().filter(|p| *p != 0)?))
+}
+
+/// The key under which the proxy allow-list knows a host and port: `host:port`, IPv6 in brackets.
+pub fn authority_key(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Host and port a `http`, `https`, `ws` or `wss` URL connects to (default ports filled in);
+/// `None` for any other URL. User info is ignored (it is never part of the connection).
+pub fn net_authority(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = split_scheme(url)?;
+    let default = match scheme.as_str() {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        _ => return None,
+    };
+    let (auth, _) = authority_and_path(rest)?;
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    // a bare host has no port: give it the default to parse it with the same code
+    let has_port = auth.strip_prefix('[').map_or_else(|| auth.contains(':'), |r| r.split_once(']').is_some_and(|(_, t)| t.starts_with(':')));
+    if has_port { split_host_port(auth) } else { split_host_port(&format!("{auth}:{default}")) }
+}
+
 /// What a theme page may load (D15). Built once from `--forza-allow-network`.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
@@ -170,16 +257,29 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// `nav` = a navigation (a frame's document), not a sub-resource.
+    /// `nav` = a navigation (a frame's document), not a sub-resource; `main` = it is in the
+    /// page's top frame (an iframe is not).
     ///
-    /// Always allowed: the theme scheme (host `theme` only), `about:blank` / `about:srcdoc`
-    /// frames, `blob:` made by the theme's own origin, and `data:` sub-resources (no network
-    /// involved; `data:` *navigation* is refused so a page cannot replace itself by an
-    /// unchecked document). `http`, `https`, `ws`, `wss` only with `allow_network`. Everything
-    /// else (`file:`, `chrome:`, `devtools:`, `ftp:`, `chrome-extension:`, `javascript:` ...) is
-    /// refused always.
-    pub fn check(&self, url: &str, nav: bool) -> Result<(), &'static str> {
+    /// **The top frame never leaves the theme**, with the network granted or not: a navigation
+    /// there (a link, a form, a meta refresh, `location = ...`) may only go to the theme scheme
+    /// or `about:blank`. *Why:* the overlay showing some web page is never wanted, and a form
+    /// post or a redirect to a server is the page handing it data.
+    ///
+    /// Otherwise: always allowed are the theme scheme (host `theme` only), `about:blank` /
+    /// `about:srcdoc` frames, `blob:` made by the theme's own origin, and `data:` sub-resources
+    /// (no network involved; `data:` *navigation* is refused so a page cannot replace itself by
+    /// an unchecked document). `http`, `https`, `ws`, `wss` only with `allow_network`, and then
+    /// not to this machine or the local network ([`is_local_host`]). Everything else (`file:`,
+    /// `chrome:`, `devtools:`, `ftp:`, `chrome-extension:`, `javascript:` ...) is refused always.
+    pub fn check(&self, url: &str, nav: bool, main: bool) -> Result<(), &'static str> {
         let Some((scheme, rest)) = split_scheme(url) else { return Err("not a URL") };
+        if nav && main {
+            return match scheme.as_str() {
+                SCHEME => theme_path(url).map(|_| ()).ok_or("wrong host for the theme scheme"),
+                "about" if rest == "blank" => Ok(()),
+                _ => Err("the page may not navigate away from the theme"),
+            };
+        }
         match scheme.as_str() {
             SCHEME => theme_path(url).map(|_| ()).ok_or("wrong host for the theme scheme"),
             "data" if !nav => Ok(()),
@@ -189,7 +289,11 @@ impl Policy {
                 _ => Err("blob: of another origin"),
             },
             "about" if rest == "blank" || rest == "srcdoc" => Ok(()),
-            "http" | "https" | "ws" | "wss" if self.allow_network => Ok(()),
+            "http" | "https" | "ws" | "wss" if self.allow_network => match net_authority(url) {
+                Some((host, _)) if !is_local_host(&host) => Ok(()),
+                Some(_) => Err("a local address (this machine or the local network)"),
+                None => Err("not a valid address"),
+            },
             "http" | "https" | "ws" | "wss" => Err("network is off for this theme"),
             "file" | "chrome" | "devtools" | "chrome-untrusted" | "chrome-extension" | "view-source" => Err("local or browser-internal scheme"),
             _ => Err("scheme not allowed"),
@@ -345,54 +449,145 @@ mod tests {
     #[test]
     fn policy_default_blocks_everything_but_the_theme() {
         let p = Policy { allow_network: false };
-        for (url, nav) in [
-            ("forza-theme://theme/index.html", true),
-            ("forza-theme://theme/a.png", false),
-            ("data:image/png;base64,AAAA", false),
-            ("blob:forza-theme://theme/3f2a-uuid", false),
-            ("blob:forza-theme://theme/3f2a-uuid", true),
-            ("about:blank", true),
+        // (url, nav, main frame)
+        for (url, nav, main) in [
+            ("forza-theme://theme/index.html", true, true),
+            ("forza-theme://theme/index.html", true, false),
+            ("forza-theme://theme/a.png", false, false),
+            ("data:image/png;base64,AAAA", false, false),
+            ("blob:forza-theme://theme/3f2a-uuid", false, false),
+            ("blob:forza-theme://theme/3f2a-uuid", true, false),
+            ("about:blank", true, true),
+            ("about:blank", true, false),
+            ("about:srcdoc", true, false),
         ] {
-            assert!(p.check(url, nav).is_ok(), "{url} should be allowed");
+            assert!(p.check(url, nav, main).is_ok(), "{url} should be allowed");
         }
-        for (url, nav) in [
-            ("http://example.com/", false),
-            ("https://example.com/", true),
-            ("ws://example.com/", false),
-            ("wss://example.com/", false),
-            ("http://127.0.0.1:8080/", false),
-            ("ftp://example.com/f", true),
-            ("file:///etc/passwd", true),
-            ("file:///etc/passwd", false),
-            ("data:text/html,<script>1</script>", true),
-            ("blob:https://example.com/uuid", false),
-            ("blob:null/uuid", false),
-            ("blob:forza-theme://other/uuid", false),
-            ("chrome://gpu", true),
-            ("devtools://devtools/bundled/inspector.html", true),
-            ("chrome-extension://abc/x", false),
-            ("view-source:forza-theme://theme/index.html", true),
-            ("javascript:alert(1)", true),
-            ("forza-theme://other/x", false),
-            ("forza-theme://theme@evil.com/x", false),
-            ("gopher://x", false),
-            ("about:version", true),
-            ("garbage", false),
-            ("", false),
+        for (url, nav, main) in [
+            ("http://example.com/", false, false),
+            ("https://example.com/", true, true),
+            ("https://example.com/", true, false),
+            ("ws://example.com/", false, false),
+            ("wss://example.com/", false, false),
+            ("http://127.0.0.1:8080/", false, false),
+            ("ftp://example.com/f", true, true),
+            ("file:///etc/passwd", true, true),
+            ("file:///etc/passwd", false, false),
+            ("data:text/html,<script>1</script>", true, true),
+            ("data:text/html,<script>1</script>", true, false),
+            ("blob:https://example.com/uuid", false, false),
+            ("blob:null/uuid", false, false),
+            ("blob:forza-theme://other/uuid", false, false),
+            ("chrome://gpu", true, true),
+            ("devtools://devtools/bundled/inspector.html", true, true),
+            ("chrome-extension://abc/x", false, false),
+            ("view-source:forza-theme://theme/index.html", true, true),
+            ("javascript:alert(1)", true, true),
+            ("forza-theme://other/x", false, false),
+            ("forza-theme://theme@evil.com/x", false, false),
+            ("gopher://x", false, false),
+            ("about:version", true, true),
+            ("garbage", false, false),
+            ("", false, false),
         ] {
-            assert!(p.check(url, nav).is_err(), "{url} (nav={nav}) must be refused");
+            assert!(p.check(url, nav, main).is_err(), "{url} (nav={nav}, main={main}) must be refused");
         }
     }
 
     #[test]
     fn policy_network_switch_opens_only_the_web_schemes() {
         let p = Policy { allow_network: true };
-        for url in ["http://example.com/", "https://example.com/x", "ws://h/", "wss://h/"] {
-            assert!(p.check(url, false).is_ok() && p.check(url, true).is_ok(), "{url}");
+        for url in ["http://example.com/", "https://example.com/x", "ws://h.example/", "wss://h.example/"] {
+            assert!(p.check(url, false, false).is_ok() && p.check(url, true, false).is_ok(), "{url}");
         }
         for url in ["file:///etc/passwd", "chrome://gpu", "devtools://x", "ftp://h/", "data:text/html,x", "chrome-extension://a/b"] {
-            assert!(p.check(url, true).is_err(), "{url} stays refused");
+            assert!(p.check(url, true, false).is_err(), "{url} stays refused");
         }
-        assert!(p.check("file:///etc/passwd", false).is_err());
+        assert!(p.check("file:///etc/passwd", false, false).is_err());
     }
+
+    #[test]
+    fn the_top_frame_never_leaves_the_theme_even_with_the_network() {
+        for allow_network in [false, true] {
+            let p = Policy { allow_network };
+            // a link, a form post, a meta refresh and `location = ...` are all navigations of the top frame
+            for url in ["http://example.com/", "https://example.com/navigate", "http://127.0.0.1:9/navigate", "ws://example.com/", "data:text/html,x", "blob:forza-theme://theme/u", "about:srcdoc"] {
+                assert!(p.check(url, true, true).is_err(), "{url} (allow_network={allow_network}) must be refused in the top frame");
+            }
+            // its own pages are fine, and a sub-resource of the top frame is not a navigation
+            assert!(p.check("forza-theme://theme/other.html", true, true).is_ok());
+            assert!(p.check("about:blank", true, true).is_ok());
+        }
+        // an iframe may go to the web with the grant
+        assert!(Policy { allow_network: true }.check("https://example.com/f", true, false).is_ok());
+        assert!(Policy { allow_network: false }.check("https://example.com/f", true, false).is_err());
+    }
+
+    #[test]
+    fn local_addresses_stay_refused_with_the_network() {
+        let on = Policy { allow_network: true };
+        for url in [
+            "http://127.0.0.1/", "https://127.0.0.1:8443/x", "http://127.1.2.3/", "ws://127.0.0.1:9/", "http://localhost/", "http://LOCALHOST:8080/", "http://localhost./",
+            "http://a.localhost/", "http://printer.local/", "http://router/", "http://10.0.0.5/", "http://172.16.0.1/", "http://172.31.255.255/", "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data", "http://0.0.0.0/", "http://100.64.0.1/", "http://224.0.0.1/", "http://255.255.255.255/",
+            "http://[::1]/", "http://[::]/", "http://[fe80::1]/", "http://[fd00::1]/", "http://[fc00::1]/", "http://[::ffff:127.0.0.1]/", "http://[::ffff:192.168.0.1]/",
+            "http://[64:ff9b::7f00:1]/", "http://user:pw@127.0.0.1/", "https://user@localhost:1/",
+        ] {
+            for (nav, main) in [(false, false), (true, false)] {
+                let e = on.check(url, nav, main).unwrap_err();
+                assert!(e.contains("local address"), "{url}: {e}");
+            }
+        }
+        for url in [
+            "http://example.com/", "http://93.184.216.34/", "http://172.15.0.1/", "http://172.32.0.1/", "http://100.63.0.1/", "http://100.128.0.1/", "http://192.169.0.1/",
+            "http://169.253.0.1/", "http://[2606:2800:220:1:248:1893:25c8:1946]/", "http://[::ffff:93.184.216.34]/", "http://xn--bcher-kva.example/", "https://a.b.c.d.example.org:8443/x",
+        ] {
+            assert!(on.check(url, false, false).is_ok(), "{url} is a public address");
+        }
+    }
+
+    #[test]
+    fn authorities_and_ports() {
+        let a = |u: &str| net_authority(u);
+        assert_eq!(a("https://Example.COM/x"), Some(("example.com".into(), 443)));
+        assert_eq!(a("http://example.com:8080/"), Some(("example.com".into(), 8080)));
+        assert_eq!(a("wss://h.example/"), Some(("h.example".into(), 443)));
+        assert_eq!(a("ws://h.example:81"), Some(("h.example".into(), 81)));
+        assert_eq!(a("https://user:pw@example.com/"), Some(("example.com".into(), 443)));
+        assert_eq!(a("https://example.com./"), Some(("example.com".into(), 443)));
+        assert_eq!(a("http://[::1]/"), Some(("::1".into(), 80)));
+        assert_eq!(a("http://[::1]:99/"), Some(("::1".into(), 99)));
+        assert_eq!(a("https://example.com:0/"), None);
+        assert_eq!(a("https://example.com:99999/"), None);
+        assert_eq!(a("ftp://example.com/"), None);
+        assert_eq!(a("forza-theme://theme/"), None);
+        assert_eq!(a("https:example.com"), None);
+        assert_eq!(split_host_port("example.com:443"), Some(("example.com".into(), 443)));
+        assert_eq!(split_host_port("[2001:db8::1]:443"), Some(("2001:db8::1".into(), 443)));
+        assert_eq!(split_host_port("example.com"), None);
+        assert_eq!(split_host_port("example.com:x"), None);
+        assert_eq!(split_host_port(":443"), None);
+        assert_eq!(split_host_port("a b:443"), None);
+        assert_eq!(authority_key("example.com", 443), "example.com:443");
+        assert_eq!(authority_key("2001:db8::1", 443), "[2001:db8::1]:443");
+        // a key written from a URL and from a CONNECT target is the same
+        let (h, p) = net_authority("https://EXAMPLE.com").unwrap();
+        let (h2, p2) = split_host_port("example.com:443").unwrap();
+        assert_eq!(authority_key(&h, p), authority_key(&h2, p2));
+    }
+
+    #[test]
+    fn local_ip_ranges() {
+        let ip = |s: &str| is_local_ip(s.parse().unwrap());
+        for s in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.0.1", "169.254.1.1", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.255", "224.0.0.1", "239.255.255.255",
+            "255.255.255.255", "::", "::1", "::2", "fe80::1", "febf::1", "fc00::1", "fdff::1", "ff02::1", "fec0::1", "::ffff:10.0.0.1", "::ffff:7f00:1", "64:ff9b::a00:1",
+        ] {
+            assert!(ip(s), "{s} is local");
+        }
+        for s in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "192.0.2.1", "2606:4700::1111", "2001:db8::1", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
+            assert!(!ip(s), "{s} is public");
+        }
+    }
+
 }

@@ -139,6 +139,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
                         _ => None,
                     },
                 };
+                if t.as_deref() == Some("") {
+                    return Err("--test-overlay: the theme is empty (give an installed theme's id or a theme folder, or leave it out for the example)".into());
+                }
                 once(&mut test, t, name)?;
             }
             "--screenshot" => {
@@ -150,6 +153,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
             }
             "--theme" => {
                 let v = value(inline, &mut args, "--theme needs an installed theme's id or a theme folder after it")?;
+                if v.is_empty() {
+                    return Err("--theme: the theme is empty (give an installed theme's id or a theme folder)".into());
+                }
                 once(&mut theme, v.to_string_lossy().into_owned(), name)?;
             }
             "--scenario" => {
@@ -235,9 +241,20 @@ pub fn run_or_exit() {
     }
 }
 
+/// The helper and the Chromium runtime must be there before the window opens: a person who asks
+/// to test a theme is not served by the built-in HUD that the overlay falls back to (one log line)
+/// when they are missing. (`--screenshot` needs them as well and fails at its own start.)
+#[cfg(target_os = "linux")]
+fn check_runtime() -> Result<(), String> {
+    super::host::find_helper()?;
+    super::host::find_runtime()?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn start_test_mode(o: TestOpts) {
-    match super::testmode::resolve_arg(o.theme.as_deref()) {
+    let resolved = check_runtime().and_then(|()| super::testmode::resolve_arg(o.theme.as_deref()));
+    match resolved {
         Ok(theme) => {
             eprintln!(
                 "Test mode: theme \"{}\"{}, scenario {}. A fake game replaces the real one; no setting is saved. Close the window (or press Ctrl+C) to stop.",
@@ -316,6 +333,18 @@ mod tests {
         assert_eq!(p(&["--scenario", "Drift", "--test-overlay", "x"]), t(Some("x"), Scenario::Drift));
         assert_eq!(p(&["--test-overlay", "--theme", "x"]), t(Some("x"), Scenario::All));
         assert_eq!(p(&["--scenario=pause", "--test-overlay"]), t(None, Scenario::Pause));
+    }
+
+    #[test]
+    fn an_empty_theme_is_refused_directly() {
+        for a in [&["--test-overlay="][..], &["--test-overlay", ""], &["--scenario", "race", "--test-overlay="]] {
+            let e = err(a);
+            assert!(e.starts_with("--test-overlay: the theme is empty"), "{a:?}: {e}");
+        }
+        for a in [&["--screenshot", "o.png", "--theme="][..], &["--screenshot", "o.png", "--theme", ""], &["--test-overlay", "--theme="]] {
+            let e = err(a);
+            assert!(e.starts_with("--theme: the theme is empty"), "{a:?}: {e}");
+        }
     }
 
     #[test]

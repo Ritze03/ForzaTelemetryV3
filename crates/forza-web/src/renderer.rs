@@ -112,33 +112,44 @@ fn install(browser: i32, frame: &Frame, context: &mut V8Context) {
     CTXS.with_borrow_mut(|c| c.push(Ctx { browser, frame: text(&frame.identifier()), context: context.clone(), deliver: d }));
 }
 
-/// Switch the browser process adds to its child processes when the theme has no network access.
-pub const NET_OFF_SWITCH: &str = "forza-net-off";
+/// Run in EVERY frame's context (also `about:blank` and `srcdoc` iframes, which the page can reach),
+/// **with the network granted or not**. WebRTC sends UDP (STUN / TURN, with a username the page
+/// chooses) to any address without any request handler, CSP or proxy seeing it, and WebTransport
+/// opens QUIC (UDP) the same way, past the proxy. A HUD theme has no use for either. Chromium's own
+/// settings for WebRTC did not work (see `no_network_switches` in `main.rs`; `disable-features`
+/// and `disable-blink-features` for `WebTransport` changed nothing either), so the constructors
+/// are removed. *Not reached:* web workers (CEF has no hook for their contexts). `RTCPeerConnection`
+/// is not exposed in workers; `WebTransport` is, and there only the page's CSP (network off) stops it.
+const HARDEN_JS: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport']) { try { delete window[n]; } catch (e) {} }";
 
-/// Run in EVERY frame's context (also `about:blank` iframes, which the page can reach) while the
-/// network is off. WebRTC sends UDP (STUN / TURN, with a username the page chooses) to any
-/// address without any request handler or CSP seeing it. Chromium's own settings for it did not
-/// work (see `NO_NETWORK_SWITCHES` in `main.rs`), so the constructors are removed.
-const HARDEN_JS: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) { try { delete window[n]; } catch (e) {} }";
+// Second run of `HARDEN_JS`, when a frame's load starts. Chromium adds `RTCDataChannel` and
+// `WebTransport` to the global object *after* `on_context_created` (measured: not there at context
+// creation, there later), so the first run alone leaves them in place.
+wrap_load_handler! {
+    struct HardenOnLoad;
 
-fn net_off() -> bool {
-    use std::sync::OnceLock;
-    static NET_OFF: OnceLock<bool> = OnceLock::new();
-    *NET_OFF.get_or_init(|| {
-        command_line_get_global().is_some_and(|c| c.has_switch(Some(&CefString::from(NET_OFF_SWITCH))) == 1)
-    })
+    impl LoadHandler {
+        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+            if let Some(mut ctx) = frame.and_then(|f| f.v8_context()) {
+                let (mut ret, mut exc) = (None, None);
+                ctx.eval(Some(&CefString::from(HARDEN_JS)), Some(&CefString::from("forza://api/harden-load.js")), 1, Some(&mut ret), Some(&mut exc));
+            }
+        }
+    }
 }
 
 wrap_render_process_handler! {
     pub struct ThemeRenderHandler;
 
     impl RenderProcessHandler {
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(HardenOnLoad::new())
+        }
+
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let (Some(browser), Some(frame), Some(context)) = (browser, frame, context) else { return };
-            if net_off() {
-                let (mut ret, mut exc) = (None, None);
-                context.eval(Some(&CefString::from(HARDEN_JS)), Some(&CefString::from("forza://api/harden.js")), 1, Some(&mut ret), Some(&mut exc));
-            }
+            let (mut ret, mut exc) = (None, None);
+            context.eval(Some(&CefString::from(HARDEN_JS)), Some(&CefString::from("forza://api/harden.js")), 1, Some(&mut ret), Some(&mut exc));
             // Only documents of the theme scheme get the API (not about:blank, not a data: page).
             if theme::theme_path(&text(&frame.url())).is_none() {
                 return;
