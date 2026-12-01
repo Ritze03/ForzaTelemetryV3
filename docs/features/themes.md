@@ -611,23 +611,309 @@ closed its pipe but lives on, and logs the real status. Once the helper is gone 
 clears the surface instead of drawing the frozen last frame (a few lines, so it was done now;
 the real feature still has to decide about restarting the helper or falling back to the HUD).
 
-## Known gaps (spike scope)
+## Helper protocol (I4)
 
-- **Hide / show: not tested live.** `OverlayCmd::Hide` destroys the surface; the helper keeps
-  painting and waking the overlay meanwhile (it draws nothing: `maybe_render` finds no surface).
-  The dev switch cannot trigger Hide or Show headlessly (they come from the HUD's visibility
-  logic, which the web test bypasses), so this is read from the code, not run. The real feature
-  must tell the helper (`was_hidden(true)` or pause) and stop its frames while the HUD is hidden.
-  A show re-creates the surface and re-uploads the existing texture, which lives in the context.
+Status 2026-12-01. The helper (`crates/forza-web`) has a second mode, **theme mode**, in which it
+runs a theme folder and talks to the app. The app side (plan step I7) is built from this
+section; it is the contract. **Phase A mode** (the spike: built-in test page, `FORZA_WEB_URL`,
+`FORZA_OVERLAY_WEBTEST=1`) is unchanged and is still what the app starts, because the app does
+not pass `--forza-theme-dir` yet. The mode is decided by `--forza-theme-dir` being present or not.
+*Why two modes and not one protocol:* the phase A app reads raw bytes from the helper's stdout,
+and the shipped overlay code has to keep working until I7 replaces it.
+
+### Command line
+
+```
+forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
+          [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]
+          [--forza-url=URL]                                   (phase A only)
+          [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]]
+```
+
+| Argument | Meaning |
+|---|---|
+| `--forza-shm`, `--forza-size`, `--forza-profile`, `--forza-runtime`, `--forza-chromium-flags` | As in the spike. Each helper needs its **own** `--forza-profile` folder; the helper removes it on exit. |
+| `--forza-theme-dir=DIR` | Turns on theme mode. DIR is the theme folder; it must be an existing folder (else exit code 2). It is canonicalized once at start (symlinks resolved). |
+| `--forza-page=REL` | The page to open, relative to DIR. Default `index.html`. An absolute path, `..`, a backslash or NUL is refused at start (exit code 2). A page that does not exist is not an error at start: the helper shows an empty transparent frame, sends `loaded` with status 404 and an `error` of kind `not-found`. |
+| `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss. Everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
+
+Exit codes: 0 after `quit`, EOF on stdin or a closed control channel; 2 usage error (bad
+argument, theme folder or page); 3 shared memory or profile folder could not be opened; 4 CEF
+initialize failed (runtime missing, or no display); 5 the theme scheme or the browser could not be
+created. A line on stderr says which.
+
+**A display connection is needed.** Chromium initializes its windowing platform even offscreen.
+In the app's environment (a Wayland session) this is automatic; without any display the helper
+exits with code 4 (`CEF initialize failed`). Tests without a display pass
+`--forza-chromium-flags=disable-gpu,ozone-platform=headless`. No window appears either way.
+
+### The control channel
+
+The channel is the helper's **stdin** (app to helper) and **stdout** (helper to app). In theme
+mode both carry **JSON lines**: one JSON object per line, UTF-8, `\n` terminated (a `\r` is
+ignored). Nothing but protocol lines is ever written to stdout (the helper keeps a private copy
+of the original stdout and points fd 1 at stderr, so Chromium's own logging cannot get into the
+stream). Every object has a member `"t"`, its type. Unknown members are ignored. A line the
+helper cannot parse, an unknown type, or a bad value is answered with an `error` message (kind
+`command`) and otherwise ignored; it never ends the helper. stdout is written by a thread of its
+own behind a queue of 1024 lines, so a slow app never blocks Chromium; if a write fails (the app
+closed its end) the helper shuts down.
+
+In phase A mode (no `--forza-theme-dir`) stdout is **not** a protocol: one raw byte per frame,
+non-blocking, no message lines. stdin there accepts `size W H` and `quit`; the JSON commands and
+those two plain words are accepted in both modes.
+
+#### App to helper (stdin)
+
+| Line | Meaning |
+|---|---|
+| `{"t":"data","d":<any JSON>}` | A data frame. `d` is opaque to the helper (normally an object; any JSON value is passed on verbatim) and becomes `forza.data` in the page. See "Ordering". |
+| `{"t":"resize","w":W,"h":H}` | Resize the view to W x H px (1..=7680 x 1..=4320, else an `error` of kind `command`). The plain line `size W H` still works. |
+| `{"t":"pause"}` | The overlay is hidden: stop painting, stop delivering data. |
+| `{"t":"resume"}` | The overlay is shown again: paint a fresh frame at once. |
+| `{"t":"reload"}` | Reload the page (the theme's files changed). The newest data is in `forza.data` when the new page starts. |
+| `{"t":"quit"}` | Exit now (the plain word `quit` also works). Closing stdin does the same. |
+| `{"t":"reply","id":N,"ok":true,"result":<JSON>}` or `{"t":"reply","id":N,"ok":false,"error":"text"}` | The answer to the page call with that `id`. `id` and `ok` are required. It is handed to the page, which ignores ids it does not wait for. |
+
+#### Helper to app (stdout)
+
+| Line | When, and fields |
+|---|---|
+| `{"t":"ready","protocol":1,"api":"1.0"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
+| `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
+| `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
+| `{"t":"call","id":N,"name":"...","payload":<JSON>}` | The page called `forza.call(name, payload)`. `id` is unique per page load. Answer with a `reply`, or ignore it (the page's promise rejects after 30 s). `name` is 1 to 128 bytes, `payload` defaults to `null`, the page's whole message is at most 256 KiB. |
+| `{"t":"console","level":"log"\|"info"\|"warn"\|"error"\|"debug","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page. |
+| `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a main-frame navigation. The URL is the page's own text: show it in a problem list, never act on it. |
+| `{"t":"error","kind":"...","msg":"..."}` | A problem. `kind`: `command` (bad line from the app), `call` (a page call the helper refused), `not-found` (a theme file or page that does not exist or was refused), `load` (the page failed to load; the helper then shows `about:blank`), `renderer-terminated` (the page's process crashed or was killed: the page is gone, the helper is alive; send `reload`). |
+| `{"t":"resized","w":W,"h":H}` | The first frame of the new size was published (after `resize`). |
+| `{"t":"paused"}` / `{"t":"resumed"}` | `pause` / `resume` took effect. |
+| `{"t":"suppressed","what":"console"\|"blocked","n":N}` | Rate limit, below: N messages of that kind were left out since the last one that was sent. |
+
+**Rate limits** (a page is not trusted and must not be able to flood the app), per second:
+`console` 200 lines; `blocked` plus the `error` kinds `call` and `not-found` together 50;
+`call` 500 (a call over the limit is not passed on, its promise is rejected at once with `rate
+limited: too many forza.call messages`). Over the limit, messages are dropped and counted; the
+next one of that kind that gets through is preceded by a `suppressed` line. Calls over 256 KiB or
+with a bad name never reach the app (`error` of kind `call`).
+
+#### Ordering, latest wins, ack
+
+* Lines of one direction are processed in order, with one exception: `data` is held in a one-slot
+  mailbox (next point) and `reply` and `reload` go past it.
+* **Latest wins.** The helper keeps only the newest `data` line it has not yet delivered; a newer
+  one replaces it. Only one frame travels to the page's process at a time: the page's process
+  acknowledges each one (internally `forza.ack`) and only then is the newest pending one sent.
+  If the page is slow, the frames in between are dropped, never queued. Measured: a burst of
+  3000 frames ended on the newest and delivered 29 of them, in order. If no ack comes within 1 s,
+  the next frame is sent anyway (a page that was reloaded or crashed must not stall the data).
+  The app can write one data line per telemetry packet (about 60 per second) and needs no
+  throttling.
+* Delivery to the page: `forza.data = d`, then every `onData` callback in registration order, on
+  the page's main thread, once per delivered frame (not once per `data` line).
+* `data` lines received while paused are **discarded**, not kept. After `resume` the next line is
+  delivered normally. *Why:* a hidden overlay shows nothing, and the app sends a current frame
+  on show anyway, which is cheaper than keeping a stale one. The newest data survives a `reload`
+  (the renderer process keeps it; a crashed page starts without it).
+
+#### Pause, resume, resize
+
+* `pause`: CEF `was_hidden(true)`. Chromium stops its frame scheduling, `requestAnimationFrame`
+  stops, no frame is painted and no `frame` line is written. The helper answers `paused`.
+  **Measured: 0.00 % of one core for the whole helper tree** (9 processes, 0 frames, the
+  shared-memory frame counter unchanged), against 9.4 % while running a page that repaints every
+  frame (60.1 frames/s) and 0.25 % for a page that does not repaint.
+* `resume`: `was_hidden(false)` plus an invalidation of the whole view, so a fresh frame is painted
+  even when the page itself would not repaint (a static page). **Measured: the first new frame
+  1 ms after sending `resume`** (2 ms for a static page); 60.0 frames/s again afterwards.
+* `resize`: the view size changes, frames of the old size are not published any more (except
+  one that was already being painted when the command arrived), and the first frame of the new
+  size is published with its own width and height (the slot header carries them; `proto.rs` is
+  unchanged). Then `resized` (sent for the frame whose size equals the requested one, never for
+  an old-size frame), then the usual `frame`. The app must use each frame's size from the
+  header, never assume the requested one. **Measured:** 800x600, 1920x1080, 3840x2160 and back to
+  1280x720 each gave a correct first frame after 13 to 31 ms. A `resize` while paused takes
+  effect on `resume`. Scale factor is 1, so px = CSS px.
+
+#### Exit behaviour
+
+The helper exits when stdin reaches EOF, on `quit`, when it cannot write to stdout, or when its
+browser is closed. It closes the browser first so every Chromium child process ends with it.
+**Measured: 0.06 s from closing stdin to the exit of the helper, with all 9 child processes gone**
+(the process tree was walked), the profile folder removed and the shared-memory name unlinked;
+`quit`: 0.06 s; the app closing the read end of stdout: 0.12 s. If the app is killed the OS closes
+the pipes and the same happens. Popups, downloads, dialogs and permission prompts of the page
+never keep it alive.
+
+### Serving the theme (the `forza-theme` scheme)
+
+The page is opened as `forza-theme://theme/<page>`. Theme files are **not** loaded from `file:`
+URLs: the helper registers its own scheme (standard, secure, CORS enabled, `fetch` allowed) and
+answers requests for it itself from the theme folder. *Why a scheme:* the page then has a real,
+secure origin (`forza-theme://theme`), so ES modules, `fetch()` of its own files, web fonts and
+`blob:` URLs work as on a web page, while `file:` can stay blocked completely (a `file:` page can
+read any file the user can). The helper does not parse `theme.json` or anything else of the
+theme: it serves bytes and a MIME type.
+
+**Path rules (a trust boundary: the URL is the page's).** A request is answered only if:
+
+1. the URL is `forza-theme://theme/...` exactly (host `theme`, no user info, no port); anything else
+   is refused and reported as `blocked`;
+2. the path, percent-decoded, has no `..` segment, no absolute start (`//etc/passwd`), no NUL, no
+   backslash and no `:` segment, in any spelling (`%2e%2e`, `..%2f`, `..%5c` included). Query and
+   fragment are ignored;
+3. the file, after `canonicalize` (which resolves every symlink), lies inside the canonical theme
+   folder (`starts_with(root)` by path components, so `/theme-evil` is not inside `/theme`) and is a
+   regular file of at most 64 MiB. A symlink inside the theme pointing to another file inside it
+   works; one pointing out is refused. A directory is refused (no listing, no implicit
+   `index.html`).
+
+Everything refused or missing gets **404 with the body `not found`**, and an `error` of kind
+`not-found`: the same answer for "does not exist" and "refused", so the page cannot probe the
+file system. Files are read per request with `Cache-Control: no-store`, so a changed file is
+picked up by `reload`.
+
+MIME by extension: html/htm `text/html`, js/mjs `text/javascript`, css `text/css`, json/map
+`application/json`, svg `image/svg+xml`, png, jpg/jpeg, gif, webp, avif, ico, woff, woff2, ttf,
+otf, txt `text/plain`, xml, wasm `application/wasm`, mp3, ogg, wav, mp4, webm; anything else
+`application/octet-stream`. Text types are served as **UTF-8**, set as the response's charset
+(Chromium ignores a `Content-Type` header given in CEF's header map; without the charset a page
+is decoded as windows-1252 and `ü` shows up as `Ã¼`). `X-Content-Type-Options: nosniff` is set.
+
+### Blocking (D15)
+
+*The rule:* a theme's request to an outside address fails while its own files load. It is
+enforced in the helper **at request-handler level** (CEF `ResourceRequestHandler`, which sees
+every network request of the page: `fetch`, XHR, images, CSS, scripts, fonts, workers, `import()`,
+iframes) plus main-frame navigation (`on_before_browse`), not by a CSP alone (a CSP does not
+cover every kind of request). Without `--forza-allow-network`:
+
+| Address | Result |
+|---|---|
+| `forza-theme://theme/...` | allowed, served as above |
+| `data:` | allowed as a sub-resource (image, font, `fetch('data:...')`); a `data:` **navigation** is refused |
+| `blob:` | allowed for the page's own blobs (`blob:forza-theme://theme/<uuid>`, from `URL.createObjectURL`); another origin's blob is refused |
+| `about:blank`, `about:srcdoc` | allowed (empty iframes) |
+| `http:`, `https:`, `ws:`, `wss:` | **refused**, also to `127.0.0.1` and the LAN |
+| `file:`, `ftp:`, `chrome:`, `devtools:`, `chrome-extension:`, `view-source:`, any other scheme, `forza-theme://` with another host | **refused** |
+
+With `--forza-allow-network` the four network schemes are allowed; `file:`, `chrome:`,
+`devtools:` and the rest stay refused **always**. Also: popups (`window.open`, `target=_blank`)
+are cancelled, downloads refused, permission prompts (camera, microphone, geolocation,
+notifications ...) denied, JavaScript dialogs suppressed. Every refusal the handler sees produces a
+`blocked` message; refusals made earlier by Chromium itself (`fetch('file:///...')` fails inside
+the renderer with `Not allowed to load local resource`) only show up in `console`.
+
+*Further layers* (defence in depth, each verified on its own by switching the others off):
+
+* **CSP header** on every response with the network off:
+  `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'`. Inline scripts and `eval` still
+  work (themes are written by hand), any connection to another origin is a violation (measured:
+  `fetch`, WebSocket and `<img>` to `127.0.0.1` each log one). Not sent with `--forza-allow-network`.
+* **Dead proxy** (network off only): Chromium starts with `proxy-server=http://127.0.0.1:9` and
+  `proxy-bypass-list=<-loopback>` (removes the built-in "localhost is never proxied" rule), so a
+  request that got past the handlers still fails at connect time, to loopback too.
+  *Measured with the handlers switched off:* every outside request type still failed and the
+  local server saw 0 connections.
+* **No DNS**: `host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, so `<link
+  rel=dns-prefetch>` and preconnect cannot carry data in lookups. *Not demonstrated:* a DNS leak
+  cannot be observed without privileges; this is there because it is cheap.
+* **WebRTC removed**: `RTCPeerConnection`, `webkitRTCPeerConnection` and `RTCDataChannel` are
+  deleted from the global object of every frame (the page's `about:blank` iframes too) when the
+  network is off. *Why:* WebRTC sends UDP (STUN, and TURN with a username the page chooses) to
+  any address **without any request handler or CSP seeing it**, so it is a way out for data.
+  Chromium's own settings did not stop it: with the switch
+  `force-webrtc-ip-handling-policy=disable_non_proxied_udp`, the preference
+  `webrtc.ip_handling_policy=disable_non_proxied_udp` and `webrtc.udp_port_range=1-1` all set, a
+  test page whose `RTCPeerConnection` named a local UDP listener as STUN server still got 5 to 11
+  20-byte STUN requests through to it. With the constructors deleted the listener received 0
+  packets. With `--forza-allow-network` WebRTC is left alone (that is "the network").
+
+*Known limit of `--forza-allow-network`:* with Chromium's defaults a page is still refused access
+to **loopback and LAN addresses** (Local Network Access: `Permission was denied for this request
+to access the loopback address space`), which is stricter than D15 asks. A theme that needs a
+service on the same machine needs a decision (the Chromium switch
+`disable-features=LocalNetworkAccessChecks`). Public addresses follow normal CORS rules. Only the
+tests switched the check off, to use a local server as the stand-in for "the outside": with it off
+and the network allowed, `fetch`, XHR, images, CSS, scripts, the WebSocket upgrade request,
+EventSource, beacon, iframe and module import each reached the server.
+
+### The `forza` script API, version 1.0
+
+`assets/theme-api/forza.js`, embedded in the helper with `include_str!` (rebuild the helper after
+changing it). It is **one function expression** `(function (send) { ... })`.
+
+**Injection.** In CEF's render process (the helper binary started again as `--type=renderer`),
+`RenderProcessHandler::on_context_created` runs for every new JavaScript context. For a frame
+whose URL is `forza-theme://theme/...` the helper does `V8Context::eval` of the file (the result is
+the function), calls it with `send`, a native function the helper creates, and keeps the function
+it returns, `deliver(kind, json)`, in Rust. This happens **before any script of the page runs**,
+in the page's own context, so `forza` exists at the first line of a module script. The page gets
+only `window.forza`: `send` and `deliver` are an argument and a closure variable, not globals
+(verified: no `send`, `deliver` or `__forza` on `window`). Other frames (`about:blank`) get no API.
+
+```
+forza.version          "1.0"
+forza.data             latest data object (the "d" of the app's data line), null before the first
+forza.onData(cb)       cb(data) for each data object that arrives from now on; returns unsubscribe()
+forza.call(name, p)    send {name, payload} to the app; Promise of the app's reply (its result),
+                       rejected on an error reply, after 30 s, over 256 KiB, or for a bad name
+```
+
+* `forza` is frozen and defined on `globalThis` as non-writable and non-configurable: a theme
+  cannot replace it by accident (assigning to it is ignored; in strict mode it throws).
+* `onData` does not call back for the current value; read `forza.data` first (a page created after
+  data arrived, or after `reload`, starts with `forza.data` already set). A listener that throws
+  is logged with `console.error` and does not stop the others.
+* The API captures `JSON.parse`, `JSON.stringify`, `setTimeout`, `clearTimeout` and
+  `console.error` before the page runs, so a page that replaces them cannot break the API.
+* `forza.call` that nobody answers is just a message; add `.catch(() => {})` when the promise is
+  not used, or its rejection is reported in the console.
+* **Adding to the API later** (settings, minimap placement ...): add a member to `forza`; for
+  something the app pushes into the page, a handler `handlers.<kind>` in `forza.js` and a new
+  command type in `ctl.rs` that `browser.rs` forwards as the process message `forza.msg
+  [kind, json]` (`reply` is the model). Page to app needs only a new `name` for `forza.call`; the
+  helper does not change. Old themes keep working (additive); `forza.version` and `ready.api` are
+  where a change is announced.
+* The page cannot reach anything of the helper beyond this API. The renderer process is still
+  treated as untrusted by the browser process: it re-checks every `call` (size, name, JSON),
+  rate limits it, and only forwards text.
+
+### What the app (I7) has to do
+
+1. Start `forza-web` with `--forza-theme-dir=<theme folder>`, `--forza-page=<page from
+   theme.json>`, `--forza-allow-network` only for a theme that asked for network access and that
+   the user allowed, and a **separate `--forza-profile` per helper**. In the app's own session
+   no `ozone-platform=headless` flag is needed.
+2. Read stdout line by line as JSON. Wake the overlay on `frame`; take the frame's size from the
+   slot header. Do not read raw bytes.
+3. Send one `data` line per telemetry packet; `resize` when the surface size changes; `pause` on
+   hide and `resume` on show; `reload` when the theme's files change; `quit` (or close stdin) on
+   exit.
+4. Answer `call` with a `reply` (or let it time out); treat `name` and `payload` as input from
+   an untrusted page; never act on `console.msg` or `blocked.url`.
+5. Show `ready`, `loaded`, `error` (`renderer-terminated`: send `reload` or restart), `blocked`
+   and `console` in the theme's problem log; handle `suppressed`.
+
+## Known gaps (spike scope, updated for I4)
+
+- **Hide / show: pause and resume are tested, the overlay's own Hide / Show are not.** The helper
+  side is done and measured (see "Pause, resume, resize": 0 % CPU paused, a fresh frame 1 ms
+  after resume). `OverlayCmd::Hide` destroys the surface; the phase A web test keeps painting
+  and waking the overlay meanwhile (it draws nothing: `maybe_render` finds no surface) because
+  it never sends `pause`. I7 has to send `pause` / `resume` on hide / show. A show re-creates
+  the surface and re-uploads the existing texture, which lives in the context.
 - **Helper death.** Fixed in this version: the app reaps the helper (no zombie, no "(still
   running)"), logs its real exit status and clears the surface instead of freezing on the last
   frame (see "Process-level behaviour"). Still open for the real feature: restart the helper or
   fall back to the built-in HUD, and a restart limit.
 - **No input**: the surface is click-through, the helper gets no mouse or keys. Data in
-  (telemetry to the page) is not built: that is the next phase's protocol.
-- **Resize**: `size W H` on stdin makes the helper resize (`was_resized`); frames of the old size
-  are dropped until the new size arrives. QC tested live mode changes (see "Proof"): every
-  change recovered with a correct first frame about 0.1 s later.
+  (telemetry to the page) is built on the helper side (see "Helper protocol"); the app does not
+  send any yet (I7).
+- **Resize**: `resize` (or the old `size W H`) makes the helper resize (`was_resized`); frames of
+  the old size are dropped until the new size arrives and `resized` is sent. QC tested live mode
+  changes in phase A (see "Proof"): every change recovered with a correct first frame about
+  0.1 s later; the helper alone measured 13 to 31 ms (I4).
 - **X11 backend and Windows**: not wired. **Read from the code, not run:** the switch's check
   (`dev_test_requested()`, `src/overlay/mod.rs`) is true on every Linux backend, and
   `spawn_dev_test` starts whichever backend `FORZA_OVERLAY_BACKEND` (or the automatic choice)
