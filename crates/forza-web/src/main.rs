@@ -24,6 +24,7 @@ mod ctl;
 mod proto;
 mod proxy;
 mod renderer;
+mod sandbox;
 mod theme;
 
 use std::ffi::c_int;
@@ -246,6 +247,9 @@ fn main() -> std::process::ExitCode {
     let opts = if is_browser { parse_opts() } else { None };
 
     let flags = opts.as_ref().map(|o| o.chromium_flags.clone()).unwrap_or_default();
+    // Chromium's own sandbox (D24): decided here, in the browser process and before anything else
+    // starts (the probe forks), because Chromium itself dies on a system that can't provide it.
+    let sandbox = if is_browser { sandbox::decide(&flags) } else { sandbox::Decision { kind: sandbox::Kind::Namespace, why: String::new() } };
     // This app is for `execute_process`, which in a sub-process is all that runs. The browser
     // process makes its own below, once the network rules (and the proxy's port) are known.
     let mut app = WebApp::new(flags.clone(), Vec::new());
@@ -332,9 +336,9 @@ fn main() -> std::process::ExitCode {
     let settings = Settings {
         // Needed for offscreen rendering.
         windowless_rendering_enabled: true as _,
-        // OPEN DECISION (docs/features/themes.md, "Sandbox"): the Linux sandbox needs user
-        // namespaces or a setuid `chrome-sandbox`; neither is set up yet.
-        no_sandbox: true as _,
+        // Chromium's sandbox is on unless `sandbox::decide` found the system can't provide it or
+        // the no-sandbox flag was given (docs/features/themes.md, "The sandbox (I23)").
+        no_sandbox: (sandbox.kind == sandbox::Kind::Off) as _,
         // Both set, to our own folder: without them CEF uses `~/.config/cef_user_data`, shared by
         // every instance (a second helper then hands its URL to the first, which opens a real
         // window). `cache_path` = `root_cache_path` puts the default profile in that folder.
@@ -405,7 +409,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(5);
     };
     browser::set_browser(browser);
-    state.out.line(ctl::ready_line());
+    state.out.line(ctl::ready_line(sandbox.kind.as_str(), &sandbox.why));
+    if !theme_mode {
+        eprintln!("forza-web: Chromium sandbox: {} {}", sandbox.kind.as_str(), sandbox.why);
+    }
 
     run_message_loop();
     shutdown();
