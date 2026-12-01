@@ -1,26 +1,38 @@
 //! `forza-web`: Chromium (CEF) in offscreen mode, as a helper process of the overlay.
 //!
-//! Spike (board #261). The app starts this binary with `--forza-shm=PATH --forza-size=WxH`;
+//! The app starts this binary with `--forza-shm=PATH --forza-size=WxH --forza-profile=DIR`;
 //! it renders a page with a transparent background and publishes every finished frame
-//! (premultiplied BGRA) into the shared file `PATH` (layout: `proto.rs`), then writes one byte to
-//! its stdout so the app wakes up. The app writes `size W H` / `quit` lines to our stdin.
+//! (premultiplied BGRA) into the shared file `PATH` (layout: `proto.rs`) and tells the app on its
+//! stdout. Two modes:
+//!
+//! * **Phase A / dev** (no `--forza-theme-dir`): the built-in test page or `--forza-url`; stdout
+//!   carries one byte per frame, stdin `size W H` / `quit` lines. Unchanged since the spike.
+//! * **Theme mode** (`--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]`): the
+//!   folder is served under the `forza-theme://theme/` scheme, every other address is refused
+//!   (D15), the `forza` script API is injected, and stdin / stdout carry the JSON-line control
+//!   protocol. See `docs/features/themes.md`, "Helper protocol".
+//!
 //! `--forza-profile=DIR` is this instance's own Chromium profile folder (CEF's `root_cache_path`);
-//! the app creates it per helper and removes it afterwards (see "Profile directory" in
-//! `docs/features/themes.md`).
+//! the app creates it per helper and removes it afterwards (see "Profile directory" in the doc).
 //!
 //! The same binary is also CEF's sub-process (`--type=renderer`, `--type=gpu-process`, ...):
 //! on Linux CEF re-executes the browser executable for them, `execute_process` handles that.
 
+mod browser;
+mod ctl;
 #[allow(dead_code)] // the reader half is the app's
 mod proto;
+mod renderer;
+mod theme;
 
-use std::cell::RefCell;
 use std::ffi::c_int;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cef::{args::Args, rc::Rc, *};
+
+use browser::{State, ThemeCfg, ThemeHandlers, WebClient, WebLifeSpan, WebRenderHandler};
 
 const TEST_PAGE: &str = include_str!("testpage.html");
 
@@ -31,17 +43,27 @@ struct Opts {
     /// This instance's own profile folder. Never shared between two helpers: CEF's singleton lock
     /// lives in it.
     profile: PathBuf,
+    /// Phase A only: load this URL instead of the built-in test page.
     url: Option<String>,
     /// Folder holding the CEF runtime (`.pak` files, `icudtl.dat`, `locales/`, ...). Default: next
     /// to this executable.
     runtime: Option<PathBuf>,
     /// Extra `--switch[=value]` flags for Chromium, comma separated in `--forza-chromium-flags`.
     chromium_flags: Vec<String>,
+    /// Theme mode: the installed theme's folder, and the page inside it.
+    theme_dir: Option<PathBuf>,
+    page: String,
+    allow_network: bool,
 }
 
 fn arg(name: &str) -> Option<String> {
     let prefix = format!("--{name}=");
     std::env::args().find_map(|a| a.strip_prefix(&prefix).map(str::to_owned))
+}
+
+fn flag(name: &str) -> bool {
+    let want = format!("--{name}");
+    std::env::args().any(|a| a == want)
 }
 
 fn parse_opts() -> Option<Opts> {
@@ -54,6 +76,9 @@ fn parse_opts() -> Option<Opts> {
         url: arg("forza-url"),
         runtime: arg("forza-runtime").map(PathBuf::from),
         chromium_flags: arg("forza-chromium-flags").map(|s| s.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
+        theme_dir: arg("forza-theme-dir").map(PathBuf::from),
+        page: arg("forza-page").unwrap_or_else(|| "index.html".to_owned()),
+        allow_network: flag("forza-allow-network"),
     })
 }
 
@@ -70,131 +95,19 @@ fn data_url(html: &str) -> String {
     out
 }
 
-/// State shared between CEF's callbacks (UI thread) and the stdin reader thread.
-struct State {
-    shm: Mutex<proto::Shm>,
-    /// Current view size in px (CSS px, device scale is 1).
-    size: Mutex<(i32, i32)>,
-    /// The app's wake-up pipe (our original stdout), non-blocking. -1 = none.
-    notify_fd: c_int,
-}
-
-impl State {
-    fn notify(&self) {
-        if self.notify_fd >= 0 {
-            // SAFETY: a one-byte write to a valid fd; EAGAIN (pipe full: the app is behind) is fine.
-            unsafe { libc::write(self.notify_fd, [1u8].as_ptr().cast(), 1) };
-        }
-    }
-}
-
-thread_local! {
-    /// The browser, on the UI thread only.
-    static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
-}
-
-wrap_render_handler! {
-    struct WebRenderHandler {
-        state: Arc<State>,
-    }
-
-    impl RenderHandler {
-        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
-            if let Some(rect) = rect {
-                let (w, h) = *self.state.size.lock().unwrap();
-                rect.x = 0;
-                rect.y = 0;
-                rect.width = w;
-                rect.height = h;
-            }
-        }
-
-        fn on_paint(
-            &self,
-            _browser: Option<&mut Browser>,
-            type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
-            buffer: *const u8,
-            width: c_int,
-            height: c_int,
-        ) {
-            let paint_ns = proto::now_ns();
-            if type_ != PaintElementType::default() || buffer.is_null() || width <= 0 || height <= 0 {
-                return; // popups (<select> lists) are not part of the overlay
-            }
-            // SAFETY: CEF guarantees width * height * 4 bytes (BGRA, premultiplied) for the call.
-            let px = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
-            if self.state.shm.lock().unwrap().publish(px, width as u32, height as u32, paint_ns) {
-                self.state.notify();
-            }
-        }
-    }
-}
-
-wrap_life_span_handler! {
-    struct WebLifeSpan;
-
-    impl LifeSpanHandler {
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            quit_message_loop();
-        }
-    }
-}
-
-wrap_client! {
-    struct WebClient {
-        render: RenderHandler,
-        life: LifeSpanHandler,
-    }
-
-    impl Client {
-        fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render.clone())
-        }
-
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life.clone())
-        }
-    }
-}
-
-wrap_task! {
-    struct ResizeTask;
-
-    impl Task {
-        fn execute(&self) {
-            BROWSER.with_borrow(|b| {
-                if let Some(host) = b.as_ref().and_then(|b| b.host()) {
-                    host.was_resized();
-                }
-            });
-        }
-    }
-}
-
-wrap_task! {
-    struct CloseTask;
-
-    impl Task {
-        fn execute(&self) {
-            let closed = BROWSER.with_borrow_mut(|b| match b.take().and_then(|b| b.host()) {
-                Some(host) => {
-                    host.close_browser(true as _); // on_before_close quits the loop
-                    true
-                }
-                None => false,
-            });
-            if !closed {
-                quit_message_loop();
-            }
-        }
-    }
-}
-
 wrap_browser_process_handler! {
-    struct WebProcessHandler;
+    struct WebProcessHandler {
+        net_off: bool,
+    }
 
     impl BrowserProcessHandler {
+        // The render processes need to know that the network is off (see `renderer::HARDEN_JS`).
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            if let (true, Some(cl)) = (self.net_off, command_line) {
+                cl.append_switch(Some(&CefString::from(renderer::NET_OFF_SWITCH)));
+            }
+        }
+
         /// A second process that finds our profile folder locked would hand its command line to
         /// us, and Chromium would open a "New Tab" window for it. Handled = do nothing. (Each
         /// helper has its own profile, so this should never fire: belt and braces.)
@@ -221,53 +134,90 @@ const FIXED_SWITCHES: &[&str] = &[
     "disable-sync",
 ];
 
+/// Browser-process switches of theme mode with the network off (D15). The request handlers and
+/// the CSP header of the theme scheme (`browser::CSP_NO_NETWORK`) are the first blocks; these are
+/// the backstop for what they do not see:
+/// * `proxy-server` to a port nothing listens on, and `proxy-bypass-list=<-loopback>` (which
+///   removes Chromium's built-in "localhost is never proxied" rule): every http, https, ws and
+///   wss connection of the page, including to 127.0.0.1, fails at connect time.
+/// * `host-resolver-rules`: no host name resolves, so nothing (a `<link rel=dns-prefetch>`, a
+///   preconnect) can leak data through DNS lookups.
+///
+/// Neither covers WebRTC (UDP): see `renderer::HARDEN_JS`. Chromium's own settings for it, the
+/// `force-webrtc-ip-handling-policy=disable_non_proxied_udp` switch and the preferences
+/// `webrtc.ip_handling_policy` and `webrtc.udp_port_range=1-1`, were tried and did NOT stop a
+/// page's STUN packets (11 packets reached a local UDP listener with all three set).
+const NO_NETWORK_SWITCHES: &[&str] = &[
+    "proxy-server=http://127.0.0.1:9",
+    "proxy-bypass-list=<-loopback>",
+    "host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+];
+
 wrap_app! {
     struct WebApp {
         flags: Vec<String>,
+        net_off: bool,
     }
 
     impl App {
-        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(WebProcessHandler::new())
+        // Called in every process, and must register the same schemes in all of them.
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            let Some(registrar) = registrar else { return };
+            // standard: normal relative URLs; secure: counts as a secure context; CORS + fetch:
+            // ES modules and fetch() work.
+            let opts = SchemeOptions::STANDARD.get_raw() | SchemeOptions::SECURE.get_raw() | SchemeOptions::CORS_ENABLED.get_raw() | SchemeOptions::FETCH_ENABLED.get_raw();
+            registrar.add_custom_scheme(Some(&CefString::from(theme::SCHEME)), opts as c_int);
         }
 
-        fn on_before_command_line_processing(&self, _process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(WebProcessHandler::new(self.net_off))
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(renderer::ThemeRenderHandler::new())
+        }
+
+        fn on_before_command_line_processing(&self, process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
             let Some(cl) = command_line else { return };
+            let add = |f: &str| match f.split_once('=') {
+                Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
+                None => cl.append_switch(Some(&f.into())),
+            };
             for f in FIXED_SWITCHES {
-                match f.split_once('=') {
-                    Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
-                    None => cl.append_switch(Some(&(*f).into())),
-                }
+                add(f);
             }
             for f in &self.flags {
-                match f.split_once('=') {
-                    Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
-                    None => cl.append_switch(Some(&f.as_str().into())),
+                add(f);
+            }
+            // Only the browser process (empty process type) has `net_off` set.
+            let browser = process_type.is_none_or(|t| t.to_string().is_empty());
+            if self.net_off && browser {
+                for f in NO_NETWORK_SWITCHES {
+                    add(f);
                 }
             }
         }
     }
 }
 
-/// stdin: `size W H` resizes the view, `quit` or EOF (the app is gone) closes the browser.
-fn spawn_command_reader(state: Arc<State>) {
+/// stdin: the app's commands (`ctl::parse_line`); `quit` or EOF (the app is gone) closes the browser.
+fn spawn_command_reader(state: Arc<State>, theme_mode: bool) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            let mut it = line.split_whitespace();
-            match it.next() {
-                Some("size") => {
-                    let (w, h) = (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok()));
-                    if let (Some(w), Some(h)) = (w, h) {
-                        *state.size.lock().unwrap() = (w, h);
-                        post_task(ThreadId::UI, Some(&mut ResizeTask::new()));
+            match ctl::parse_line(&line) {
+                Ok(Some(ctl::Cmd::Quit)) => break,
+                Ok(Some(cmd)) => browser::handle(&state, cmd),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("forza-web: bad command: {e}");
+                    if theme_mode {
+                        state.out.line(ctl::error_line("command", &e));
                     }
                 }
-                Some("quit") => break,
-                _ => {}
             }
         }
-        post_task(ThreadId::UI, Some(&mut CloseTask::new()));
+        browser::close();
     });
 }
 
@@ -280,29 +230,58 @@ fn main() -> std::process::ExitCode {
     let is_browser = cmd.has_switch(Some(&"type".into())) != 1;
     let opts = if is_browser { parse_opts() } else { None };
 
-    let mut app = WebApp::new(opts.as_ref().map(|o| o.chromium_flags.clone()).unwrap_or_default());
+    let flags = opts.as_ref().map(|o| o.chromium_flags.clone()).unwrap_or_default();
+    let net_off = opts.as_ref().is_some_and(|o| o.theme_dir.is_some() && !o.allow_network);
+    let mut app = WebApp::new(flags, net_off);
     let ret = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
     if !is_browser {
         // A sub-process (renderer, gpu, ...): done when execute_process returns.
         return std::process::ExitCode::from(ret.clamp(0, 255) as u8);
     }
     let Some(opts) = opts else {
-        eprintln!("forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-url=URL] [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]");
+        eprintln!(
+            "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
+             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]]"
+        );
         return std::process::ExitCode::from(2);
     };
 
-    // Our stdout is the wake-up pipe to the app: keep a private non-blocking copy and send
-    // everything else (CEF logging, panics) to stderr.
+    // Theme mode: the folder must exist, and the page name must not leave it.
+    let theme_cfg = match &opts.theme_dir {
+        None => None,
+        Some(dir) => {
+            let root = match std::fs::canonicalize(dir) {
+                Ok(r) if r.is_dir() => r,
+                _ => {
+                    eprintln!("forza-web: --forza-theme-dir {} is not a folder", dir.display());
+                    return std::process::ExitCode::from(2);
+                }
+            };
+            if !theme::page_is_sane(&opts.page) {
+                eprintln!("forza-web: --forza-page {:?} is not a path inside the theme folder", opts.page);
+                return std::process::ExitCode::from(2);
+            }
+            Some(ThemeCfg { root, policy: theme::Policy { allow_network: opts.allow_network } })
+        }
+    };
+    let theme_mode = theme_cfg.is_some();
+
+    // Our stdout is the channel to the app: keep a private close-on-exec copy (no Chromium child
+    // inherits it) and send everything else (CEF logging, panics, children) to stderr. Phase A:
+    // a non-blocking byte pipe. Theme mode: JSON lines written by a thread (blocking).
     // SAFETY: plain fd juggling at start-up, before any thread exists.
     let notify_fd = unsafe {
         let fd = libc::dup(1);
         if fd >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            if !theme_mode {
+                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            }
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         libc::dup2(2, 1);
         fd
     };
+    let out = if theme_mode && notify_fd >= 0 { browser::Out::lines(notify_fd) } else { browser::Out::Bytes(notify_fd) };
 
     let file = match std::fs::OpenOptions::new().read(true).write(true).open(&opts.shm) {
         Ok(f) => f,
@@ -325,7 +304,7 @@ fn main() -> std::process::ExitCode {
     // SAFETY: the mapping lives until the end of main, after CEF has shut down.
     let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
     shm.init(std::process::id());
-    let state = Arc::new(State { shm: Mutex::new(shm), size: Mutex::new(opts.size), notify_fd });
+    let state = Arc::new(State::new(shm, opts.size, out, theme_cfg));
 
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| CefString::from(p.to_string_lossy().as_ref())).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(&opts.profile) {
@@ -355,12 +334,26 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(4);
     }
 
-    spawn_command_reader(state.clone());
+    if theme_mode {
+        let mut factory = browser::ThemeFactory::new(state.clone());
+        if register_scheme_handler_factory(Some(&CefString::from(theme::SCHEME)), Some(&CefString::from(theme::HOST)), Some(&mut factory)) != 1 {
+            eprintln!("forza-web: couldn't register the {} scheme", theme::SCHEME);
+            shutdown();
+            return std::process::ExitCode::from(5);
+        }
+    }
+
+    spawn_command_reader(state.clone(), theme_mode);
 
     let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
     let browser_settings = BrowserSettings { windowless_frame_rate: 60, background_color: 0, ..Default::default() };
-    let mut client = WebClient::new(WebRenderHandler::new(state.clone()), WebLifeSpan::new());
-    let url = opts.url.clone().unwrap_or_else(|| data_url(TEST_PAGE));
+    let extra = theme_mode.then(|| ThemeHandlers::new(&state));
+    let mut client = WebClient::new(state.clone(), WebRenderHandler::new(state.clone()), WebLifeSpan::new(theme_mode), extra);
+    let url = if theme_mode {
+        theme::page_url(&opts.page)
+    } else {
+        opts.url.clone().unwrap_or_else(|| data_url(TEST_PAGE))
+    };
     let browser = browser_host_create_browser_sync(
         Some(&window_info),
         Some(&mut client),
@@ -374,7 +367,8 @@ fn main() -> std::process::ExitCode {
         shutdown();
         return std::process::ExitCode::from(5);
     };
-    BROWSER.with_borrow_mut(|b| *b = Some(browser));
+    browser::set_browser(browser);
+    state.out.line(ctl::ready_line());
 
     run_message_loop();
     shutdown();
