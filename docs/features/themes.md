@@ -2,7 +2,8 @@
 
 Status 2026-12-01. **Read "The app side (I7)" first: it is what the app does now** (config
 fields, host, pacing, hide / pause, fallback), then "Test mode (I8)" (`--test-overlay`,
-`--screenshot`). Everything from "What was built" down to "Verdict
+`--screenshot`) and "The runtime download (I10)" (how the Chromium runtime gets onto the machine).
+Everything from "What was built" down to "Verdict
 on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
 "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
 transparent page offscreen on Linux and hand the pixels to the overlay surface the app already
@@ -70,7 +71,8 @@ fake data by replacing this one function, so a theme cannot tell the difference.
 
 `FORZA_WEB_BIN` (a file), else `forza-web` next to the app executable, else
 `../release/forza-web` (a dev checkout). The runtime (the CEF files, must contain `libcef.so`):
-`FORZA_WEB_RUNTIME`, else `<app data>/web-runtime`; it is put on the helper's `LD_LIBRARY_PATH` and
+`FORZA_WEB_RUNTIME`, else `<app data>/web-runtime` (filled by `htmltheme::runtime::install`, see
+"The runtime download (I10)"); it is put on the helper's `LD_LIBRARY_PATH` and
 passed as `--forza-runtime`. Chromium flags: `FORZA_WEB_FLAGS` if set, else `disable-gpu` (the
 helper then does not touch the real GPU; this is the default because the game owns it). A missing
 helper or runtime is a **fallback**, not a crash. Other variables: `FORZA_OVERLAY_DEBUG=1` also
@@ -802,8 +804,9 @@ downloaded. The project hosts no repack.** *Why:* the official archive is 340 MB
 about 310 MB. Not hosting a repack means no place to host and no re-upload per CEF update: the
 archive comes from the CEF build server the `cef` crate already uses.
 
-*What stripping needs at run time (a finding for the phase that builds the download; nothing was
-built here):* `strip --strip-unneeded` from binutils is what the spike used (1,493,531,824 to
+*What stripping needs at run time (a finding of the spike; built in I10, see "The runtime download
+(I10)": it tries `strip`, `llvm-strip` and `objcopy` and keeps the unstripped library if none
+works):* `strip --strip-unneeded` from binutils is what the spike used (1,493,531,824 to
 284,933,280 bytes). On this machine `strip` is `/usr/bin/strip` from the `binutils` package, but
 a normal user install does **not** guarantee it: binutils comes with a developer toolchain
 (`build-essential`, `base-devel`), not with a desktop. So the app cannot assume it. Options:
@@ -840,7 +843,8 @@ linked anyway. Neither the runtime download nor the app brings them. A minimal W
 install may lack `libcups`, `libnss3` (with `libnssutil3`, `libsmime3`, `libnspr4`),
 `libatk-bridge-2.0` (with `libatspi`) and the X11 libraries (`libX11`, `libXcomposite`,
 `libXdamage`, `libXext`, `libXfixes`, `libXrandr`, `libxcb`). **The real feature must check for
-them before it starts the helper** (read `libcef.so`'s `NEEDED` list, or `dlopen` each name)
+them before it starts the helper** (`runtime::missing_system_libs` does this with `ldd`; calling it
+is part of the Theme page, I12) (read `libcef.so`'s `NEEDED` list, or `dlopen` each name)
 **and tell the user which ones are missing**, with
 the package name for the distribution, instead of letting the helper die with a loader message
 in a log. Verified here only that all of them resolve on this machine
@@ -896,6 +900,181 @@ polls, so the overlay thread is never stalled for long), kills and waits for a h
 closed its pipe but lives on, and logs the real status. Once the helper is gone `WebLayer::draw`
 clears the surface instead of drawing the frozen last frame (a few lines, so it was done now;
 the real feature still has to decide about restarting the helper or falling back to the HUD).
+
+## The runtime download (I10, D9, D23)
+
+Status 2026-12-01. `src/htmltheme/runtime.rs` installs the Chromium runtime into
+`<app data>/web-runtime/` (the folder `host::find_runtime` already looks in). **Nothing calls it
+yet:** the Overlay tab's Theme page (I12) does, and shows the progress. Until then
+`FORZA_WEB_RUNTIME` (a folder) is the way to point the helper at a runtime.
+
+### API (what the Theme page builds on)
+
+```rust
+htmltheme::runtime::status() -> Status              // Missing | Partial | Ready{version} | WrongVersion{found}
+htmltheme::runtime::install(progress: &dyn Fn(Progress), cancel: &AtomicBool)
+                                  -> Result<Installed, InstallError>   // BLOCKING: call on your own thread
+htmltheme::runtime::remove() -> io::Result<()>      // runtime + every leftover; the helper must not be running
+htmltheme::runtime::missing_system_libs(runtime_dir: &Path) -> Vec<String>
+htmltheme::runtime::runtime_dir() -> PathBuf        // <app data>/web-runtime
+// status / install / remove also as `*_in(base: &Path, ...)` taking the app-data folder (tests)
+Progress { phase: Phase, done: u64, total: u64 }    // total 0 = unknown; .fraction() -> Option<f32>
+Phase = Downloading | Verifying | Unpacking | Stripping | Done
+Installed { version, stripped: bool, size_on_disk: u64 }
+InstallError = Cancelled | NoDownloader | Network(String) | DiskFull{needed,free} | ChecksumMismatch{..}
+             | Unpack(String) | Io{what,error} | AlreadyRunning      // Display = a full English sentence
+```
+
+`install` calls `progress` from its own thread, at most about ten times a second (the UI keeps the
+last value in a `Mutex` and reads it each frame), and checks `cancel` about every 100 ms. Phases
+arrive in order; `done`/`total` are bytes of the phase (for *Unpacking*: bytes of the compressed
+archive read, since the unpacked size is not known; *Stripping* is one step with total 0). Already
+`Ready`: returns at once. A second `install` in the same process while one runs is refused
+(`AlreadyRunning`); two *app* processes at once are not guarded. Errors are plain English for the
+user; the UI passes them through `tr()` as a whole or shows them as detail. **A failed strip is not
+an error** (see below): `Installed::stripped` says what happened.
+
+### Pinned (one block at the top of `runtime.rs`)
+
+| | |
+|---|---|
+| CEF version | `158.0.6` (the part after `+` in the `cef` entry of `Cargo.lock`: `158.0.0+158.0.6`) |
+| URL | `https://cef-builds.spotifycdn.com/cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2` (the CEF build server the `cef` crate itself uses) |
+| Size | 339,902,305 bytes (the server's `Content-Length` says the same) |
+| SHA-256 | `c0bac72cf0bc15e49940d5e59768c6c83f5a0b883e7ae01b025bf3bb6963db07`, computed from the archive of the spike; that archive's SHA-1 `ec558d6b418d5e31c8ee630f53c3983128d1cbe0` equals the one in the CEF build index (`archive.json` of the unpacked distribution), so the SHA-256 is of the archive the CEF project published |
+
+*Why SHA-256 in the source and not the index's SHA-1:* `sha2` is already a dependency, and a hash
+pinned in the source cannot be changed by whoever serves the file (the index comes from the same
+host). **Bumping the `cef` crate:** the steps are in the comment above the constants (find the new
+`linux64_minimal` archive in `https://cef-builds.spotifycdn.com/index.json`, download it once, fill
+in version, URL, size and SHA-256). The unit test `pinned_matches_the_helper` reads `Cargo.lock` and
+fails until the pinned version agrees with the `cef` crate the helper is built with. The pins are
+the Linux archive; Windows (I19) needs its own set (`windows64_minimal`).
+
+### The flow, and why
+
+1. **State first.** `Ready` = the runtime folder has `forza-runtime.json` (the version marker, written
+   **last**, before the folder is renamed into place) with the pinned version, and a `libcef.so`.
+   `Partial` = a half download, a staging folder, or a runtime folder with no readable marker.
+   `WrongVersion` = a complete runtime of another version (the helper would not start with it; it is
+   replaced). *Why a marker and a swap:* the folder `web-runtime` only ever appears by one rename of a
+   finished staging folder, so an interrupted install is never mistaken for a good one, and an old
+   runtime keeps working until the new one is complete.
+2. **Free space** is checked up front on Linux (`statvfs`): remaining download + 1.6 GB.
+3. **Download** to `<app data>/web-runtime.part` (never `/tmp`: same file system as the target, and
+   `/tmp` is RAM here) with `curl`, resumable (`--continue-at -`; the server sends `Accept-Ranges`).
+   *Why `curl`/`wget` and no HTTP crate:* it is the pattern of the `cloudflared` download
+   (`coop::ensure_cloudflared`): no new dependency, Windows 10+ ships `curl.exe`, argument vectors
+   only (no shell), progress by polling the growing file, kill on cancel. `wget` is the fallback when
+   `curl` is not found; neither gives `NoDownloader` ("install curl"). Options: `https` only, also
+   after redirects (`--proto =https --proto-redir =https`), at most 5 redirects, a generic
+   `User-Agent: forza-telemetry-runtime-installer`, and `--speed-limit 1000 --speed-time 60` so a
+   stalled connection fails (and can resume) instead of hanging. A network failure **keeps** the
+   `.part` (the next install resumes it); a **cancel deletes** it (the user said no); a server that
+   refuses ranges makes one restart from zero.
+4. **Verify** the SHA-256 of the whole file **before anything is unpacked**. Mismatch: the file is
+   deleted, `ChecksumMismatch`, nothing was unpacked (tested).
+5. **Unpack only the needed files**, streaming, in one pass, into `web-runtime.staging/` (the 1.5 GB
+   unstripped `libcef.so` is the only big temporary; nothing else of the 1.6 GB is written). Files
+   and layout: see below. Every entry's path is checked, written or not: a `..` component, an
+   absolute path or a drive prefix aborts with `Unpack` ("would end up outside the runtime folder").
+   Entries are never written at their archive path but at the fixed destination of the file list;
+   links and folders are never extracted; reading stops once all files are found. Tested with `..`,
+   absolute and leading-`..` entries. The `.part` is deleted afterwards (frees 340 MB before the strip
+   needs room for its output).
+6. **Strip** `libcef.so` (below), write the marker, then swap: `web-runtime` (if any) is renamed to
+   `web-runtime.old`, the staging folder to `web-runtime`, the old one removed. If the second rename
+   fails the first is undone. On any failure or cancel the staging folder is removed (a drop guard)
+   and an existing runtime is untouched. The next install removes stale `.staging` / `.old`.
+
+**The archive tool: the `tar` and `bzip2` crates, not the system `tar`.** Both are pure Rust
+(`bzip2` without `bzip2-sys` is `libbz2-rs-sys`), both already in `Cargo.lock` (the helper's build
+pulls them in through `cef`), so the app gains two small dependencies and needs no C compiler for
+them. Against the system `tar`: GNU `tar` shells out to a `bzip2` binary that a minimal install may
+lack, Windows' `tar.exe` (bsdtar) differs from GNU in flags, progress would have to be guessed from
+the output size, and a cancel would mean killing a child. In process, the path check is ours,
+progress is the compressed bytes read, cancel is a flag in the reader, and the test archives
+(including `..` entries) can be built in the test. Cost: about 40 s for the pure Rust decode of
+1.6 GB (the system `tar -t` needs 37 s for the same pass).
+
+**Needed files** (from the spike, "Runtime size"), archive path below the top folder to runtime
+path: `Release/libcef.so`, `Release/chrome-sandbox` (kept, I23 turns the sandbox on),
+`Release/v8_context_snapshot.bin`, `Resources/icudtl.dat`, `Resources/resources.pak`,
+`Resources/chrome_100_percent.pak` (all three flat) and `Resources/locales/en-US.pak` to
+`locales/en-US.pak`: the spike's 323,970,822 bytes plus `chrome-sandbox` (32,080) plus the marker
+(134). Skipped: `chrome_200_percent.pak`, the other locale files, `libvk_swiftshader.so`,
+`vk_swiftshader_icd.json`, `libvulkan.so.1`, `CREDITS.html`, `include/`, `libcef_dll/`, `cmake/`.
+*Open:* swiftshader is the software fallback for WebGL on a machine without a usable GPU; with the
+default `disable-gpu` flag a theme that uses WebGL may need it (16.5 MB). The spike did not test
+WebGL, so it stays out until someone does.
+
+**Strip, and the fallback.** Tried in this order, each as `<tool> --strip-unneeded` writing a new
+file next to `libcef.so`: `strip`, `llvm-strip`, `objcopy`. The result is trusted only if the tool
+exited 0 and the file starts with the ELF magic and is non-empty and smaller than the original; it
+is then renamed over the original (a failing tool never leaves a half-written library). A tool that
+is not installed, fails, or produces something else is skipped. **If none works, the unstripped
+1.49 GB library stays and the install still succeeds** with `Installed::stripped == false`: the
+runtime works the same (1.6 GB on disk, a slower cold start); the UI can say that installing
+binutils and reinstalling would save about 1.2 GB. *Why not an error:* a working theme renderer is
+worth more than the disk space, and D23 (no repack hosted by us) holds either way. *Why no
+in-process ELF stripper:* the user did not want one unless trivial, and it is not (a 1.5 GB file
+would have to be rewritten, e.g. with the `object` crate). The marker records `stripped`.
+
+**System libraries** (see "System libraries" above). `missing_system_libs(runtime_dir)` runs `ldd`
+on the installed `libcef.so` (`LC_ALL=C`) and returns the names on `=> not found` lines, sorted.
+*Why `ldd`:* it uses the real loader's search (ld.so.cache, multiarch folders), which is exactly what
+the helper will hit; `dlopen`ing the 27 names would load NSS, CUPS and others into the app itself,
+and reading `DT_NEEDED` ourselves resolves nothing. It returns an empty list when it cannot tell
+(no `ldd`, no `libcef.so`, not Linux), so the helper's own start failure still applies. It names
+libraries, not packages (package names differ per distribution). Verified here: nothing missing on
+the full desktop this was built on; the "not found" parsing is unit-tested on sample output only (no
+machine lacking the libraries was available).
+
+### Failure cases (tested with a local HTTP server on 127.0.0.1 unless noted)
+
+| Case | Result |
+|---|---|
+| Good archive | `Ready`, only the needed files, no `.part` / staging left, phases in order, second install does nothing |
+| Wrong checksum | `ChecksumMismatch`, download deleted, nothing unpacked (no `Unpacking` progress) |
+| `..` / absolute / leading `..` entry | `Unpack`, nothing outside the folder, staging removed, the verified download kept |
+| Archive lacks a needed file | `Unpack("the archive does not contain ...")`, nothing installed |
+| Cancel while downloading | `Cancelled`, `.part` deleted, `Missing` |
+| Cancel while unpacking | `Cancelled`, staging removed |
+| Connection dropped mid-download | `Network(...)`, `.part` kept, `Partial`; the next install sends a `Range` request and finishes |
+| Nothing listens | `Network("curl: (7) ...")` (curl's own message) |
+| No `curl` / `wget` | `NoDownloader` (tested with an empty downloader list; `wget` alone also tested) |
+| Not enough space | `DiskFull{needed, free}` before the download. A disk that fills up mid-way (curl exit 23, a failed write) maps to `DiskFull` too, **not tested** |
+| Interrupted install (staging, `.old`, marker-less folder, broken marker) | `Partial`; the next install recovers |
+| Another version installed | `WrongVersion`; install replaces it |
+| No usable strip tool | install succeeds, `stripped: false` (fake tools, including ones that "succeed" without a valid result) |
+
+### Measured (this machine, Arch, release build; one real run)
+
+| | |
+|---|---|
+| Download, real server, 339,902,305 bytes | 16.4 s (about 21 MB/s) |
+| Verify (SHA-256 of 340 MB) | 1.2 s |
+| Unpack (pure Rust bzip2, 7 files written, 1.49 GB `libcef.so`) | 38 to 42 s |
+| Strip (`strip` from binutils) | 0.7 s |
+| **Whole install** | **56.7 s** (46.2 s from a local copy of the archive) |
+| **Peak disk use** (app-data folder sampled every 0.3 s) | **1.87 GB**: archive 340 MB + unstripped library 1.49 GB + the small files, at the end of unpacking; the up-front check asks for remaining download + 1.6 GB |
+| Final size | **324,003,036 bytes** = 323,970,822 (the spike's set) + `chrome-sandbox` 32,080 + marker 134 |
+| Against the spike's `min3` | the six shared files are byte-identical (`cmp`), `libcef.so` included (284,933,280 bytes: the same `strip --strip-unneeded`) |
+| Proof | `env -i HOME PATH TMPDIR FORZA_DATA_DIR FORZA_WEB_BIN FORZA_WEB_RUNTIME=<installed> forza-telemetry --screenshot shot.png`: PNG sha256 `691ccb71d1b7800fb50d536102c1fce11e10066c922a6b5d50a22d0b933598f0`, the same as with `min3` |
+
+The real run is the ignored test `htmltheme::runtime::tests::real_install`
+(`FORZA_RUNTIME_E2E_DIR=<scratch app data> cargo test --release htmltheme::runtime::tests::real_install -- --ignored --nocapture`;
+with `FORZA_RUNTIME_E2E_URL=http://...` it takes the pinned archive from a local server instead).
+
+### Not done / for the following steps
+
+- **Nothing in the app calls it yet** (I12). `host::find_runtime` still only checks for `libcef.so`,
+  not the marker, so a folder that `status()` calls `Partial` is accepted by the helper start-up. The
+  Theme page should offer *install* on anything but `Ready`, and call `missing_system_libs`.
+- **Windows** (I19): the module compiles there (no free-space check, no strip step) but the pinned
+  archive is the Linux one; a Windows pin and file list are still to be added.
+- `chrome-sandbox` is installed but not made setuid (that needs root; I23 decides).
+- Two app processes installing at once are not guarded.
 
 ## Helper protocol (I4)
 
@@ -1342,5 +1521,6 @@ forza.call(name, p)    send {name, payload} to the app; Promise of the app's rep
 - The first start after a cold disk cache took 3 s once and 0.5 s in QC's cache-dropped test; the
   real feature should show progress and not block the overlay on it.
 - **Open decisions and checks for the real feature**, described above: the sandbox
-  (`no_sandbox`), the system-library check before the helper starts, stripping `libcef.so` on the
-  user's machine, and `FORZA_WEB_FLAGS=disable-gpu` as a default.
+  (`no_sandbox`), the system-library check before the helper starts (built in I10 as
+  `runtime::missing_system_libs`, not yet called), and `FORZA_WEB_FLAGS=disable-gpu` as a default.
+  The runtime download and stripping `libcef.so` on the user's machine are built (I10).
