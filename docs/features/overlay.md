@@ -1026,7 +1026,9 @@ focus thread ── OverlayCmd::SetOutput(name) over a calloop channel ──►
 
 - **One frame per packet** (~60 Hz), woken by the listener's ping; no redraw-rate setting.
   Each frame registers a frame callback before the swap, and a new frame waits for it
-  (swap interval 0).
+  (swap interval 0). A render that ends without a swap (the web test's torn upload,
+  `docs/features/themes.md`) requests no callback and leaves the layer dirty, so the next
+  wake-up retries.
 - **Frame-callback watchdog:** if a committed frame's callback has not arrived after 1.5 s the
   overlay logs it once (`overlay: no wl_surface.frame callback ...`) and stops waiting for
   callbacks (`Overlay::callbacks_dead`): frames then go out on pings and the animation timer,
@@ -1119,6 +1121,13 @@ the frame-callback watchdog. Extra switches for bug reports (env vars, no UI):
   `FORZA_OVERLAY_OUTPUT` (default: first output); `=2` also wakes it at ~60 Hz with a frame
   counter, to check game frametimes under a redrawing overlay. While set, the app doesn't
   start the real HUD (the dev hook wins, so two overlays never fight).
+- `FORZA_OVERLAY_WEBTEST=1` (with `FORZA_OVERLAY_OUTPUT`) draws the Chromium helper's frames
+  (`forza-web`, see [`themes.md`](themes.md)) instead of the HUD; layer-shell backend only; see
+  that page for the `FORZA_WEB_*` variables. Like `FORZA_OVERLAY_TEST` it owns the overlay, and
+  `dev_test_requested()` is true on every Linux backend, so on the X11 backend (forced, or the
+  automatic fallback) the switch starts no helper and shows the static test pattern instead
+  (read from the code, not run). Each helper keeps its Chromium profile in
+  `<app data>/web-profile/<app pid>-<n>`, removed when it ends.
 - **X11 smoke test:** `cargo test x11_backend_smoke -- --ignored --nocapture` opens the X11
   backend on `$DISPLAY` for ~1 s with the test pattern and checks, from a second connection,
   that the window is override-redirect, viewable, depth 32 with an empty input shape, and

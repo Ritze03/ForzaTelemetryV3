@@ -113,8 +113,17 @@ impl Shm {
         }
         let slot = (self.u32_at(O_LATEST).load(Ordering::Relaxed) as usize + 1) & 1;
         let off = Self::slot_off(slot);
+        // Seqlock writer (single writer, so `seq` is only ever modified here):
+        //  1. odd store (Relaxed), then `fence(Release)`: no data store below can become visible
+        //     before the odd value. A Release *store* would not do it (it only orders what comes
+        //     before it), and on a weakly ordered CPU the pixels could otherwise reach the reader
+        //     while it still sees the old even `seq`.
+        //  2. the data stores (Relaxed / memcpy).
+        //  3. even store with `Release`: every data store above is visible before the even value.
         let seq = self.u32_at(off + S_SEQ);
-        seq.fetch_add(1, Ordering::AcqRel); // odd: writing
+        let seq0 = seq.load(Ordering::Relaxed);
+        seq.store(seq0.wrapping_add(1), Ordering::Relaxed); // odd: writing
+        std::sync::atomic::fence(Ordering::Release);
         // SAFETY: the slot has room for `len` bytes (checked above); readers only read it
         // under the seqlock and drop the result if `seq` moved.
         unsafe { std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.base.add(off + SLOT_META), len) };
@@ -125,7 +134,7 @@ impl Shm {
         self.u64_at(off + S_FRAME).store(frame, Ordering::Relaxed);
         self.u64_at(off + S_PAINT_NS).store(paint_ns, Ordering::Relaxed);
         self.u64_at(off + S_COPIED_NS).store(copied, Ordering::Relaxed);
-        seq.fetch_add(1, Ordering::Release); // even: done
+        seq.store(seq0.wrapping_add(2), Ordering::Release); // even: done (rule 3)
         self.u32_at(O_LATEST).store(slot as u32, Ordering::Release);
         self.u64_at(O_FRAMES).store(frame, Ordering::Release);
         true
@@ -138,6 +147,8 @@ impl Shm {
         }
         let slot = self.u32_at(O_LATEST).load(Ordering::Acquire) as usize & 1;
         let off = Self::slot_off(slot);
+        // Seqlock reader, first read: `Acquire`, so the data loads below cannot be moved before it
+        // and they see everything the writer stored before the even value it matches.
         let seq = self.u32_at(off + S_SEQ).load(Ordering::Acquire);
         if seq & 1 == 1 {
             return None; // the writer is in it (it was `latest` a moment ago): try again next frame
@@ -163,7 +174,37 @@ impl Shm {
 
     /// Reader: the writer did not touch the slot since `latest` returned `m`.
     pub fn still_valid(&self, m: &FrameMeta) -> bool {
+        // Seqlock reader, re-read: `fence(Acquire)` keeps the data loads (the upload) before the
+        // second `seq` load, which can then be Relaxed. If `seq` is unchanged the writer did not
+        // start on this slot in between (it would have stored an odd value first, rule 1).
         std::sync::atomic::fence(Ordering::Acquire);
-        self.u32_at(Self::slot_off(m.slot) + S_SEQ).load(Ordering::Acquire) == m.seq
+        self.u32_at(Self::slot_off(m.slot) + S_SEQ).load(Ordering::Relaxed) == m.seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that took `latest()` and then sees the writer come back to its slot (two more
+    /// frames: the other slot, then this one again) must get `still_valid == false`.
+    #[test]
+    fn torn_read_is_detected() {
+        let mut buf = vec![0u64; FILE_SIZE / 8]; // 8-aligned, zero pages are lazy
+        // SAFETY: `buf` is FILE_SIZE bytes and outlives `shm`.
+        let shm = unsafe { Shm::from_ptr(buf.as_mut_ptr().cast()) };
+        shm.init(1);
+        let px = [7u8; 16];
+        assert!(shm.latest().is_none());
+        assert!(shm.publish(&px, 2, 2, 0));
+        let m = shm.latest().expect("a frame");
+        assert!(shm.still_valid(&m));
+        assert!(shm.publish(&px, 2, 2, 0)); // fills the other slot: m's slot is untouched
+        assert!(shm.still_valid(&m));
+        assert!(shm.publish(&px, 2, 2, 0)); // reuses m's slot: the read of m is torn
+        assert!(!shm.still_valid(&m));
+        let m2 = shm.latest().expect("newest frame");
+        assert_eq!(m2.frame, 3);
+        assert!(shm.still_valid(&m2));
     }
 }

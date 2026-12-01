@@ -465,7 +465,10 @@ impl Overlay {
                     let n = unsafe { libc::read(pipe.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                     if n <= 0 {
                         if let Some(web) = s.web.as_mut() {
-                            eprintln!("overlay: webtest: {}; the last frame stays on screen", web.helper_gone());
+                            eprintln!("overlay: webtest: {}", web.helper_gone());
+                            // One more render: the gone layer clears the surface to transparent.
+                            s.dirty = true;
+                            s.maybe_render();
                         }
                         return Ok(PostAction::Remove);
                     }

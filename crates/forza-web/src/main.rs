@@ -4,6 +4,9 @@
 //! it renders a page with a transparent background and publishes every finished frame
 //! (premultiplied BGRA) into the shared file `PATH` (layout: `proto.rs`), then writes one byte to
 //! its stdout so the app wakes up. The app writes `size W H` / `quit` lines to our stdin.
+//! `--forza-profile=DIR` is this instance's own Chromium profile folder (CEF's `root_cache_path`);
+//! the app creates it per helper and removes it afterwards (see "Profile directory" in
+//! `docs/features/themes.md`).
 //!
 //! The same binary is also CEF's sub-process (`--type=renderer`, `--type=gpu-process`, ...):
 //! on Linux CEF re-executes the browser executable for them, `execute_process` handles that.
@@ -25,6 +28,9 @@ const TEST_PAGE: &str = include_str!("testpage.html");
 struct Opts {
     shm: PathBuf,
     size: (i32, i32),
+    /// This instance's own profile folder. Never shared between two helpers: CEF's singleton lock
+    /// lives in it.
+    profile: PathBuf,
     url: Option<String>,
     /// Folder holding the CEF runtime (`.pak` files, `icudtl.dat`, `locales/`, ...). Default: next
     /// to this executable.
@@ -44,6 +50,7 @@ fn parse_opts() -> Option<Opts> {
     Some(Opts {
         shm,
         size: (w, h),
+        profile: PathBuf::from(arg("forza-profile")?),
         url: arg("forza-url"),
         runtime: arg("forza-runtime").map(PathBuf::from),
         chromium_flags: arg("forza-chromium-flags").map(|s| s.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
@@ -184,16 +191,54 @@ wrap_task! {
     }
 }
 
+wrap_browser_process_handler! {
+    struct WebProcessHandler;
+
+    impl BrowserProcessHandler {
+        /// A second process that finds our profile folder locked would hand its command line to
+        /// us, and Chromium would open a "New Tab" window for it. Handled = do nothing. (Each
+        /// helper has its own profile, so this should never fire: belt and braces.)
+        fn on_already_running_app_relaunch(&self, _command_line: Option<&mut CommandLine>, _current_directory: Option<&CefString>) -> c_int {
+            1
+        }
+    }
+}
+
+/// Switches every helper process gets, before the user's `--forza-chromium-flags`. Why each:
+/// `no-first-run` / `no-default-browser-check`: no first-run page or "make me the default"
+/// prompt; `disable-extensions`: nothing here uses extensions, and with the extension system up
+/// Chromium creates an empty `extensions` folder next to the executable (its external-extensions
+/// path); the rest switch off background work that writes into the profile or uses the network
+/// (none of it is needed to render a local page).
+const FIXED_SWITCHES: &[&str] = &[
+    "disable-extensions",
+    "noerrdialogs",
+    "enable-logging=stderr",
+    "no-first-run",
+    "no-default-browser-check",
+    "disable-background-networking",
+    "disable-component-update",
+    "disable-sync",
+];
+
 wrap_app! {
     struct WebApp {
         flags: Vec<String>,
     }
 
     impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(WebProcessHandler::new())
+        }
+
         fn on_before_command_line_processing(&self, _process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
             let Some(cl) = command_line else { return };
-            cl.append_switch(Some(&"noerrdialogs".into()));
-            cl.append_switch(Some(&"enable-logging=stderr".into()));
+            for f in FIXED_SWITCHES {
+                match f.split_once('=') {
+                    Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
+                    None => cl.append_switch(Some(&(*f).into())),
+                }
+            }
             for f in &self.flags {
                 match f.split_once('=') {
                     Some((k, v)) => cl.append_switch_with_value(Some(&k.into()), Some(&v.into())),
@@ -242,7 +287,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(ret.clamp(0, 255) as u8);
     }
     let Some(opts) = opts else {
-        eprintln!("forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH [--forza-url=URL] [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]");
+        eprintln!("forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-url=URL] [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]");
         return std::process::ExitCode::from(2);
     };
 
@@ -283,12 +328,22 @@ fn main() -> std::process::ExitCode {
     let state = Arc::new(State { shm: Mutex::new(shm), size: Mutex::new(opts.size), notify_fd });
 
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| CefString::from(p.to_string_lossy().as_ref())).unwrap_or_default();
+    if let Err(e) = std::fs::create_dir_all(&opts.profile) {
+        eprintln!("forza-web: can't create the profile folder {}: {e}", opts.profile.display());
+        return std::process::ExitCode::from(3);
+    }
+    let profile = path(&Some(opts.profile.clone()));
     let settings = Settings {
         // Needed for offscreen rendering.
         windowless_rendering_enabled: true as _,
-        // The chrome-sandbox helper needs setuid root or user namespaces; the page is our own
-        // theme, not the open web. (Documented in docs/features/themes.md.)
+        // OPEN DECISION (docs/features/themes.md, "Sandbox"): the Linux sandbox needs user
+        // namespaces or a setuid `chrome-sandbox`; neither is set up yet.
         no_sandbox: true as _,
+        // Both set, to our own folder: without them CEF uses `~/.config/cef_user_data`, shared by
+        // every instance (a second helper then hands its URL to the first, which opens a real
+        // window). `cache_path` = `root_cache_path` puts the default profile in that folder.
+        root_cache_path: profile.clone(),
+        cache_path: profile,
         resources_dir_path: path(&opts.runtime),
         locales_dir_path: path(&opts.runtime.as_ref().map(|r| r.join("locales"))),
         // Transparent until the page paints (alpha must be 0x00 or 0xFF).
@@ -324,5 +379,10 @@ fn main() -> std::process::ExitCode {
     run_message_loop();
     shutdown();
     drop(map);
+    // The folder is ours alone; the app removes it too (and sweeps those of dead apps). Only a
+    // folder inside a `web-profile` directory is deleted, so a stray argument cannot cost files.
+    if opts.profile.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "web-profile") {
+        let _ = std::fs::remove_dir_all(&opts.profile);
+    }
     std::process::ExitCode::SUCCESS
 }

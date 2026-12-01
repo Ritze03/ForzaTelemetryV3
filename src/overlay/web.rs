@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,35 @@ fn find_helper() -> Result<PathBuf, String> {
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| format!("forza-web helper not found next to {} (build it: cargo build --release -p forza-web)", exe.display()))
+}
+
+/// Second part of a profile folder name (`<app pid>-<n>`): one per helper started by this process.
+static PROFILE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Parent of the helpers' profile folders: `<app data folder>/web-profile` (on disk on purpose:
+/// /tmp and /dev/shm are RAM). The app data folder is the one `config::app_data_dir` resolves.
+fn web_profile_root() -> PathBuf {
+    crate::config::app_data_dir().join("web-profile")
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists. EPERM = it exists, but is not ours.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// Remove `web-profile/<pid>-<n>` folders of apps that are gone (a SIGKILLed app cannot clean up
+/// after itself, and the helper's own cleanup only runs on a clean exit). A reused pid keeps its
+/// stale folder until that process ends; that costs disk space only.
+fn remove_stale_profiles() {
+    let Ok(dir) = std::fs::read_dir(web_profile_root()) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.split_once('-')).and_then(|(pid, _)| pid.parse::<i32>().ok());
+        if let Some(pid) = pid.filter(|&p| p > 0 && !pid_alive(p)) {
+            eprintln!("overlay: webtest: removing the profile folder {} of the dead process {pid}", entry.path().display());
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn thread_cpu_ns() -> u64 {
@@ -105,6 +135,13 @@ pub struct WebLayer {
     child: Child,
     stdin: Option<ChildStdin>,
     shm_path: PathBuf,
+    /// This helper's Chromium profile folder, `<app data>/web-profile/<app pid>-<n>`; removed when
+    /// the helper is gone.
+    profile: PathBuf,
+    /// The helper exited: draw nothing (a transparent surface) instead of its last frame.
+    gone: bool,
+    /// The texture holds a torn upload; it must not be drawn until a good frame replaced it.
+    tex_torn: bool,
     _map: memmap2::MmapMut,
     shm: proto::Shm,
     gl: Option<GlParts>,
@@ -141,18 +178,30 @@ impl WebLayer {
             .map(PathBuf::from)
             .unwrap_or_else(|| helper.parent().map(Path::to_path_buf).unwrap_or_default());
         let shm_path = PathBuf::from(format!("/dev/shm/forza-web-{}", std::process::id()));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&shm_path)
-            .map_err(|e| format!("shared memory {}: {e}", shm_path.display()))?;
+        // `create_new` (O_EXCL) + O_NOFOLLOW: the name is predictable and /dev/shm is a
+        // world-writable sticky directory, so never open something somebody else put there. A
+        // leftover of ours (an earlier app with the same pid that was SIGKILLed before the helper
+        // unlinked it) is removed once and the creation retried.
+        let open_new = || {
+            OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&shm_path)
+        };
+        let file = match open_new() {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&shm_path);
+                open_new()
+            }
+            r => r,
+        }
+        .map_err(|e| format!("shared memory {}: {e}", shm_path.display()))?;
+        // This helper's own Chromium profile folder (see `web_profile_root`).
+        let profile = web_profile_root().join(format!("{}-{}", std::process::id(), PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)));
         let cleanup = |e: String| {
             let _ = std::fs::remove_file(&shm_path);
+            let _ = std::fs::remove_dir_all(&profile);
             e
         };
+        remove_stale_profiles();
+        std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("profile folder {}: {e}", profile.display())))?;
         file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("shared memory size: {e}")))?;
         // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
         let mut map = unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }
@@ -163,6 +212,7 @@ impl WebLayer {
         let mut cmd = Command::new(&helper);
         cmd.arg(format!("--forza-shm={}", shm_path.display()))
             .arg(format!("--forza-size={}x{}", size[0], size[1]))
+            .arg(format!("--forza-profile={}", profile.display()))
             .arg(format!("--forza-runtime={}", runtime.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -182,11 +232,22 @@ impl WebLayer {
         let mut child = cmd.spawn().map_err(|e| cleanup(format!("starting {}: {e}", helper.display())))?;
         let stdout = child.stdout.take().ok_or_else(|| cleanup("no helper stdout".into()))?;
         let stdin = child.stdin.take();
-        eprintln!("overlay: webtest: helper {} (pid {}) started for {}x{}, runtime {}", helper.display(), child.id(), size[0], size[1], runtime.display());
+        eprintln!(
+            "overlay: webtest: helper {} (pid {}) started for {}x{}, runtime {}, profile {}",
+            helper.display(),
+            child.id(),
+            size[0],
+            size[1],
+            runtime.display(),
+            profile.display()
+        );
         let layer = Self {
             child,
             stdin,
             shm_path,
+            profile,
+            gone: false,
+            tex_torn: false,
             _map: map,
             shm,
             gl: None,
@@ -224,20 +285,56 @@ impl WebLayer {
         }
     }
 
-    /// The helper exited by itself (crash or quit): its pipe hit EOF.
+    /// The helper's pipe hit EOF (crash or quit): reap it, log what happened. EOF comes a moment
+    /// before the exit status is available, so wait for it (at most 0.5 s: the overlay thread must
+    /// not stall); a helper that closed the pipe but lives on is killed. From now on [`Self::draw`]
+    /// clears the surface instead of showing the last frame.
     pub fn helper_gone(&mut self) -> String {
         // A helper that died before mapping the file (missing runtime) never unlinked it.
         let _ = std::fs::remove_file(&self.shm_path);
-        let status = self.child.try_wait().ok().flatten().map_or("still running".to_string(), |s| s.to_string());
-        format!("helper pipe closed ({status})")
+        self.gone = true;
+        drop(self.stdin.take());
+        let end = Instant::now() + Duration::from_millis(500);
+        let mut status = self.child.try_wait();
+        while matches!(status, Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            status = self.child.try_wait();
+        }
+        let status = match status {
+            Ok(Some(s)) => s.to_string(),
+            _ => {
+                let _ = self.child.kill();
+                match self.child.wait() {
+                    Ok(s) => format!("still running 0.5 s after its pipe closed, killed: {s}"),
+                    Err(e) => format!("could not reap it: {e}"),
+                }
+            }
+        };
+        let _ = std::fs::remove_dir_all(&self.profile);
+        let shown = if self.last_frame == 0 { "no frame was ever shown, the surface stays empty" } else { "the surface is cleared (transparent) from now on" };
+        format!("helper pipe closed ({status}); {shown}")
     }
 
     /// Upload the newest helper frame (if there is one) and draw it over the whole surface.
     /// Needs the context current with the window surface bound. Returns false while no frame
-    /// has arrived yet (nothing was drawn).
+    /// has arrived yet, or the upload was torn (nothing was drawn: the caller must neither swap
+    /// nor request a frame callback, and keeps the layer dirty so the next wake-up retries).
+    /// Once the helper is gone the surface is cleared to transparent instead.
+    /// After a `true`, GL state is left as `GlParts::draw` documents.
     pub fn draw(&mut self, gl: &Arc<glow::Context>, size: [u32; 2]) -> bool {
         let draw0 = proto::now_ns();
-        let meta = self.shm.latest();
+        if self.gone {
+            // SAFETY: the context is current.
+            unsafe {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                gl.viewport(0, 0, size[0] as i32, size[1] as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.pending = None;
+            return true;
+        }
         if self.gl.is_none() {
             match GlParts::new(gl) {
                 Ok(parts) => self.gl = Some(parts),
@@ -249,43 +346,48 @@ impl WebLayer {
         }
         let Some(parts) = self.gl.as_mut() else { return false };
         let mut fresh = None;
-        if let Some(m) = meta.filter(|m| m.frame != self.last_frame) {
-            if [m.w, m.h] == size {
-                parts.ensure_tex(gl, size);
-                // SAFETY: the context is current; the slice is exactly w*h*4 bytes of the mapped slot.
-                unsafe {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(parts.tex));
-                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                    gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        m.w as i32,
-                        m.h as i32,
-                        glow::RGBA, // BGRA bytes, swizzled in the shader (no BGRA extension needed)
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(self.shm.pixels(&m))),
-                    );
-                    if self.finish {
-                        gl.finish();
-                    }
-                }
-                if self.shm.still_valid(&m) {
-                    if m.frame > self.last_frame + 1 && self.last_frame != 0 {
-                        self.stats.skipped += m.frame - self.last_frame - 1;
-                    }
-                    self.last_frame = m.frame;
-                    fresh = Some(m);
-                } else {
-                    self.stats.torn += 1;
+        // Two attempts: a torn read (the helper reused the slot during the upload) means it has
+        // published a newer frame meanwhile, so one immediate retry usually gets a good one.
+        for _attempt in 0..2 {
+            let Some(m) = self.shm.latest().filter(|m| m.frame != self.last_frame) else { break };
+            if [m.w, m.h] != size {
+                break; // the helper is still rendering at the old size; keep drawing the old texture
+            }
+            parts.ensure_tex(gl, size);
+            // SAFETY: the context is current; the slice is exactly w*h*4 bytes of the mapped slot.
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(parts.tex));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    m.w as i32,
+                    m.h as i32,
+                    glow::RGBA, // BGRA bytes, swizzled in the shader (no BGRA extension needed)
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(self.shm.pixels(&m))),
+                );
+                if self.finish {
+                    gl.finish();
                 }
             }
-            // else: the helper is still rendering at the old size; keep drawing the old texture.
+            if self.shm.still_valid(&m) {
+                if m.frame > self.last_frame + 1 && self.last_frame != 0 {
+                    self.stats.skipped += m.frame - self.last_frame - 1;
+                }
+                self.last_frame = m.frame;
+                self.tex_torn = false;
+                fresh = Some(m);
+                break;
+            }
+            self.stats.torn += 1;
+            self.tex_torn = true; // the texture now holds a mix of two frames
         }
         let uploaded = proto::now_ns();
-        if parts.tex_size == [0, 0] {
-            return false;
+        if parts.tex_size == [0, 0] || self.tex_torn {
+            return false; // nothing (good) to show yet; `dirty` stays set in the caller
         }
         parts.draw(gl, size);
         if self.finish {
@@ -336,7 +438,8 @@ impl WebLayer {
 
 impl Drop for WebLayer {
     /// Stop the helper: closing its stdin is the "quit" (it also does that when the app dies);
-    /// a helper that does not exit within 3 s is killed. Then the shared file goes.
+    /// a helper that does not exit within 3 s is killed. Then the shared file and the profile
+    /// folder go.
     fn drop(&mut self) {
         self.stats.report(true);
         drop(self.stdin.take());
@@ -353,6 +456,8 @@ impl Drop for WebLayer {
             let _ = self.child.wait();
         }
         let _ = std::fs::remove_file(&self.shm_path);
+        // The helper removes its profile folder itself on a clean exit; a killed one cannot.
+        let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
@@ -404,6 +509,11 @@ impl GlParts {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            // The sampler is texture unit 0 for good: set once (a program keeps its uniforms), not
+            // looked up and set on every frame.
+            gl.use_program(Some(program));
+            gl.uniform_1_i32(gl.get_uniform_location(program, "tex").as_ref(), 0);
+            gl.use_program(None);
             Ok(Self { program, vao, tex, tex_size: [0, 0] })
         }
     }
@@ -431,6 +541,14 @@ impl GlParts {
         self.tex_size = size;
     }
 
+    /// Draw the texture over the whole surface.
+    ///
+    /// **State left changed** (not restored, on purpose: the egui painter sets its own before it
+    /// draws, and a restore would need a state query per frame): BLEND is enabled with
+    /// `ONE, ONE_MINUS_SRC_ALPHA`, the viewport is `0,0,w,h`, the clear colour is transparent
+    /// black, SCISSOR_TEST / DEPTH_TEST / CULL_FACE are disabled, texture unit 0 has our texture
+    /// bound. A caller that draws something else in the same frame (the later phases layer egui's
+    /// minimap over or under this quad) must set what it needs first.
     fn draw(&self, gl: &glow::Context, [w, h]: [u32; 2]) {
         // SAFETY: the context is current; every state the quad depends on is set here, so
         // whatever the HUD painter left behind does not matter.
@@ -449,7 +567,6 @@ impl GlParts {
             gl.use_program(Some(self.program));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
-            gl.uniform_1_i32(gl.get_uniform_location(self.program, "tex").as_ref(), 0);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_vertex_array(None);
