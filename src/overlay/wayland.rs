@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use std::os::fd::AsRawFd;
+
 use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::ping::PingSource;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::{registry_queue_init, GlobalList};
 use smithay_client_toolkit::reexports::client::protocol::{wl_output::{self, WlOutput}, wl_surface::WlSurface};
@@ -26,9 +29,10 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
 
 use super::gl::{Gl, WinSurface};
-use super::render::Renderer;
 use super::pacing::next_wake;
+use super::render::Renderer;
 use super::snapshot::{HudSnapshot, SnapshotSlot};
+use super::web::WebLayer;
 use super::{capability, DisabledReason, OverlayCmd, OverlayOptions};
 
 /// Layer namespace, for compositor rules (e.g. Hyprland `no_anim`).
@@ -104,13 +108,23 @@ pub(super) struct Overlay {
     frame_watchdog: Option<RegistrationToken>,
     /// A "target output not found" line was logged and nothing has changed since.
     warned_no_output: bool,
+    /// Web test (`FORZA_OVERLAY_WEBTEST`, spike #261): the helper's frames are drawn instead of
+    /// the HUD. `web_wanted` is set from the env var, `web` once the helper runs.
+    web_wanted: bool,
+    web: Option<WebLayer>,
 }
 
 impl Drop for Overlay {
     /// Runs on every path (shutdown, init error, panic): detach and drop the window surface
-    /// so the remaining fields drop with the context current surfaceless.
+    /// so the remaining fields drop with the context current surfaceless. The web layer's
+    /// texture is freed here too (context current, before the painter goes), then its drop
+    /// stops the helper.
     fn drop(&mut self) {
         self.destroy_surface();
+        if let (Some(web), Some(gl)) = (self.web.as_mut(), &self.gl) {
+            web.free_gl(&gl.glow);
+        }
+        self.web = None;
     }
 }
 
@@ -210,6 +224,8 @@ fn init(
         debug: env_flag("FORZA_OVERLAY_DEBUG"),
         frame_watchdog: None,
         warned_no_output: false,
+        web_wanted: opts.test_pattern && env_flag("FORZA_OVERLAY_WEBTEST"),
+        web: None,
     };
     // One roundtrip so output names are known before the first Show.
     queue.roundtrip(&mut state).map_err(|e| err(&e))?;
@@ -372,17 +388,30 @@ impl Overlay {
         let (debug, nth) = (self.debug, live.frames);
         let result = gl.make_current(egl).map(|()| {
             let wl = live.layer.wl_surface();
+            // Web test: the helper's frame instead of the HUD; `None` = no frame yet, no swap.
+            let drew_web = self.web.as_mut().map(|w| w.draw(&gl.glow, live.size));
+            if drew_web == Some(false) {
+                return None;
+            }
             if ask_callback {
                 wl.frame(&self.qh, wl.clone()); // before the swap, which commits
             }
-            let animating = self.renderer.frame(live.size, self.latest.as_ref(), self.test_pattern);
+            let animating = drew_web.is_none() && self.renderer.frame(live.size, self.latest.as_ref(), self.test_pattern);
             if debug && (nth < 3 || nth % 300 == 0) {
                 eprintln!("overlay: frame {nth}: {}", self.renderer.alpha_stats(live.size));
             }
-            animating
+            Some(animating)
         });
-        match result.and_then(|animating| gl.swap(egl).map(|()| animating)) {
-            Ok(animating) => {
+        let swapped = result.and_then(|a| match a {
+            Some(animating) => gl.swap(egl).map(|()| Some(animating)),
+            None => Ok(None),
+        });
+        match swapped {
+            Ok(None) => {}
+            Ok(Some(animating)) => {
+                if let Some(web) = self.web.as_mut() {
+                    web.presented();
+                }
                 self.frame_pending = true;
                 self.dirty = false;
                 self.egl_failures = 0;
@@ -411,6 +440,51 @@ impl Overlay {
                 self.arm_anim_timer(wake);
             }
             Err(e) => self.egl_failed(&e),
+        }
+    }
+
+    /// Web test: start the helper at the first configure (the surface size is only known now),
+    /// tell it about later size changes.
+    fn web_follow_size(&mut self, size: [u32; 2], first: bool) {
+        if !self.web_wanted {
+            return;
+        }
+        if let Some(web) = self.web.as_mut() {
+            web.resize(size);
+            return;
+        }
+        if !first {
+            return;
+        }
+        match WebLayer::spawn(size) {
+            Ok((layer, pipe)) => {
+                let source = Generic::new(pipe, Interest::READ, Mode::Level);
+                let added = self.handle.insert_source(source, |_, pipe, s: &mut Overlay| {
+                    let mut buf = [0u8; 256];
+                    // SAFETY: one read into a valid buffer; level-triggered, so it cannot block.
+                    let n = unsafe { libc::read(pipe.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        if let Some(web) = s.web.as_mut() {
+                            eprintln!("overlay: webtest: {}; the last frame stays on screen", web.helper_gone());
+                        }
+                        return Ok(PostAction::Remove);
+                    }
+                    if let Some(web) = s.web.as_mut() {
+                        web.on_notify();
+                    }
+                    s.dirty = true;
+                    s.maybe_render();
+                    Ok(PostAction::Continue)
+                });
+                match added {
+                    Ok(_) => self.web = Some(layer),
+                    Err(e) => eprintln!("overlay: webtest: couldn't poll the helper pipe: {}", e.error),
+                }
+            }
+            Err(e) => {
+                eprintln!("overlay: webtest: not started: {e}");
+                self.web_wanted = false;
+            }
         }
     }
 
@@ -538,6 +612,7 @@ impl LayerShellHandler for Overlay {
             return;
         }
         live.size = [w, h];
+        let created = live.egl.is_none();
         match &live.egl {
             Some(egl) => gl.resize(egl, w, h),
             None => match gl.create_surface(layer.wl_surface(), w, h) {
@@ -548,6 +623,7 @@ impl LayerShellHandler for Overlay {
                 Err(e) => return self.egl_failed(&e),
             },
         }
+        self.web_follow_size([w, h], created);
         self.dirty = true;
         self.maybe_render();
     }

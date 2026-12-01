@@ -1,0 +1,12 @@
+[package]
+name = "forza-web"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "Chromium (CEF) offscreen helper for the HTML overlay themes (spike)"
+
+[dependencies]
+cef = { version = "=158.0.0", default-features = false }
+memmap2 = "0.9"
+libc = "0.2"

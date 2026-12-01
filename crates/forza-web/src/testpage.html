@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  .b { position: absolute; }
+  /* Fully opaque, known colour: pixel (300,200) must be exactly #00ff88. */
+  #solid { left: 100px; top: 100px; width: 400px; height: 200px; background: #00ff88; }
+  /* Half transparent green: over a #ff00ff backdrop the right result is about (128,128,128). */
+  #half { left: 600px; top: 100px; width: 400px; height: 200px; background: rgba(0, 255, 0, 0.5); }
+  /* Animated things. */
+  #counter { left: 100px; top: 350px; width: 400px; height: 90px; background: #101820; color: #fff;
+             font: 700 56px/90px monospace; text-align: center; }
+  #track { left: 100px; top: 470px; width: 900px; height: 40px; background: rgba(0, 0, 0, 0.6); }
+  #bar { left: 0; top: 0; width: 60px; height: 40px; background: #ffcc00; }
+</style>
+</head>
+<body>
+<div class="b" id="solid"></div>
+<div class="b" id="half"></div>
+<div class="b" id="counter">0</div>
+<div class="b" id="track"><div class="b" id="bar"></div></div>
+<script>
+  let n = 0;
+  const c = document.getElementById('counter'), bar = document.getElementById('bar');
+  function tick(t) {
+    n++;
+    c.textContent = n;
+    bar.style.transform = 'translateX(' + ((t / 4) % 840) + 'px)';
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>

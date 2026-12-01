@@ -4,6 +4,12 @@ version = "0.7.5"
 edition = "2021"
 rust-version = "1.91"
 
+[workspace]
+members = ["crates/forza-web"]
+# A plain `cargo build` / `cargo test` at the root builds only the app. forza-web needs the
+# Chromium (CEF) distribution at build time, which nobody else should have to download.
+default-members = ["."]
+
 [[bin]]
 name = "forza-telemetry"
 path = "src/main.rs"
@@ -46,6 +52,10 @@ egui_glow = { version = "0.33", default-features = false }
 # Opt-in X11/XWayland overlay backend (src/overlay/x11.rs). Same version and features winit
 # already builds (libxcb loaded at runtime via dl-libxcb), so nothing new is compiled.
 x11rb = { version = "0.13", features = ["allow-unsafe-code", "dl-libxcb", "randr", "shape"] }
+# Web test layer (src/overlay/web.rs, spike #261): the shared-memory frame transport from the
+# forza-web helper. Both already in the tree (sctk, wayland-backend), nothing new is compiled.
+libc = "0.2"
+memmap2 = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 enigo = "0.6"

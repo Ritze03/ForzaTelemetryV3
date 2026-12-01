@@ -27,6 +27,8 @@ mod render;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
+mod web;
+#[cfg(target_os = "linux")]
 mod x11;
 // Pure monitor choice for Windows; compiled on Linux for its unit tests only.
 #[cfg(any(target_os = "windows", test))]
@@ -326,7 +328,14 @@ mod linux {
     /// `FORZA_OVERLAY_TEST` asks for the dev test pattern ([`spawn_dev_test`]), which then
     /// owns the overlay.
     pub fn dev_test_requested() -> bool {
-        matches!(std::env::var("FORZA_OVERLAY_TEST").as_deref(), Ok("1" | "2"))
+        matches!(std::env::var("FORZA_OVERLAY_TEST").as_deref(), Ok("1" | "2")) || web_test_requested()
+    }
+
+    /// `FORZA_OVERLAY_WEBTEST=1`: draw the Chromium helper's frames on the overlay surface
+    /// (spike #261, `docs/features/themes.md`). Wayland backend only; owns the overlay like the
+    /// test pattern does.
+    fn web_test_requested() -> bool {
+        std::env::var("FORZA_OVERLAY_WEBTEST").is_ok_and(|v| !v.is_empty() && v != "0")
     }
 
     /// Dev switch (phase A):`FORZA_OVERLAY_TEST=1` shows the static test pattern on the
@@ -339,6 +348,8 @@ mod linux {
         let live = match std::env::var("FORZA_OVERLAY_TEST").as_deref() {
             Ok("1") => false,
             Ok("2") => true,
+            // The web test is woken by the helper's frames, not by a pinger.
+            _ if web_test_requested() => false,
             _ => return None,
         };
         let output = std::env::var("FORZA_OVERLAY_OUTPUT").ok().filter(|s| !s.is_empty());
