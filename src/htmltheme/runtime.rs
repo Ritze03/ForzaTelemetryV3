@@ -308,6 +308,21 @@ impl Source {
     }
 }
 
+impl Source {
+    /// The pinned source, except that with `dev == Some("1")` and a `url` the archive comes from
+    /// that URL over plain `http` (a local server, to try the Theme page's download without 340 MB
+    /// of traffic). Checksum, size and file list stay the pinned ones, so a wrong archive is still
+    /// refused. Without the dev flag the URL is ignored.
+    fn with_dev_override(dev: Option<&str>, url: Option<&str>) -> Source {
+        let mut src = Source::pinned();
+        if let (Some("1"), Some(url)) = (dev, url.filter(|u| !u.is_empty())) {
+            eprintln!("runtime: FORZA_WEB_RUNTIME_DEV is set, downloading the runtime from {url} instead of the official server (checksum still checked)");
+            (src.url, src.allow_http) = (url.to_string(), true);
+        }
+        src
+    }
+}
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Busy;
@@ -332,7 +347,8 @@ pub fn install_in(base: &Path, progress: &dyn Fn(Progress), cancel: &AtomicBool)
         return Err(InstallError::AlreadyRunning);
     }
     let _busy = Busy;
-    install_with(base, &Source::pinned(), progress, cancel)
+    let src = Source::with_dev_override(std::env::var("FORZA_WEB_RUNTIME_DEV").ok().as_deref(), std::env::var("FORZA_WEB_RUNTIME_URL").ok().as_deref());
+    install_with(base, &src, progress, cancel)
 }
 
 /// Removes a folder when dropped (every `?` between creating the staging folder and the swap).
@@ -1233,6 +1249,20 @@ mod tests {
         src.downloaders = vec![Downloader::Wget];
         install_with(&t.base(), &src, &|_| {}, &no_cancel()).unwrap();
         assert_eq!(status_for(&t.base(), "9.9.9"), Status::Ready { version: "9.9.9".into() });
+    }
+
+    #[test]
+    fn the_url_override_needs_the_dev_flag() {
+        let url = Some("http://127.0.0.1:1/x.tar.bz2");
+        for dev in [None, Some(""), Some("0"), Some("yes")] {
+            let s = Source::with_dev_override(dev, url);
+            assert_eq!(s.url, ARCHIVE_URL, "dev flag {dev:?} must not change the URL");
+            assert!(!s.allow_http);
+        }
+        let s = Source::with_dev_override(Some("1"), url);
+        assert_eq!((s.url.as_str(), s.allow_http), ("http://127.0.0.1:1/x.tar.bz2", true));
+        assert_eq!((s.sha256.as_str(), s.size), (ARCHIVE_SHA256, ARCHIVE_SIZE)); // still the pinned checksum
+        assert_eq!(Source::with_dev_override(Some("1"), None).url, ARCHIVE_URL);
     }
 
     #[test]

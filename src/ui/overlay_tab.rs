@@ -1,7 +1,8 @@
 //! Overlay tab: the settings page for the in-game HUD overlay (D24–D28, the tab mockup).
 //!
 //! A module selector (`theme::segmented`, the Co-Op tab's control) at the top picks which
-//! module's cards the page shows: General, Minimap, Drive cluster, Race / Drift, Notifications.
+//! module's cards the page shows: General, Minimap, Drive cluster, Race / Drift, Notifications,
+//! Theme (`theme_page`: the HTML renderer, themes, runtime, test mode).
 //! The selection is `config.overlay_page` (remembered, never exported). The Minimap page is the
 //! module's *frame* only (shape, size, outline, background; D75); the map layers and view options
 //! live on the Map tab (the Minimap and Dashboard map pages moved there in D67, `map_tab`).
@@ -40,6 +41,11 @@ pub fn show(ui: &mut Ui, app: &mut ForzaApp) {
         OverlayPage::Cluster => cards_page(ui, app, &[&[cluster], &[], &[]], &[&[cluster], &[]]),
         OverlayPage::Race => cards_page(ui, app, &[&[race], &[drift], &[]], &[&[race], &[drift]]),
         OverlayPage::Notifications => cards_page(ui, app, &[&[notifications], &[], &[]], &[&[notifications], &[]]),
+        OverlayPage::Theme => {
+            app.theme_page.on_open(ui.ctx());
+            let env = crate::ui::theme_page::Env { theme_state: app.theme_state() };
+            app.theme_page.show(ui, &mut app.config, &env);
+        }
     });
 }
 
@@ -53,6 +59,7 @@ fn page_selector(ui: &mut Ui, page: &mut OverlayPage) -> bool {
         (OverlayPage::Cluster, tr("Drive cluster")),
         (OverlayPage::Race, tr("Race / Drift")),
         (OverlayPage::Notifications, tr("Notifications")),
+        (OverlayPage::Theme, tr("Theme")),
     ];
     page_selector_with(ui, page, &opts)
 }

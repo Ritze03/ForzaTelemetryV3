@@ -13,5 +13,6 @@ pub mod onboarding;
 pub mod overlay_tab;
 pub mod power_curve;
 pub mod settings;
+pub mod theme_page;
 #[cfg(test)]
 pub mod test_render;

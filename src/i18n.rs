@@ -1465,6 +1465,92 @@ fn de(s: &str) -> Option<&'static str> {
             => "Zeichnet die Navigationsroute und den Zielpunkt auf dieser Karte. Während eines Rennens ist sie ausgeblendet.",
         "1× is a little wider than a highway." => "1× ist etwas breiter als eine Autobahn.",
 
+        // ── Overlay tab: Theme page (HTML renderer, themes, runtime, test mode) ──
+        "Theme" => "Theme",
+        "Renderer" => "Renderer",
+        "Internal" => "Intern",
+        "HTML Renderer" => "HTML-Renderer",
+        "Chromium runtime" => "Chromium-Laufzeit",
+        "Test mode" => "Testmodus",
+        "Scenario" => "Szenario",
+        "Free roam" => "Freie Fahrt",
+        "Pause" => "Pause",
+        "Downloading the runtime" => "Laufzeit wird heruntergeladen",
+        "Checking the download" => "Download wird geprüft",
+        "Unpacking" => "Wird entpackt",
+        "Making it smaller" => "Wird verkleinert",
+        "Finishing" => "Wird abgeschlossen",
+        "The download was cancelled." => "Der Download wurde abgebrochen.",
+        "Neither curl nor wget was found, so the runtime can't be downloaded. Install curl and try again."
+            => "Weder curl noch wget wurde gefunden, deshalb kann die Laufzeit nicht heruntergeladen werden. Installiere curl und versuche es erneut.",
+        "The download failed:" => "Der Download ist fehlgeschlagen:",
+        "Not enough free disk space for the runtime: about {needed} MB are needed while installing, {free} MB are free."
+            => "Nicht genug freier Speicherplatz für die Laufzeit: Während der Installation werden etwa {needed} MB gebraucht, {free} MB sind frei.",
+        "The disk is full: the runtime needs about {needed} MB while installing."
+            => "Der Datenträger ist voll: Die Laufzeit braucht während der Installation etwa {needed} MB.",
+        "The downloaded file is not the expected one (its checksum does not match), so it was deleted and nothing was installed. Try again."
+            => "Die heruntergeladene Datei ist nicht die erwartete (die Prüfsumme stimmt nicht), deshalb wurde sie gelöscht und nichts installiert. Versuche es erneut.",
+        "The downloaded archive could not be unpacked:" => "Das heruntergeladene Archiv konnte nicht entpackt werden:",
+        "The installation failed:" => "Die Installation ist fehlgeschlagen:",
+        "The runtime is already being installed." => "Die Laufzeit wird bereits installiert.",
+        "Test mode ended with an error. Run the app from a terminal to see why."
+            => "Der Testmodus wurde mit einem Fehler beendet. Starte die App in einem Terminal, um den Grund zu sehen.",
+        "by" => "von",
+        "Test mode could not be started:" => "Der Testmodus konnte nicht gestartet werden:",
+        "HTML themes are not available on this system yet." => "HTML-Themes sind auf diesem System noch nicht verfügbar.",
+        "The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."
+            => "Die HUD-Seiten (Fahranzeige, Rennen / Drift, Benachrichtigungen) gehören zum internen Renderer.",
+        "The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."
+            => "Das eingebaute HUD wird gezeichnet. Wähle den HTML-Renderer, um das HUD mit einem Theme zu zeichnen.",
+        "Downloading the runtime. The built-in HUD is shown meanwhile."
+            => "Die Laufzeit wird heruntergeladen. Solange wird das eingebaute HUD gezeigt.",
+        "The Chromium runtime is not installed. The built-in HUD is shown instead."
+            => "Die Chromium-Laufzeit ist nicht installiert. Stattdessen wird das eingebaute HUD gezeigt.",
+        "The overlay is off. Turn it on on the General page." => "Das Overlay ist aus. Schalte es auf der Seite Allgemein ein.",
+        "The theme is running." => "Das Theme läuft.",
+        "The theme can't be used:" => "Das Theme kann nicht verwendet werden:",
+        "The built-in HUD is shown instead." => "Stattdessen wird das eingebaute HUD gezeigt.",
+        "The theme is starting…" => "Das Theme startet…",
+        "not installed" => "nicht installiert",
+        "This theme can't be used:" => "Dieses Theme kann nicht verwendet werden:",
+        "The example theme could not be installed:" => "Das Beispiel-Theme konnte nicht installiert werden:",
+        "Allow network access" => "Netzwerkzugriff erlauben",
+        "While this is off, the theme can only load its own files. When it is on, the theme can contact the internet and sees your game data, including co-op player names."
+            => "Solange das aus ist, kann das Theme nur seine eigenen Dateien laden. Wenn es an ist, kann das Theme das Internet erreichen und sieht deine Spieldaten, auch die Namen der Koop-Spieler.",
+        "Open themes folder" => "Theme-Ordner öffnen",
+        "Refresh" => "Aktualisieren",
+        "Look for installed themes again." => "Sucht erneut nach installierten Themes.",
+        "To install a theme, copy its folder into the themes folder, or start the app with --install-theme <folder or .zip>."
+            => "Um ein Theme zu installieren, kopiere seinen Ordner in den Theme-Ordner oder starte die App mit --install-theme <Ordner oder .zip>.",
+        "The theme helper (forza-web) was not found:" => "Der Theme-Helfer (forza-web) wurde nicht gefunden:",
+        "It ships next to the app; there is nothing to download for it."
+            => "Er liegt der App bei; dafür gibt es nichts herunterzuladen.",
+        "The runtime comes from the environment variable" => "Die Laufzeit kommt aus der Umgebungsvariable",
+        "The built-in HUD keeps working meanwhile." => "Das eingebaute HUD funktioniert in der Zwischenzeit weiter.",
+        "The Chromium runtime is installed." => "Die Chromium-Laufzeit ist installiert.",
+        "It takes about 1.5 GB because no strip tool was found. Install binutils and reinstall it to save about 1.2 GB."
+            => "Sie belegt etwa 1,5 GB, weil kein strip-Werkzeug gefunden wurde. Installiere binutils und installiere sie neu, um etwa 1,2 GB zu sparen.",
+        "These system libraries are missing:" => "Diese Systembibliotheken fehlen:",
+        "The Chromium runtime is not installed." => "Die Chromium-Laufzeit ist nicht installiert.",
+        "Themes are drawn by Chromium. It is a one-time download of about 340 MB (about 320 MB on disk) into the app's data folder."
+            => "Themes werden von Chromium gezeichnet. Das ist ein einmaliger Download von etwa 340 MB (etwa 320 MB auf dem Datenträger) in den Datenordner der App.",
+        "Retry" => "Erneut versuchen",
+        "Download runtime" => "Laufzeit herunterladen",
+        "Remove runtime" => "Laufzeit entfernen",
+        "Deletes the downloaded runtime. Themes need it again the next time they are switched on."
+            => "Löscht die heruntergeladene Laufzeit. Themes brauchen sie beim nächsten Einschalten erneut.",
+        "Switch to the Internal renderer and stop the test mode first."
+            => "Wechsle zuerst zum internen Renderer und beende den Testmodus.",
+        "Delete the runtime?" => "Laufzeit löschen?",
+        "Remove" => "Entfernen",
+        "Stopping the test mode…" => "Testmodus wird beendet…",
+        "Test mode is running." => "Der Testmodus läuft.",
+        "Stop test mode" => "Testmodus beenden",
+        "Start test mode" => "Testmodus starten",
+        "Needs an installed theme and the Chromium runtime." => "Braucht ein installiertes Theme und die Chromium-Laufzeit.",
+        "Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."
+            => "Zeigt das gewählte Theme mit erfundenen Spieldaten, ohne das Spiel, in einem zweiten Fenster. Es wird nichts gespeichert.",
+
         _ => return None,
     })
 }

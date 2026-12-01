@@ -947,6 +947,8 @@ pub enum OverlayPage {
     Cluster,
     Race,
     Notifications,
+    /// The renderer, theme and test mode page (plan step I12).
+    Theme,
 }
 
 /// The module selector of the Map tab's settings mode (D67): which map's settings the page

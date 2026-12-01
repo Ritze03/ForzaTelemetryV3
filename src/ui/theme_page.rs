@@ -1,0 +1,667 @@
+//! The Overlay tab's **Theme** page (plan step I12, D9, D10, D14-D16): the renderer selector
+//! (Internal / HTML Renderer), the theme picker with its network switch, the runtime download
+//! and the test mode switch. Design, flows and the *why*: `docs/features/overlay.md`, "The Theme
+//! page"; the pieces it drives: `docs/features/themes.md`.
+//!
+//! `ThemePage` is UI state only (no config): a cached theme list, the runtime install running on
+//! its own thread, and the test-mode child process. Everything it edits is `overlay.renderer`,
+//! `overlay.theme` and `theme_network`; the running overlay follows those like any other setting
+//! (`overlay::web::WebHub::sync`).
+
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{RichText, Ui};
+
+use crate::config::{AppConfig, OverlayRenderer};
+use crate::htmltheme::fake::Scenario;
+use crate::htmltheme::runtime::{self, InstallError, Phase, Progress, Status};
+use crate::htmltheme::{host, ThemeState};
+use crate::i18n::tr;
+use crate::theme;
+use crate::ui::overlay_tab::{control_row, status_line, THREE_COLS_MIN_W};
+
+/// How often the runtime state on disk is looked at again (the app calls [`ThemePage::tick`]
+/// every frame; this keeps it to a few stat calls per two seconds).
+const RECHECK: Duration = Duration::from_secs(2);
+/// A test-mode child that ignored SIGTERM this long is killed.
+const STOP_GRACE: Duration = Duration::from_secs(4);
+
+/// One row of the theme picker.
+struct Row {
+    id: String,
+    name: String,
+    /// "1.0.0 · by Author", or empty.
+    detail: String,
+    /// Why the theme can't be chosen (its `theme.json` is invalid).
+    error: Option<String>,
+}
+
+/// How an install ended (kept to be shown under the status).
+enum Outcome {
+    Installed { stripped: bool, missing_libs: Vec<String> },
+    Failed(InstallError),
+}
+
+/// The install running on its own thread: the last progress report, the cancel flag, the result.
+struct Install {
+    progress: Arc<Mutex<Progress>>,
+    cancel: Arc<AtomicBool>,
+    done: Arc<Mutex<Option<Outcome>>>,
+}
+
+struct TestRun {
+    child: Child,
+    /// SIGTERM sent at this time (the child ends itself; killed after [`STOP_GRACE`]).
+    stopping: Option<Instant>,
+}
+
+/// What the page reads from the app besides the config.
+pub struct Env {
+    pub theme_state: ThemeState,
+}
+
+pub struct ThemePage {
+    themes: Vec<Row>,
+    /// Frame number of the last draw, to notice that the page was just opened.
+    last_frame: u64,
+    example_tried: bool,
+    note: Option<String>,
+    runtime: Status,
+    helper: Result<(), String>,
+    checked: Option<Instant>,
+    install: Option<Install>,
+    outcome: Option<Outcome>,
+    confirm_remove: bool,
+    scenario: Scenario,
+    test: Option<TestRun>,
+    test_note: Option<String>,
+}
+
+impl Default for ThemePage {
+    fn default() -> Self {
+        Self {
+            themes: Vec::new(),
+            last_frame: 0,
+            example_tried: false,
+            note: None,
+            runtime: Status::Missing,
+            helper: Ok(()),
+            checked: None,
+            install: None,
+            outcome: None,
+            confirm_remove: false,
+            scenario: Scenario::All,
+            test: None,
+            test_note: None,
+        }
+    }
+}
+
+/// `FORZA_WEB_RUNTIME` points at a runtime folder: it is used as it is, nothing is downloaded.
+fn runtime_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("FORZA_WEB_RUNTIME").filter(|p| !p.is_empty()).map(Into::into)
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.0}", bytes as f64 / 1e6)
+}
+
+fn scenario_label(s: Scenario) -> &'static str {
+    match s {
+        Scenario::All => tr("All"),
+        Scenario::Freeroam => tr("Free roam"),
+        Scenario::Race => tr("Race"),
+        Scenario::Drift => tr("Drift"),
+        Scenario::Pause => tr("Pause"),
+    }
+}
+
+fn phase_label(p: Phase) -> &'static str {
+    match p {
+        Phase::Downloading => tr("Downloading the runtime"),
+        Phase::Verifying => tr("Checking the download"),
+        Phase::Unpacking => tr("Unpacking"),
+        Phase::Stripping => tr("Making it smaller"),
+        Phase::Done => tr("Finishing"),
+    }
+}
+
+/// An install error as the user reads it: the fixed part translated, the variable part inserted.
+fn error_text(e: &InstallError) -> String {
+    match e {
+        InstallError::Cancelled => tr("The download was cancelled.").to_string(),
+        InstallError::NoDownloader => tr("Neither curl nor wget was found, so the runtime can't be downloaded. Install curl and try again.").to_string(),
+        InstallError::Network(m) => format!("{} {m}", tr("The download failed:")),
+        InstallError::DiskFull { needed, free: Some(free) } => tr("Not enough free disk space for the runtime: about {needed} MB are needed while installing, {free} MB are free.")
+            .replace("{needed}", &mb(*needed))
+            .replace("{free}", &mb(*free)),
+        InstallError::DiskFull { needed, free: None } => tr("The disk is full: the runtime needs about {needed} MB while installing.").replace("{needed}", &mb(*needed)),
+        InstallError::ChecksumMismatch { .. } => tr("The downloaded file is not the expected one (its checksum does not match), so it was deleted and nothing was installed. Try again.").to_string(),
+        InstallError::Unpack(m) => format!("{} {m}", tr("The downloaded archive could not be unpacked:")),
+        InstallError::Io { what, error } => format!("{} {what}: {error}", tr("The installation failed:")),
+        InstallError::AlreadyRunning => tr("The runtime is already being installed.").to_string(),
+    }
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(theme::TEXT_DIM)).wrap());
+}
+
+fn hint_col(ui: &mut Ui, text: &str, col: egui::Color32) {
+    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(col)).wrap());
+}
+
+impl ThemePage {
+    // ── The app's side: once per frame, the gate, shutdown ───────────────────────────
+
+    /// Once per frame, whether or not the page is shown: collect a finished install, look at the
+    /// runtime on disk now and then, reap the test-mode child. Cheap.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        let done = self.install.as_ref().and_then(|i| i.done.lock().ok()?.take());
+        if let Some(o) = done {
+            self.install = None;
+            self.outcome = Some(o);
+            self.checked = None;
+        }
+        if self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
+            self.runtime = runtime::status();
+            self.helper = host::find_helper().map(|_| ());
+            self.checked = Some(Instant::now());
+        }
+        if let Some(t) = &mut self.test {
+            match t.child.try_wait() {
+                Ok(None) => {
+                    if t.stopping.is_some_and(|s| s.elapsed() >= STOP_GRACE) {
+                        let _ = t.child.kill();
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(300));
+                }
+                Ok(Some(st)) => {
+                    if !st.success() && t.stopping.is_none() {
+                        self.test_note = Some(tr("Test mode ended with an error. Run the app from a terminal to see why.").to_string());
+                    }
+                    self.test = None;
+                }
+                Err(_) => self.test = None,
+            }
+        }
+    }
+
+    /// May the overlay draw an HTML theme? Only on a runtime that `runtime::status()` calls
+    /// `Ready` (the helper start only checks that `libcef.so` exists, so a half-unpacked folder
+    /// would be picked up), or one the developer named with `FORZA_WEB_RUNTIME`. While an install
+    /// runs the answer is no, so the built-in HUD is drawn, and the moment it is yes the overlay's
+    /// settings change from Internal to Html and the theme starts, no restart needed.
+    pub fn html_allowed(&self) -> bool {
+        self.install.is_none() && (runtime_from_env().is_some() || matches!(self.runtime, Status::Ready { .. }))
+    }
+
+    /// The app is closing: stop the install and the test-mode child.
+    pub fn shutdown(&mut self) {
+        if let Some(i) = &self.install {
+            i.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(mut t) = self.test.take() {
+            terminate(&mut t.child);
+            for _ in 0..30 {
+                if matches!(t.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = t.child.kill();
+            let _ = t.child.wait();
+        }
+    }
+
+    // ── Actions ───────────────────────────────────────────────────────────────────────
+
+    fn refresh(&mut self) {
+        self.themes = crate::htmltheme::list()
+            .into_iter()
+            .map(|t| match t.manifest {
+                Ok(m) => Row {
+                    detail: if m.author.is_empty() { m.version.clone() } else { format!("{} \u{00B7} {} {}", m.version, tr("by"), m.author) },
+                    id: t.folder,
+                    name: m.name,
+                    error: None,
+                },
+                Err(e) => Row { name: t.folder.clone(), id: t.folder, detail: String::new(), error: Some(e.to_string()) },
+            })
+            .collect();
+        self.checked = None;
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context) {
+        if self.install.is_some() {
+            return;
+        }
+        let progress = Arc::new(Mutex::new(Progress { phase: Phase::Downloading, done: 0, total: 0 }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Mutex::new(None));
+        let (p, c, d, ctx2) = (progress.clone(), cancel.clone(), done.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("runtime-install".into()).spawn(move || {
+            let report = |r: Progress| {
+                if let Ok(mut g) = p.lock() {
+                    *g = r;
+                }
+                ctx2.request_repaint();
+            };
+            let outcome = match runtime::install(&report, &c) {
+                // Off the UI thread: `ldd` on the 280 MB library takes a moment.
+                Ok(i) => Outcome::Installed { stripped: i.stripped, missing_libs: runtime::missing_system_libs(&runtime::runtime_dir()) },
+                Err(e) => Outcome::Failed(e),
+            };
+            if let Ok(mut g) = d.lock() {
+                *g = Some(outcome);
+            }
+            ctx2.request_repaint();
+        });
+        match spawned {
+            Ok(_) => {
+                self.outcome = None;
+                self.install = Some(Install { progress, cancel, done });
+            }
+            Err(e) => self.outcome = Some(Outcome::Failed(InstallError::Io { what: "starting the download".into(), error: e })),
+        }
+    }
+
+    fn start_test(&mut self, theme: &str) {
+        self.test_note = None;
+        let spawned = std::env::current_exe().and_then(|exe| {
+            Command::new(exe).arg("--test-overlay").arg(theme).arg("--scenario").arg(self.scenario.name()).stdin(Stdio::null()).spawn()
+        });
+        match spawned {
+            Ok(child) => self.test = Some(TestRun { child, stopping: None }),
+            Err(e) => self.test_note = Some(format!("{} {e}", tr("Test mode could not be started:"))),
+        }
+    }
+
+    fn stop_test(&mut self) {
+        if let Some(t) = &mut self.test {
+            terminate(&mut t.child);
+            t.stopping = Some(Instant::now());
+        }
+    }
+
+    // ── The page ──────────────────────────────────────────────────────────────────────
+
+    /// Call before [`Self::show`] on every frame the page is drawn: when the page was just opened
+    /// (no frame of it was drawn the frame before) the installed themes are listed again, and the
+    /// embedded example is installed if nothing is (so the picker is never empty on a fresh
+    /// install; it is tiny and the user did not have to ask).
+    pub fn on_open(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_frame_nr();
+        if frame > self.last_frame + 1 || self.last_frame == 0 {
+            self.refresh();
+            if self.themes.is_empty() && !self.example_tried {
+                self.example_tried = true;
+                self.note = crate::htmltheme::install_example().err().map(|e| e.to_string());
+                self.refresh();
+            }
+            self.tick(ctx);
+        }
+        self.last_frame = frame;
+    }
+
+    /// The page: three columns from [`THREE_COLS_MIN_W`] up, else two (like the other pages).
+    pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env) {
+        if !cfg!(target_os = "linux") {
+            theme::card(ui, tr("Theme"), |ui| hint(ui, tr("HTML themes are not available on this system yet.")));
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let cols: &[&[fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context)]] = if ui.available_width() >= THREE_COLS_MIN_W {
+            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card], &[Self::test_card]]
+        } else {
+            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card, Self::test_card]]
+        };
+        ui.spacing_mut().item_spacing.x = 8.0;
+        theme::columns(ui, cols.len(), |uis| {
+            for (ui, cards) in uis.iter_mut().zip(cols) {
+                ui.spacing_mut().item_spacing.y = 0.0; // card() owns the 8px inter-card gap
+                for card in *cards {
+                    card(self, ui, cfg, env, &ctx);
+                }
+            }
+        });
+    }
+
+    fn renderer_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, ctx: &egui::Context) {
+        theme::card(ui, tr("Renderer"), |ui| {
+            let opts = [(OverlayRenderer::Internal, tr("Internal")), (OverlayRenderer::Html, tr("HTML Renderer"))];
+            if theme::segmented(ui, &mut cfg.overlay.renderer, &opts) && cfg.overlay.renderer == OverlayRenderer::Html {
+                // D9: the runtime is downloaded the first time a theme is switched on.
+                self.runtime = runtime::status();
+                if runtime_from_env().is_none() && !matches!(self.runtime, Status::Ready { .. }) {
+                    self.start_install(ctx);
+                }
+            }
+            if cfg.overlay.renderer == OverlayRenderer::Html {
+                hint(ui, tr("The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."));
+                let (col, msg) = self.renderer_status(cfg, env);
+                status_line(ui, col, &msg);
+            } else {
+                hint(ui, tr("The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."));
+            }
+        });
+    }
+
+    /// One plain sentence for what the HTML renderer is doing now.
+    fn renderer_status(&self, cfg: &AppConfig, env: &Env) -> (egui::Color32, String) {
+        let ready = self.html_allowed();
+        if self.install.is_some() {
+            (theme::WARN, tr("Downloading the runtime. The built-in HUD is shown meanwhile.").to_string())
+        } else if !ready {
+            (theme::WARN, tr("The Chromium runtime is not installed. The built-in HUD is shown instead.").to_string())
+        } else if !cfg.overlay.enabled {
+            (theme::FAINT, tr("The overlay is off. Turn it on on the General page.").to_string())
+        } else {
+            match &env.theme_state {
+                ThemeState::Running => (theme::GOOD, tr("The theme is running.").to_string()),
+                ThemeState::Fallback(why) => (theme::DANGER, format!("{} {why}. {}", tr("The theme can't be used:"), tr("The built-in HUD is shown instead."))),
+                ThemeState::Starting | ThemeState::Off => (theme::FAINT, tr("The theme is starting…").to_string()),
+            }
+        }
+    }
+
+    fn theme_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {
+        theme::card(ui, tr("Theme"), |ui| {
+            let selected = self.themes.iter().find(|r| r.id == cfg.overlay.theme);
+            let shown = selected.map_or_else(|| format!("{} ({})", cfg.overlay.theme, tr("not installed")), |r| r.name.clone());
+            let detail = selected.map(|r| r.detail.clone()).unwrap_or_default();
+            control_row(ui, tr("Theme"), |ui| {
+                egui::ComboBox::from_id_salt("theme_picker").selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                    for r in &self.themes {
+                        let label = if r.detail.is_empty() { r.name.clone() } else { format!("{}  {}", r.name, r.detail) };
+                        let resp = ui.add_enabled(r.error.is_none(), egui::Button::selectable(cfg.overlay.theme == r.id, label));
+                        match &r.error {
+                            Some(e) => {
+                                resp.on_disabled_hover_text(format!("{} {e}", tr("This theme can't be used:")));
+                            }
+                            None if resp.clicked() => cfg.overlay.theme = r.id.clone(),
+                            None => {}
+                        }
+                    }
+                });
+            });
+            if !detail.is_empty() {
+                hint(ui, &detail);
+            }
+            if let Some(e) = self.themes.iter().find(|r| r.id == cfg.overlay.theme).and_then(|r| r.error.as_ref()) {
+                hint_col(ui, &format!("{} {e}", tr("This theme can't be used:")), theme::DANGER);
+            }
+            if let Some(n) = &self.note {
+                hint_col(ui, &format!("{} {n}", tr("The example theme could not be installed:")), theme::DANGER);
+            }
+
+            // D15: right below the picker, a switch for the selected theme.
+            let mut net = cfg.theme_network.contains(&cfg.overlay.theme);
+            if theme::checkbox_row(ui, &mut net, tr("Allow network access")).changed() {
+                if net {
+                    cfg.theme_network.insert(cfg.overlay.theme.clone());
+                } else {
+                    cfg.theme_network.remove(&cfg.overlay.theme);
+                }
+            }
+            hint(ui, tr("While this is off, the theme can only load its own files. When it is on, the theme can contact the internet and sees your game data, including co-op player names."));
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::secondary_button(tr("Open themes folder"))).clicked() {
+                    crate::ui::map_data::open_folder(&crate::htmltheme::themes_dir());
+                }
+                if ui.add(theme::secondary_button(tr("Refresh"))).on_hover_text(tr("Look for installed themes again.")).clicked() {
+                    self.refresh();
+                }
+            });
+            hint(ui, tr("To install a theme, copy its folder into the themes folder, or start the app with --install-theme <folder or .zip>."));
+        });
+    }
+
+    fn runtime_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, ctx: &egui::Context) {
+        theme::card(ui, tr("Chromium runtime"), |ui| {
+            if let Err(e) = &self.helper {
+                status_line(ui, theme::DANGER, &format!("{} {e}", tr("The theme helper (forza-web) was not found:")));
+                hint(ui, tr("It ships next to the app; there is nothing to download for it."));
+            }
+            if let Some(dir) = runtime_from_env() {
+                hint(ui, &format!("{} FORZA_WEB_RUNTIME ({}).", tr("The runtime comes from the environment variable"), dir.display()));
+                return;
+            }
+            if let Some(i) = &self.install {
+                let p = i.progress.lock().map(|g| *g).unwrap_or(Progress { phase: Phase::Downloading, done: 0, total: 0 });
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label(RichText::new(phase_label(p.phase)).color(theme::TEXT));
+                });
+                let text = match (p.fraction(), p.phase) {
+                    (Some(f), Phase::Downloading) => format!("{:.0} %  ({} / {} MB)", f * 100.0, mb(p.done), mb(p.total)),
+                    (Some(f), _) => format!("{:.0} %", f * 100.0),
+                    (None, _) => String::new(),
+                };
+                let mut bar = egui::ProgressBar::new(p.fraction().unwrap_or(0.0)).text(text).desired_width(ui.available_width());
+                if p.fraction().is_none() {
+                    bar = bar.animate(true);
+                }
+                ui.add(bar);
+                if ui.add(theme::secondary_button(tr("Cancel"))).clicked() {
+                    i.cancel.store(true, Ordering::Relaxed);
+                }
+                hint(ui, tr("The built-in HUD keeps working meanwhile."));
+                return;
+            }
+            let installed = matches!(self.runtime, Status::Ready { .. });
+            if installed {
+                status_line(ui, theme::GOOD, tr("The Chromium runtime is installed."));
+                if let Some(Outcome::Installed { stripped, missing_libs }) = &self.outcome {
+                    if !stripped {
+                        hint_col(ui, tr("It takes about 1.5 GB because no strip tool was found. Install binutils and reinstall it to save about 1.2 GB."), theme::WARN);
+                    }
+                    if !missing_libs.is_empty() {
+                        hint_col(ui, &format!("{} {}", tr("These system libraries are missing:"), missing_libs.join(", ")), theme::WARN);
+                    }
+                }
+                self.remove_row(ui, cfg);
+            } else {
+                match &self.outcome {
+                    Some(Outcome::Failed(InstallError::Cancelled)) => hint(ui, &error_text(&InstallError::Cancelled)),
+                    Some(Outcome::Failed(e)) => status_line(ui, theme::DANGER, &error_text(e)),
+                    _ => status_line(ui, theme::WARN, tr("The Chromium runtime is not installed.")),
+                }
+                hint(ui, tr("Themes are drawn by Chromium. It is a one-time download of about 340 MB (about 320 MB on disk) into the app's data folder."));
+                let retry = matches!(self.outcome, Some(Outcome::Failed(ref e)) if !matches!(e, InstallError::Cancelled));
+                if ui.add(theme::primary_button(if retry { tr("Retry") } else { tr("Download runtime") })).clicked() {
+                    self.start_install(ctx);
+                }
+            }
+        });
+    }
+
+    /// "Remove runtime": only while the renderer is Internal (nothing uses it), asks first.
+    fn remove_row(&mut self, ui: &mut Ui, cfg: &AppConfig) {
+        let free = cfg.overlay.renderer == OverlayRenderer::Internal && self.test.is_none();
+        let resp = ui
+            .add_enabled(free && !self.confirm_remove, theme::secondary_button(tr("Remove runtime")))
+            .on_hover_text(tr("Deletes the downloaded runtime. Themes need it again the next time they are switched on."))
+            .on_disabled_hover_text(tr("Switch to the Internal renderer and stop the test mode first."));
+        if resp.clicked() {
+            self.confirm_remove = true;
+        }
+        if self.confirm_remove {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Delete the runtime?")).size(11.0));
+                if ui.add(theme::danger_button(tr("Remove"))).clicked() {
+                    self.confirm_remove = false;
+                    if let Err(e) = runtime::remove() {
+                        self.outcome = Some(Outcome::Failed(InstallError::Io { what: "removing the runtime".into(), error: e }));
+                    }
+                    self.checked = None;
+                }
+                if ui.add(theme::secondary_button(tr("Cancel"))).clicked() {
+                    self.confirm_remove = false;
+                }
+            });
+        }
+        if !free {
+            self.confirm_remove = false;
+        }
+    }
+
+    fn test_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {
+        theme::card(ui, tr("Test mode"), |ui| {
+            control_row(ui, tr("Scenario"), |ui| {
+                egui::ComboBox::from_id_salt("theme_scenario").selected_text(scenario_label(self.scenario)).width(ui.available_width()).show_ui(ui, |ui| {
+                    for s in Scenario::LIST {
+                        ui.selectable_value(&mut self.scenario, s, scenario_label(s));
+                    }
+                });
+            });
+            let valid = self.themes.iter().any(|r| r.id == cfg.overlay.theme && r.error.is_none());
+            let usable = self.helper.is_ok() && (runtime_from_env().is_some() || matches!(self.runtime, Status::Ready { .. }));
+            if self.test.is_some() {
+                let stopping = self.test.as_ref().is_some_and(|t| t.stopping.is_some());
+                status_line(ui, theme::GOOD, if stopping { tr("Stopping the test mode…") } else { tr("Test mode is running.") });
+                if ui.add_enabled(!stopping, theme::secondary_button(tr("Stop test mode"))).clicked() {
+                    self.stop_test();
+                }
+            } else {
+                let resp = ui
+                    .add_enabled(valid && usable, theme::primary_button(tr("Start test mode")))
+                    .on_disabled_hover_text(tr("Needs an installed theme and the Chromium runtime."));
+                if resp.clicked() {
+                    let id = cfg.overlay.theme.clone();
+                    self.start_test(&id);
+                }
+                if let Some(n) = &self.test_note {
+                    hint_col(ui, n, theme::DANGER);
+                }
+            }
+            hint(ui, tr("Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."));
+        });
+    }
+}
+
+/// Ask a child to end (it cleans up after itself on SIGTERM); elsewhere there is only `kill`.
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: a signal to the pid of our own, still unreaped child.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::i18n::{with_language, Language};
+    use crate::ui::overlay_tab::tests::{check_panes, WIDTHS};
+    use crate::ui::test_render;
+
+    fn rows() -> Vec<Row> {
+        vec![
+            Row { id: "example".into(), name: "Example theme".into(), detail: "1.0.0 \u{00B7} by The Forza Telemetry team".into(), error: None },
+            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some("\"id\" may only contain a-z, 0-9, \"-\" and \"_\" (found 'B')".into()) },
+        ]
+    }
+
+    fn install_running(phase: Phase, done: u64, total: u64) -> Install {
+        Install { progress: Arc::new(Mutex::new(Progress { phase, done, total })), cancel: Arc::new(AtomicBool::new(false)), done: Arc::new(Mutex::new(None)) }
+    }
+
+    /// The page in the states a user meets, as (name, page, config, theme state).
+    fn states() -> Vec<(&'static str, ThemePage, AppConfig, ThemeState)> {
+        let ready = || Status::Ready { version: runtime::CEF_VERSION.into() };
+        let page = |runtime: Status| ThemePage { themes: rows(), last_frame: 1, runtime, checked: Some(Instant::now()), ..Default::default() };
+        let html = || {
+            let mut c = AppConfig::default();
+            c.overlay.renderer = OverlayRenderer::Html;
+            c.overlay.enabled = true;
+            c
+        };
+        let mut out = vec![("internal", page(Status::Missing), AppConfig::default(), ThemeState::Off)];
+        // The runtime is missing, the helper too, and the last download failed its checksum.
+        let mut missing = page(Status::Missing);
+        missing.helper = Err("the forza-web helper was not found next to /usr/bin/forza-telemetry".into());
+        missing.outcome = Some(Outcome::Failed(InstallError::ChecksumMismatch { expected: String::new(), got: String::new() }));
+        out.push(("missing", missing, html(), ThemeState::Off));
+        // Downloading, 40 %.
+        let mut dl = page(Status::Partial);
+        dl.install = Some(install_running(Phase::Downloading, 136_000_000, 339_902_305));
+        out.push(("downloading", dl, html(), ThemeState::Off));
+        // Installed without strip and with missing libraries; the theme fell back.
+        let mut done = page(ready());
+        done.outcome = Some(Outcome::Installed { stripped: false, missing_libs: vec!["libnss3.so".into(), "libatk-1.0.so.0".into()] });
+        out.push(("fallback", done, html(), ThemeState::Fallback("the theme's page did not load: net::ERR_FILE_NOT_FOUND".into())));
+        // Running, with a test-mode window open (a stand-in child that only sleeps) and the network on.
+        let mut run = page(ready());
+        run.test = Some(TestRun { child: Command::new("sleep").arg("30").spawn().expect("sleep"), stopping: None });
+        let mut c = html();
+        c.theme_network.insert("example".into());
+        out.push(("running", run, c, ThemeState::Running));
+        out
+    }
+
+    /// Every state, both languages, the four widths: four cards, nothing cut off or overlapping,
+    /// and drawing changes no setting (only a click does).
+    #[test]
+    fn theme_page_stays_inside_its_panes_in_both_languages() {
+        for lang in [Language::English, Language::German] {
+            with_language(lang, || {
+                for w in WIDTHS {
+                    for (name, mut page, mut cfg, state) in states() {
+                        let before = (cfg.overlay.clone(), cfg.theme_network.clone());
+                        let env = Env { theme_state: state };
+                        let ctx = test_render::context();
+                        let (out, textures) = test_render::run(&ctx, w, 1500.0, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            page.show(ui, &mut cfg, &env);
+                        });
+                        test_render::snapshot(&ctx, &out, &textures, w as u32, 1500, &format!("theme_{name}_{lang:?}_{w}"));
+                        assert_eq!(check_panes(&out, w, &format!("theme page {name} {lang:?}")), 4, "{name} {lang:?} at {w} px");
+                        assert_eq!(before, (cfg.overlay.clone(), cfg.theme_network.clone()), "{name} {lang:?} at {w} px: drawing must not change a setting");
+                        if let Some(mut t) = page.test.take() {
+                            let _ = t.child.kill();
+                            let _ = t.child.wait();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// The gate: no HTML theme on a runtime that is not complete, none while it downloads.
+    #[test]
+    fn html_is_allowed_only_on_a_complete_runtime() {
+        if runtime_from_env().is_some() {
+            return; // a developer's runtime overrides the check on purpose
+        }
+        let mut p = ThemePage::default();
+        for s in [Status::Missing, Status::Partial, Status::WrongVersion { found: "1.0.0".into() }] {
+            p.runtime = s;
+            assert!(!p.html_allowed());
+        }
+        p.runtime = Status::Ready { version: runtime::CEF_VERSION.into() };
+        assert!(p.html_allowed());
+        p.install = Some(install_running(Phase::Unpacking, 0, 0));
+        assert!(!p.html_allowed(), "the built-in HUD is drawn while the runtime installs");
+    }
+
+    /// Install errors read in the UI's language with their numbers inserted.
+    #[test]
+    fn error_texts_carry_their_variable_parts() {
+        with_language(Language::German, || {
+            let t = error_text(&InstallError::DiskFull { needed: 1_600_000_000, free: Some(900_000_000) });
+            assert!(t.contains("1600") && t.contains("900") && !t.contains('{'), "{t}");
+            assert!(error_text(&InstallError::Network("curl: (7) refused".into())).ends_with("curl: (7) refused"));
+        });
+        with_language(Language::English, || {
+            assert_eq!(error_text(&InstallError::Cancelled), "The download was cancelled.");
+        });
+    }
+}

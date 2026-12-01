@@ -92,7 +92,7 @@ impl MapData {
 }
 
 /// Fire-and-forget: show `dir` (created if missing) in the system file manager.
-fn open_folder(dir: &std::path::Path) {
+pub(crate) fn open_folder(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     let prog = if cfg!(windows) {
         "explorer"

@@ -890,6 +890,7 @@ Tabs (`config::OverlayPage`):
 | **Drive cluster** | Drive Cluster |
 | **Race / Drift** | Race Block, Drift Counter |
 | **Notifications** | Notifications |
+| **Theme** | Renderer, Theme, Chromium runtime, Test mode (three columns from 1100 px, otherwise two; see "The Theme page") |
 
 - *Why one tab per module:* the grouping follows the HUD modules of the Layout grid (Minimap,
   Drive cluster, Race / Drift), plus Notifications. The Minimap page returned in D75 as the module's
@@ -958,12 +959,91 @@ module's on/off is the frame card's; the card is greyed with the overlay or the 
 - **Rebinding:** the Hide HUD button arms the shared `ForzaApp::capture_rebind` (Esc cancels,
   Backspace clears to "Not set"); see [[hotkeys]].
 
+### The Theme page (`src/ui/theme_page.rs`, plan step I12)
+
+The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`). Four cards:
+**Renderer**, **Theme** (left column), **Chromium runtime**, **Test mode**; at three columns
+(from 1100 px) the last two get a column each, otherwise they stack in the right one. On a system
+without an HTML renderer (not Linux yet) the page is one card saying so. `ThemePage` (a field of
+`ForzaApp`) holds UI state only; what the controls write is `overlay.renderer`, `overlay.theme` and
+`theme_network`, which the running overlay follows like any other setting (no Apply button).
+
+| Control | Writes / does |
+|---|---|
+| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer; the other pages are not touched. |
+| **Status line** (HTML Renderer only) | One sentence from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (starting, running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). |
+| **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the embedded example is installed on first visit of the page (`install_example()`): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
+| **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |
+| **Open themes folder** | `htmltheme::themes_dir()` in the system file manager (`map_data::open_folder`, created if missing). One line says how to install: copy the folder there, or `--install-theme <folder or .zip>`. No file dialog (D14). |
+| **Chromium runtime** card | The runtime and the helper, see below. |
+| **Test mode** card | Scenario drop-down (All, Free roam, Race, Drift, Pause) and **Start test mode** / **Stop test mode**, see below. |
+
+**The runtime download (D9, D23).** Nothing is downloaded until a theme is switched on, so the app
+stays small for people who never use themes (the `cloudflared` pattern). Choosing HTML Renderer with
+a runtime that `runtime::status()` does not call `Ready` (missing, `Partial`, `WrongVersion`)
+starts `runtime::install` on a thread of its own (`runtime-install`); the card shows the phase
+(Downloading the runtime / Checking the download / Unpacking / Making it smaller), a progress bar
+with the percent (and MB while downloading), and **Cancel**. The size is said before it starts:
+about 340 MB download, about 320 MB on disk. The last `Progress` lives in a `Mutex` the UI reads
+each frame; the thread asks for a repaint with each report (at most about ten a second). On success
+the card says the runtime is installed, says so when `Installed.stripped` is false (no `strip` tool:
+the runtime takes about 1.5 GB), and lists `runtime::missing_system_libs` (run on the same thread,
+off the UI thread) as "These system libraries are missing: ...". On failure the error is shown
+(`error_text`: the sentence translated, the variable parts inserted) with **Retry**; a cancel is a
+quiet "The download was cancelled." with the download button again. **Remove runtime** is offered
+only while the renderer is Internal and no test window runs, behind the app's inline confirm
+(question, red Remove, Cancel). With `FORZA_WEB_RUNTIME` set the card says the runtime comes from
+that variable and offers no download; when `host::find_helper` fails it says the helper `forza-web`
+was not found and that it ships next to the app (there is nothing to download for it).
+
+*Why the built-in HUD keeps working, and how a runtime is never half-used:* the helper start only
+checks that `libcef.so` exists, so a `Partial` folder could be picked up. `ForzaApp::update` therefore
+hands the listener (and so the overlay) `renderer = Internal` instead of `Html` for as long as
+`ThemePage::html_allowed()` is false: the runtime is not `Ready` (re-read every 2 s and after an
+install or removal) or an install runs. The UI's own setting is restored right after the push, so
+the page still shows what the user chose. The moment the install ends the overlay's `want` changes
+from Internal to Html, the supervisor starts the helper, and the theme appears **without an app
+restart** (the supervisor never retries a given-up `want`, so a stop and start from `app.rs` was not
+needed). The gate is off in the test mode (`testmode::active()`; its own start checks the helper and
+runtime) and for a runtime named by `FORZA_WEB_RUNTIME`.
+
+**The test mode switch (D16).** Test mode is a process-wide, read-only-config mode chosen at start
+(`--test-overlay`, `testmode::start`), so the running app cannot flip into it. The button therefore
+**starts a second instance** of the app: `current_exe() --test-overlay <theme id> --scenario <name>`,
+tracked as a `Child`. *Why a second process and not a switch inside this one:* the session is a
+`OnceLock` that the config guard, the worker, the UDP start and the overlay read once at startup; a
+second instance leaves the user's real session (UDP port, config, overlay) alone, and it is exactly
+the thing a theme author runs from a terminal. It binds no UDP port and writes no config (read-only
+guard), so it cannot fight the running app. The card shows "Test mode is running." with **Stop test
+mode** (SIGTERM, which the test mode answers by cleaning up; killed after 4 s if it ignores it), the
+child is reaped each frame, a non-zero exit shows one error line, and `ThemePage::shutdown` (from
+`on_exit`) stops it with the app. The button needs an installed valid theme, the helper and a
+`Ready` runtime. It starts the theme by **id**, so the file-change reload of test mode (path themes
+only) does not apply; run `--test-overlay <folder>` for that. The second window is a normal app
+window titled "theme test mode"; the overlay it shows is the second instance's own.
+
+**Layout, tests.** The cards are the usual `theme::card` / `control_row` rows in `theme::columns`
+panes; texts wrap, buttons sit in wrapping rows, the progress bar takes the card width. The test
+`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders five states
+(Internal; runtime and helper missing after a failed checksum; downloading; installed with a
+fallback, no `strip` and missing libraries; running with a test window and network on) at 700, 1000,
+1100 and 1235 px in English and German and checks that every text fits its pane, no card overlaps
+another and drawing changes no setting; with `FORZA_UI_SNAPSHOT_DIR=<dir>` it writes the pictures.
+`html_is_allowed_only_on_a_complete_runtime` covers the gate.
+
+**Dev override for the download:** `FORZA_WEB_RUNTIME_DEV=1` together with
+`FORZA_WEB_RUNTIME_URL=http://127.0.0.1:PORT/<archive>.tar.bz2` makes `runtime::install` fetch from
+that URL (plain `http`) instead of the official server and print one stderr line saying so; the
+pinned checksum, size and file list stay in force, so a wrong archive is refused as usual. Without
+the DEV flag the URL is ignored (`the_url_override_needs_the_dev_flag`). It exists so the Theme
+page can be tried against a local server (`python3 -m http.server`) without 340 MB of traffic.
+
 Overlay settings travel with profiles/presets as one `overlay` key (KeyGroup **Overlay → HUD
 Overlay**, appended last so existing group indices don't shift). The Hide HUD binding lives in
 `hotkeys`; the Dashboard map's settings are in the **Mini-settings** group (`minimap_layers`,
 `minimap_*`).
 
-Tests (`ui::test_render`, see the styling guide): every tab renders inside its panes at 700,
+Tests (`ui::test_render`, see the styling guide): every tab (the Theme page too) renders inside its panes at 700,
 1000, 1100 and 1235 px and the selector at the window minimum in English and German. (The map
 pages' tests moved with them to `ui/map_tab.rs`.)
 

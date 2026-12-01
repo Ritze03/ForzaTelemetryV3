@@ -4,6 +4,12 @@ All notable user-facing changes, newest first. Categories: **Added** (new
 features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-01
+
+### Added
+- **Custom overlay themes**: the in-game HUD can now be drawn by a theme (a small web page that anyone can make). Pick **HTML Renderer** on the new **Theme** page of the Overlay tab, choose a theme, and switch its network access on or off for that theme. The first time you switch it on, the app downloads the web engine it needs, with a progress bar, and the built-in HUD keeps working meanwhile.
+- **Theme test mode**: the Theme page can start a test window that shows the chosen theme with made-up game data, so you can try a theme without the game running. Nothing is saved while it runs.
+
 ## [0.7.5] – 2026-11-07
 
 ### Fixed

@@ -662,6 +662,8 @@ pub struct ForzaApp {
     _network: Option<NetworkHandle>,
     _fake_feed: Option<crate::htmltheme::testmode::Feeder>,
     overlay: OverlayRuntime,
+    /// The Overlay tab's Theme page: theme list, runtime install, test-mode child (UI state only).
+    pub theme_page: crate::ui::theme_page::ThemePage,
 }
 
 /// HUD overlay state for the Overlay tab (I9). Linux and Windows; elsewhere always `Off`.
@@ -1013,6 +1015,7 @@ impl ForzaApp {
             _network: network,
             _fake_feed: fake_feed,
             overlay: OverlayRuntime::default(),
+            theme_page: Default::default(),
         }
     }
 
@@ -1224,6 +1227,15 @@ impl ForzaApp {
 
     pub fn overlay_status(&self) -> &OverlayStatus {
         &self.overlay.status
+    }
+
+    /// What the overlay's HTML theme is doing (the Theme page shows it); `Off` without an overlay.
+    pub fn theme_state(&self) -> crate::htmltheme::ThemeState {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &self.overlay.handle {
+            return h.theme_status().lock().map(|g| g.clone()).unwrap_or_default();
+        }
+        crate::htmltheme::ThemeState::Off
     }
 
     /// Hotkey capture while `rebinding` is armed, for every rebind button (Setup → Hotkey and
@@ -2814,6 +2826,15 @@ impl eframe::App for ForzaApp {
         // knows (the global-hotkey gate needs them). Pushed unconditionally — it's one
         // AppConfig clone per frame, exactly what `drain_packets` used to do for `fun_cfg`,
         // and repeating it means a push the thread was busy for simply lands next frame.
+        // The HTML renderer is only handed to the overlay on a runtime that is fully installed
+        // (the Theme page's gate, `ThemePage::html_allowed`); until then, and while the runtime
+        // downloads, the overlay sees Internal and draws the built-in HUD. The test mode has its
+        // own checks. The UI's own setting is put back right after the push.
+        self.theme_page.tick(ctx);
+        let ui_renderer = self.config.overlay.renderer;
+        if ui_renderer == crate::config::OverlayRenderer::Html && crate::htmltheme::testmode::active().is_none() && !self.theme_page.html_allowed() {
+            self.config.overlay.renderer = crate::config::OverlayRenderer::Internal;
+        }
         self.listener.push(
             &self.config,
             self.last_toggle_gen,
@@ -2822,6 +2843,7 @@ impl eframe::App for ForzaApp {
             // its current global action (G toggling the gearbox, H hiding the HUD).
             ctx.wants_keyboard_input() || self.rebinding.is_some(),
         );
+        self.config.overlay.renderer = ui_renderer;
 
         // FPS limiter
         if self.config.fps_limit_enabled {
@@ -2832,6 +2854,7 @@ impl eframe::App for ForzaApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.theme_page.shutdown(); // the runtime install and the test-mode window, if any
         // The 3D renderer's GL objects go first, while the context is still alive and current
         // (eframe destroys its painter right after this returns).
         #[cfg(any(target_os = "linux", target_os = "windows"))]
