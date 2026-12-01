@@ -9,6 +9,7 @@ mod gamepad;
 mod gamedata;
 mod hotkeys;
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // drawn only by the overlay (Linux, Windows)
+mod htmltheme;
 mod hud;
 mod i18n;
 mod iconcache;
@@ -32,6 +33,10 @@ mod ui;
 use app::ForzaApp;
 
 fn main() -> eframe::Result<()> {
+    // Command-line flags first: the ones that do a job (--install-theme, --help) exit here,
+    // before anything opens a window.
+    htmltheme::cli::run_or_exit();
+
     // Dev only: FORZA_OVERLAY_TEST=1 [FORZA_OVERLAY_OUTPUT=DP-1 | DISPLAY2 on Windows]. Held
     // until the window closes.
     #[cfg(any(target_os = "linux", target_os = "windows"))]

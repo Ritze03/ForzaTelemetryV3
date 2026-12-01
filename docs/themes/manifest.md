@@ -1,0 +1,129 @@
+# Theme folders and `theme.json`
+
+A **theme** is a folder of HTML, CSS, JavaScript and assets that draws the in-game overlay
+(the HUD) instead of the app's built-in one. This page explains what the folder looks like,
+what goes into `theme.json`, how to install a theme, and when an install is refused.
+
+The app ships one small theme, **`example`**, that works and is deliberately plain. Its source
+is in the repository at `assets/themes/example/`; read it next to this page.
+
+## Folder layout
+
+```
+my-theme/
+  theme.json        required, at the top of the folder
+  index.html        the overlay page (any name; set in theme.json)
+  settings.html     optional settings page
+  style.css         your own files, in any folders you like
+  script.js
+  fonts/ images/ …
+```
+
+Rules for what is inside:
+
+- `theme.json` must sit at the **root** of the folder.
+- Everything the pages use must be inside the folder. Themes have **no network access by
+  default**: do not use a CDN, web fonts from the internet or any other outside address. Put
+  fonts, images and scripts into the folder and refer to them by relative path.
+- **No symbolic links.** An install is refused if the folder (or zip) contains one.
+- The page background must be transparent (`background: transparent` on `html` and `body`),
+  or the game is hidden behind it.
+- The whole theme must be smaller than **256 MiB** unpacked.
+
+## `theme.json`
+
+```json
+{
+  "id": "example",
+  "name": "Example theme",
+  "version": "1.0",
+  "author": "Your name",
+  "pages": {
+    "overlay": "index.html",
+    "settings": "settings.html"
+  },
+  "data": ["roads", "pois"]
+}
+```
+
+| Field | Required | Rules |
+|---|---|---|
+| `id` | yes | 1 to 64 characters, only `a-z`, `0-9`, `-` and `_`, and the first character must be a letter or digit. It is the name of the folder the theme is installed into, so it cannot be changed without making it a different theme. |
+| `name` | yes | Text shown to the user. Must not be empty. |
+| `version` | yes | Text, for example `"1.0"`. The app does not interpret it. |
+| `author` | no | Text. May be empty or left out. |
+| `pages` | yes | An object with the pages below. |
+| `pages.overlay` | yes | Path of the overlay page (an HTML file) inside the theme. |
+| `pages.settings` | no | Path of the theme's own settings page (an HTML file) inside the theme. |
+| `data` | no | A list of extra data the theme asks for. Allowed values: `roads`, `pois`, `race_lines`, `route_shape`, `power_curves`. Any other value is an error. Each is sent only to themes that list it. |
+
+Paths in `pages` must be **relative to the theme folder**, must **not** start with `/`, must
+**not** contain `..`, and must point to a file that exists in the theme.
+
+Fields that are not listed here are **ignored**, so a theme written for a newer version of the
+app still installs in an older one.
+
+## Installing a theme
+
+Install from a folder or a `.zip` on your own computer (web addresses are not supported):
+
+```sh
+forza-telemetry --install-theme path/to/my-theme
+forza-telemetry --install-theme path/to/my-theme.zip
+```
+
+The command checks the theme first, copies it, prints where it went, and exits without opening
+the app's window. It exits with `0` on success and with a non-zero code when it refuses; the
+reason is printed as an error message. Installing a theme with the same `id` again **replaces**
+the old install. If the new one is refused, the old one stays as it was.
+
+For a `.zip`, `theme.json` may be at the top of the zip or inside **one** top-level folder
+(what most zip tools make when you zip a folder). A `__MACOSX` folder in the zip is ignored.
+
+Run `forza-telemetry --help` to list all flags.
+
+## Where things live
+
+| What | Where |
+|---|---|
+| Installed themes | `<app data>/themes/<id>/` |
+| A theme's saved settings | `<app data>/theme-settings/<id>.json` |
+
+`<app data>` is the app's data folder: `~/.local/share/ForzaTelemetryV3` on Linux and
+`%APPDATA%\ForzaTelemetryV3` on Windows. For testing you can point the app at another folder
+with the environment variable `FORZA_DATA_DIR`.
+
+Settings are kept **apart** from the theme on purpose: installing a newer version of a theme
+replaces the theme folder but never touches its settings. Do not store settings inside your
+theme folder.
+
+## When an install is refused
+
+The message names the field or file at fault. These cases are refused:
+
+| Case | Message says, in short |
+|---|---|
+| The folder has no `theme.json` | `there is no theme.json in the theme folder` |
+| `theme.json` is not valid JSON, or a field has the wrong kind of value | `theme.json is not valid: …` |
+| A required field is missing | `"id" is missing` (and so on) |
+| `id` breaks the rules above | `"id" may only contain a-z, 0-9, "-" and "_"` / `must be 1 to 64 characters long` / `must start with a letter or a digit` |
+| `name` is empty | `"name" must not be empty` |
+| A page path is absolute, contains `..`, or is empty | `"pages.overlay" must not contain ".."` |
+| A page file does not exist in the theme | `"pages.overlay" points to "index.html", which is not a file in the theme` |
+| `data` has an unknown value | `"data" has the unknown value "weather" (known: …)` |
+| The folder or zip contains a symbolic link | `… is a symbolic link; themes must not contain symbolic links` |
+| A zip entry would end up outside the theme folder (an absolute path, or one using `..`) | `the zip entry "…" would end up outside the theme folder` |
+| A zip has no `theme.json` at its top or inside a single top-level folder | `the zip has no theme.json at its top level or inside a single top-level folder` |
+| The file is neither a folder nor a valid zip | `… is neither a theme folder nor a valid .zip file` |
+| The theme is larger than 256 MiB unpacked | `the theme is larger than 256 MiB when unpacked, which is the limit` |
+
+## Why it is built this way
+
+- **A folder named by `id`**: one place per theme, easy to find, replace and delete by hand.
+  The strict `id` characters make it safe as a folder name on every system.
+- **Settings outside the theme folder**: an update must not wipe what the user configured.
+- **Refusing unsafe paths and links instead of repairing them**: an installed theme can only
+  ever contain files inside its own folder, so installing one cannot overwrite anything else.
+- **Unknown fields ignored, unknown `data` values refused**: ignoring extra fields lets
+  themes move ahead of the app; a misspelt `data` entry would silently give the theme nothing,
+  so it is better to say so at install time.

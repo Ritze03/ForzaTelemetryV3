@@ -1,0 +1,43 @@
+/* The page background stays transparent: the game shows through everywhere except the panel. */
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  font-family: sans-serif;
+  color: #ffffff;
+}
+
+.panel {
+  position: fixed;
+  left: 50%;
+  bottom: 40px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 24px;
+  padding: 12px 24px;
+  background: rgba(16, 18, 24, 0.75);
+  border-radius: 12px;
+}
+
+.cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 90px;
+}
+
+.big {
+  font-size: 36px;
+  font-weight: bold;
+  font-variant-numeric: tabular-nums;
+}
+
+.label {
+  font-size: 13px;
+  color: #a0a8b8;
+}
+
+/* The drift score is only shown while the car is drifting. */
+#drift-cell.hidden {
+  display: none;
+}
