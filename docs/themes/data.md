@@ -1,0 +1,413 @@
+# The data a theme receives
+
+While the game runs, the app gives your overlay page **one data object per telemetry packet**,
+about 60 times a second. In the page it is `forza.data` (the latest one) and
+`forza.onData(callback)` (called for each new one). This page lists every field of that object:
+its name, type, unit and meaning, and when it is `null`.
+
+The same object, with the same names, is what the app's test mode sends, so a theme built from
+this page behaves the same with fake data and with the game.
+
+## How to read this page
+
+- Field names are written as paths from the top of the object, like `packet.currentEngineRpm`
+  (the `currentEngineRpm` field inside `packet`). A list is written with `[]`, like
+  `hud.notifications[].text` (the `text` of each item in `hud.notifications`).
+- All names are `camelCase`. Text values that name a state (`"race"`, `"ok"`) are `camelCase`
+  too when they have several words (`"waitingForCar"`).
+- **Missing or unknown values are `null`, never a made-up number.** Check for `null` before you
+  calculate with a field that says it can be `null`. A number that cannot be computed (not a
+  number, or infinite) also arrives as `null`.
+- Types: *number* is any JSON number; *integer* is always whole; *bool* is `true` / `false`;
+  *text* is a string. `number | null` means "a number, or `null`".
+- **Times** are in seconds. **Ages** (`...AgeSeconds`) are how many seconds ago something
+  happened, measured when this object was made. They get larger from one object to the next, so
+  start your own animation from the moment you first see a small age.
+- The object may get **new fields** in later versions of the app. Ignore fields you do not know.
+  `v` changes only when something existing changes in a way that can break a theme.
+
+## The top level
+
+| Path | Type | Meaning |
+|---|---|---|
+| `v` | integer | Format version of this object. Currently `1`. Check it if you want to refuse a newer format. |
+| `time` | number | Seconds on the app's own clock. Only the difference between two values means something. |
+| `packet` | object | The game's telemetry packet, unchanged. See [Packet](#packet-the-games-data-unchanged). |
+| `extras` | object | The packet's quirks fixed, in the user's units. See [Extras](#extras-the-packet-made-easy). |
+| `units` | object | The unit names for the values in `extras`. |
+| `language` | text | The user's language in the app: `"en"` or `"de"`. More may follow, so have a fallback. |
+| `hud` | object | State that the app's built-in HUD works out: race or drift, events, notifications. |
+| `nav` | object | Navigation status. |
+| `coop` | object | Co-op teammates. |
+
+## Packet quirks you must know
+
+`packet` is the raw data Forza sends. It has these traps, which `extras` solves for you:
+
+- **Speed** is in metres per second. **Power** is in watts. **Torque** is in newton metres.
+  **Tyre temperatures** are in **degrees Fahrenheit**. **Boost** is in PSI.
+- **`packet.lapNumber` counts from 0.** The first lap is `0`. Use `extras.lap` (from 1).
+- **`packet.racePosition` is `0` in free roam** (no race). Use `extras.position`, which is
+  `null` then.
+- **`packet.engineMaxRpm` is `0` in menus and while paused.** Dividing by it gives nothing
+  useful. Use `extras.maxRpm`, which is `null` then.
+- **In a drift event the lap fields are drift scores.** `packet.currentLap` is the live score
+  and `packet.bestLap` the event's high score, in points. There is no flag in the packet; the
+  app works it out and tells you in `hud.mode` (`"race"` or `"drift"`). `extras.currentLapTime`
+  and the other lap times are `null` in a drift event, and `hud.drift` holds the score.
+- **Lap times are `0` when they do not apply** (free roam, no best lap yet). `extras` turns
+  that `0` into `null`.
+- **A paused game or a loading screen** sends a position of 0, 0, 0 and no rotation, or
+  `packet.isRaceOn` of `0`. `hud.paused` tells you.
+- **Packets arrive only while the game is driving.** Between them, `forza.data` keeps the last
+  object. `hud.connected` goes `false` two seconds after the last packet.
+- The axes of the car-local fields (`acceleration*`, `velocity*`, `angularVelocity*`) are
+  X right, Y up, Z forward.
+
+## `packet`: the game's data, unchanged
+
+Every field of the game's packet, with the game's own units. The four-wheel fields come with
+the suffix `Fl` (front left), `Fr` (front right), `Rl` (rear left), `Rr` (rear right).
+
+### Session and engine
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.isRaceOn` | integer | | `1` while driving, `0` in menus and when stopped. |
+| `packet.timestampMs` | integer | ms | The game's clock. Wraps around to 0 after a while. |
+| `packet.engineMaxRpm` | number | rpm | Engine's limit. `0` in menus and while paused. |
+| `packet.engineIdleRpm` | number | rpm | Idle speed. |
+| `packet.currentEngineRpm` | number | rpm | Current engine speed. Can be `0` for an electric car at a standstill. |
+| `packet.numCylinders` | integer | | Cylinder count. `0` for an electric car. |
+
+### Motion
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.accelerationX`, `packet.accelerationY`, `packet.accelerationZ` | number | m/s² | Acceleration, car-local (X right, Y up, Z forward). |
+| `packet.velocityX`, `packet.velocityY`, `packet.velocityZ` | number | m/s | Velocity, car-local. |
+| `packet.angularVelocityX`, `packet.angularVelocityY`, `packet.angularVelocityZ` | number | rad/s | Rotation speed (X pitch, Y yaw, Z roll). |
+| `packet.yaw`, `packet.pitch`, `packet.roll` | number | rad | Orientation. All three exactly `0` means a paused or loading game. |
+| `packet.positionX`, `packet.positionY`, `packet.positionZ` | number | m | World position. Y is height. All `0` when paused. |
+| `packet.speed` | number | m/s | Speed. Use `extras.speed` for km/h or mph. |
+| `packet.distanceTraveled` | number | m | Total distance driven. |
+
+### Wheels and suspension
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.normalizedSuspensionTravelFl`, `packet.normalizedSuspensionTravelFr`, `packet.normalizedSuspensionTravelRl`, `packet.normalizedSuspensionTravelRr` | number | 0 to 1 | Suspension travel: `0` fully stretched, `1` fully compressed. |
+| `packet.suspensionTravelMetersFl`, `packet.suspensionTravelMetersFr`, `packet.suspensionTravelMetersRl`, `packet.suspensionTravelMetersRr` | number | m | Suspension travel in metres. |
+| `packet.tireSlipRatioFl`, `packet.tireSlipRatioFr`, `packet.tireSlipRatioRl`, `packet.tireSlipRatioRr` | number | ratio | Wheel slip: `0` is full grip, above 1 (or below -1) the tyre has lost grip. |
+| `packet.tireSlipAngleFl`, `packet.tireSlipAngleFr`, `packet.tireSlipAngleRl`, `packet.tireSlipAngleRr` | number | | Slip angle: `0` is full grip, above 1 grip is lost. |
+| `packet.tireCombinedSlipFl`, `packet.tireCombinedSlipFr`, `packet.tireCombinedSlipRl`, `packet.tireCombinedSlipRr` | number | | Combined slip: `0` is full grip, above 1 grip is lost. |
+| `packet.wheelRotationSpeedFl`, `packet.wheelRotationSpeedFr`, `packet.wheelRotationSpeedRl`, `packet.wheelRotationSpeedRr` | number | rad/s | How fast each wheel turns. |
+| `packet.wheelOnRumbleStripFl`, `packet.wheelOnRumbleStripFr`, `packet.wheelOnRumbleStripRl`, `packet.wheelOnRumbleStripRr` | integer | | `1` if the wheel is on a rumble strip, else `0`. |
+| `packet.wheelInPuddleFl`, `packet.wheelInPuddleFr`, `packet.wheelInPuddleRl`, `packet.wheelInPuddleRr` | integer | | `1` if the wheel is in a puddle, else `0`. |
+| `packet.surfaceRumbleFl`, `packet.surfaceRumbleFr`, `packet.surfaceRumbleRl`, `packet.surfaceRumbleRr` | number | | How rough the surface under the wheel is (no unit; made for force feedback). |
+| `packet.tireTempFl`, `packet.tireTempFr`, `packet.tireTempRl`, `packet.tireTempRr` | number | °F | Tyre temperature in **Fahrenheit**. Use `extras.tireTemp` for the user's unit. |
+
+### Car
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.carOrdinal` | integer | | The game's id for the car model. |
+| `packet.carClass` | integer | | `0` D, `1` C, `2` B, `3` A, `4` S1, `5` S2, `6` R, `7` X. Use `extras.carClass` for the letter. `0` while paused. |
+| `packet.carPerformanceIndex` | integer | | 100 (worst) to 999 (best). `0` while paused. |
+| `packet.drivetrainType` | integer | | `0` front-wheel drive, `1` rear-wheel, `2` all-wheel. Use `extras.drivetrain` for the name. |
+| `packet.carGroup` | integer | | The game's car group id. |
+| `packet.smashableVelDiff` | number | m/s | Speed lost in the latest collision with a smashable object. |
+| `packet.smashableMass` | number | kg | Mass of the smashable object the car hit last. |
+| `packet.power` | number | W | Engine power in **watts**. Use `extras.power` for PS. |
+| `packet.torque` | number | N·m | Engine torque. This is already in newton metres. |
+| `packet.boost` | number | PSI | Turbo or supercharger boost above air pressure, in **PSI**. Use `extras.boost` for the user's unit. |
+| `packet.fuel` | number | 0 to 1 | Fuel: `0` empty, `1` full. |
+
+### Laps and race
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.bestLap` | number | s (or points) | Best lap time. In a drift event it is the event's high score. `0` if none. |
+| `packet.lastLap` | number | s | Time of the last finished lap. `0` if none. |
+| `packet.currentLap` | number | s (or points) | Time of the current lap. In a drift event it is the live drift score. |
+| `packet.currentRaceTime` | number | s | Seconds since driving started. |
+| `packet.lapNumber` | integer | | Current lap, **counted from 0**. Use `extras.lap`. |
+| `packet.racePosition` | integer | | Race position, 1 is first. **`0` in free roam.** Use `extras.position`. |
+
+### Driver inputs
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `packet.accel` | integer | 0 to 255 | Throttle pedal. |
+| `packet.brake` | integer | 0 to 255 | Brake pedal. |
+| `packet.clutch` | integer | 0 to 255 | Clutch pedal. |
+| `packet.handBrake` | integer | 0 to 255 | Handbrake. |
+| `packet.gear` | integer | | `0` is reverse, `1` and up are the forward gears. Anything above `10` means neutral in the app's HUD. Use `extras.gear` for the label. |
+| `packet.steer` | integer | -127 to 127 | Steering: `-127` full left, `0` straight, `127` full right. |
+| `packet.normalizedDrivingLine` | integer | -127 to 127 | Where the car is compared with the racing line. |
+| `packet.normalizedAiBrakeDifference` | integer | -127 to 127 | Difference between the driver's braking and the game's suggested braking for the racing line. |
+
+## `extras`: the packet made easy
+
+Values the app has fixed up so a theme does not have to. They follow the user's unit settings
+(names in `units`).
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `extras` | object | | The group. |
+| `extras.lap` | integer | | Current lap, counted from **1**. |
+| `extras.position` | integer \| null | | Race position (1 is first). `null` in free roam. In a drift event it is the event's standing. |
+| `extras.gear` | text | | `"R"` reverse, `"N"` neutral, or `"1"` to `"10"`. |
+| `extras.maxRpm` | number \| null | rpm | The engine's rpm limit. `null` in menus and while paused. |
+| `extras.speed` | number | `units.speed` | Speed in km/h or mph, as the user chose. |
+| `extras.tireTemp` | object | `units.temperature` | Tyre temperatures in °C or °F, as the user chose. |
+| `extras.tireTemp.fl` | number | `units.temperature` | Front left. |
+| `extras.tireTemp.fr` | number | `units.temperature` | Front right. |
+| `extras.tireTemp.rl` | number | `units.temperature` | Rear left. |
+| `extras.tireTemp.rr` | number | `units.temperature` | Rear right. |
+| `extras.power` | number | `units.power` | Engine power in PS (metric horsepower). |
+| `extras.powerKw` | number | kW | Engine power in kilowatts. |
+| `extras.boost` | number | `units.boost` | Boost in bar or PSI, as the user chose. Negative values are vacuum. |
+| `extras.currentLapTime` | number \| null | s | Time of the current lap. `null` in a drift event, and when the game reports 0. |
+| `extras.bestLapTime` | number \| null | s | Best lap time. `null` in a drift event or when there is none yet. |
+| `extras.lastLapTime` | number \| null | s | Last finished lap's time. `null` in a drift event or when there is none yet. |
+| `extras.carClass` | text \| null | | Class letter: `"D"`, `"C"`, `"B"`, `"A"`, `"S1"`, `"S2"`, `"R"` or `"X"`. `null` if unknown. |
+| `extras.drivetrain` | text \| null | | `"FWD"`, `"RWD"` or `"AWD"`. `null` if unknown. |
+
+## `units` and `language`
+
+The names of the units used by the values in `extras`. Show them next to your numbers.
+
+| Path | Type | Meaning |
+|---|---|---|
+| `units` | object | The group. |
+| `units.speed` | text | `"km/h"` or `"mph"`. |
+| `units.temperature` | text | `"°C"` or `"°F"`. |
+| `units.boost` | text | `"bar"` or `"PSI"`. |
+| `units.power` | text | Always `"PS"`. The app has no power unit setting. |
+| `units.torque` | text | Always `"Nm"`. The app has no torque unit setting; `packet.torque` is already in this unit. |
+
+`language` (see the top level) is the user's language, for texts your theme writes itself.
+
+## `hud`: what the built-in HUD works out
+
+The app's own HUD tracks these things from the packets. A theme gets them ready made.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `hud` | object | | The group. |
+| `hud.mode` | text | | `"race"` or `"drift"`. In `"drift"`, `packet.currentLap` and `packet.bestLap` are scores (see the quirks above). |
+| `hud.visible` | bool | | Whether the HUD should be on screen right now. It is `false` when the user hid it with the Hide HUD key, in menus and pause, when no packets arrive, and (if the user chose that) when the game is not the focused window. A theme normally draws only while this is `true`. |
+| `hud.connected` | bool | | A packet arrived within the last 2 seconds. |
+| `hud.paused` | bool | | The game is paused, in a menu or on a loading screen. |
+| `hud.hidden` | bool | | The Hide HUD key is switched on. Already included in `hud.visible`. |
+| `hud.redlineRpm` | number | rpm | The rpm where the user wants the redline warning. |
+| `hud.shiftRpm` | number | rpm | The rpm where the user's automatic gearbox shifts up at full throttle. |
+| `hud.lapDelta` | number \| null | s | Current lap time minus the best lap's time at the same spot. Negative means ahead. `null` without a best lap, past the best lap's distance, and in a drift event. |
+| `hud.gearboxMode` | text \| null | | `"street"`, `"sport"` or `"race"` while the app's automatic gearbox is on; `null` when it is off. |
+| `hud.notificationTtlSeconds` | number | s | How long a notification should stay visible. |
+
+### Drift: `hud.drift`
+
+`null` unless `hud.mode` is `"drift"`.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `hud.drift` | object \| null | | The group. |
+| `hud.drift.score` | number | points | The live drift score. |
+| `hud.drift.best` | number | points | The event's high score. |
+| `hud.drift.windowAgeSeconds` | number \| null | s | Age of the running gain window (the stretch whose points are summed into one "+N"). `null` while not drifting. |
+| `hud.drift.intervalSeconds` | number | s | Length of that window, from the user's settings. |
+| `hud.drift.chip` | object \| null | | The most recently closed gain window. `null` before the first. |
+| `hud.drift.chip.gain` | number | points | Points gained in that window. Can be `0`. |
+| `hud.drift.chip.ageSeconds` | number | s | Time since the window closed. |
+| `hud.drift.lastRiseAgeSeconds` | number \| null | s | Time since the score last went up. `null` before the first rise. |
+
+### Events: `hud.events`
+
+How long ago each thing happened, to start animations from. `null` means "not seen yet".
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `hud.events` | object | | The group. |
+| `hud.events.placeChange` | object \| null | | The latest change of race position. `null` if none yet. |
+| `hud.events.placeChange.gained` | bool | | `true` if the car moved up, `false` if it dropped back. |
+| `hud.events.placeChange.ageSeconds` | number | s | Time since the change. |
+| `hud.events.lapCompletedAgeSeconds` | number \| null | s | Time since a lap was finished. The finished lap's time is `extras.lastLapTime`. |
+| `hud.events.gearChangedAgeSeconds` | number \| null | s | Time since the last gear change. |
+| `hud.events.pausedForSeconds` | number \| null | s | How long the current pause has lasted. `null` while the game runs. |
+
+### Notifications: `hud.notifications`
+
+Short messages the app shows for a moment ("Gearbox ON", "Shift at redline"). The list holds
+only those that have not expired, oldest first; it is empty most of the time. The text is
+already in the user's language.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `hud.notifications` | list | | The messages, oldest first. |
+| `hud.notifications[].id` | integer | | A number that grows with each new message. A message that replaces an earlier one of the same group keeps that one's `id`, so use it as the identity of a slot. |
+| `hud.notifications[].group` | text | | What it is about: `"calibration"`, `"gearbox"`, `"gearboxMode"` or `"backfire"`. A new message replaces the live one of the same group. |
+| `hud.notifications[].text` | text | | The message, already translated. |
+| `hud.notifications[].kind` | text | | `"on"` (something switched on), `"off"`, `"info"` (a change or status) or `"hint"` (a nudge to do something). |
+| `hud.notifications[].ageSeconds` | number | s | Time since the message was last written. |
+
+## `nav`: navigation status
+
+Whether the user is being guided to a destination, and how far it is. The shape of the route
+(the line itself) is not part of this object.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `nav` | object | | The group. |
+| `nav.active` | bool | | A route is being followed right now (`nav.status` is `"ok"`). |
+| `nav.status` | text | | One of: `"idle"` (no destination), `"waitingForCar"` (destination set, no driving data yet), `"routing"` (working out the route), `"ok"` (following a route), `"noRoadNear"` (no usable road near the car or the destination), `"unreachable"` (no connection with the chosen road types), `"noRoadData"` (the app has no road data), `"pausedRace"` (in a race, navigation rests), `"arrived"`. |
+| `nav.remainingMeters` | number \| null | m | Distance still to drive. `null` when there is no route. |
+| `nav.totalMeters` | number \| null | m | Length of the whole route. `null` when there is no route. |
+| `nav.etaSeconds` | number \| null | s | Estimated time left, at assumed road speeds (a rough figure). `null` when there is no route. |
+| `nav.sharedBy` | text \| null | | The name of the teammate who set the destination, if it came from the co-op room; `null` for the user's own destination. |
+
+## `coop`: teammates
+
+The other players in the user's co-op session. The user themselves are not in the list: their
+data is in `packet`. The object never contains room or join codes, addresses or player ids.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `coop` | object | | The group. |
+| `coop.inSession` | bool | | A co-op session is running. |
+| `coop.players` | list | | The teammates whose data arrived within the last 3 seconds. Empty without a session. |
+| `coop.players[].name` | text | | The player's name. |
+| `coop.players[].hue` | number | degrees | Identity colour as a hue, 0 to 360. |
+| `coop.players[].color` | text | | The same colour as a CSS colour like `"#6bdafd"`, as the app's maps draw it. |
+| `coop.players[].x` | number | m | World position, east-west. Same space as `packet.positionX`. |
+| `coop.players[].y` | number | m | Height. |
+| `coop.players[].z` | number | m | World position, north-south. Same space as `packet.positionZ`. |
+| `coop.players[].heading` | number | rad | Direction the car faces (the packet's yaw). |
+| `coop.players[].paused` | bool | | The teammate's game is paused. Their position is then 0, 0, 0 and means nothing. |
+
+## Example object
+
+A car in the second lap of a race, in third place, with one notification showing and one
+teammate in the room. The user chose km/h, °C and bar.
+
+```json
+{
+  "v": 1,
+  "time": 1042.318,
+  "packet": {
+    "isRaceOn": 1, "timestampMs": 482113,
+    "engineMaxRpm": 8200.0, "engineIdleRpm": 900.0, "currentEngineRpm": 6350.5,
+    "accelerationX": 0.8, "accelerationY": -0.2, "accelerationZ": 3.1,
+    "velocityX": 0.1, "velocityY": 0.0, "velocityZ": 41.2,
+    "angularVelocityX": 0.01, "angularVelocityY": -0.05, "angularVelocityZ": 0.0,
+    "yaw": 1.92, "pitch": 0.02, "roll": -0.01,
+    "normalizedSuspensionTravelFl": 0.46, "normalizedSuspensionTravelFr": 0.52,
+    "normalizedSuspensionTravelRl": 0.44, "normalizedSuspensionTravelRr": 0.48,
+    "tireSlipRatioFl": 0.03, "tireSlipRatioFr": 0.02, "tireSlipRatioRl": 0.08, "tireSlipRatioRr": 0.07,
+    "wheelRotationSpeedFl": 128.4, "wheelRotationSpeedFr": 128.1,
+    "wheelRotationSpeedRl": 129.0, "wheelRotationSpeedRr": 128.8,
+    "wheelOnRumbleStripFl": 0, "wheelOnRumbleStripFr": 0, "wheelOnRumbleStripRl": 0, "wheelOnRumbleStripRr": 0,
+    "wheelInPuddleFl": 0, "wheelInPuddleFr": 0, "wheelInPuddleRl": 0, "wheelInPuddleRr": 0,
+    "surfaceRumbleFl": 0.1, "surfaceRumbleFr": 0.1, "surfaceRumbleRl": 0.1, "surfaceRumbleRr": 0.1,
+    "tireSlipAngleFl": 0.04, "tireSlipAngleFr": 0.05, "tireSlipAngleRl": 0.06, "tireSlipAngleRr": 0.06,
+    "tireCombinedSlipFl": 0.05, "tireCombinedSlipFr": 0.05, "tireCombinedSlipRl": 0.1, "tireCombinedSlipRr": 0.09,
+    "suspensionTravelMetersFl": 0.05, "suspensionTravelMetersFr": 0.06,
+    "suspensionTravelMetersRl": 0.05, "suspensionTravelMetersRr": 0.05,
+    "carOrdinal": 3114, "carClass": 4, "carPerformanceIndex": 812, "drivetrainType": 2, "numCylinders": 6,
+    "carGroup": 12, "smashableVelDiff": 0.0, "smashableMass": 0.0,
+    "positionX": -1204.5, "positionY": 96.2, "positionZ": 2310.7,
+    "speed": 41.3, "power": 312000.0, "torque": 520.0,
+    "tireTempFl": 176.0, "tireTempFr": 179.5, "tireTempRl": 181.2, "tireTempRr": 183.0,
+    "boost": 14.5, "fuel": 0.72, "distanceTraveled": 18420.0,
+    "bestLap": 88.412, "lastLap": 89.003, "currentLap": 31.27, "currentRaceTime": 120.3,
+    "lapNumber": 1, "racePosition": 3,
+    "accel": 255, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 4,
+    "steer": -12, "normalizedDrivingLine": 5, "normalizedAiBrakeDifference": 0
+  },
+  "extras": {
+    "lap": 2,
+    "position": 3,
+    "gear": "4",
+    "maxRpm": 8200.0,
+    "speed": 148.7,
+    "tireTemp": { "fl": 80.0, "fr": 81.9, "rl": 82.9, "rr": 83.9 },
+    "power": 424.2,
+    "powerKw": 312.0,
+    "boost": 1.0,
+    "currentLapTime": 31.27,
+    "bestLapTime": 88.412,
+    "lastLapTime": 89.003,
+    "carClass": "S1",
+    "drivetrain": "AWD"
+  },
+  "units": { "speed": "km/h", "temperature": "°C", "boost": "bar", "power": "PS", "torque": "Nm" },
+  "language": "en",
+  "hud": {
+    "mode": "race",
+    "visible": true,
+    "connected": true,
+    "paused": false,
+    "hidden": false,
+    "redlineRpm": 7800.0,
+    "shiftRpm": 7600.0,
+    "lapDelta": -0.42,
+    "gearboxMode": "sport",
+    "drift": null,
+    "events": {
+      "placeChange": { "gained": true, "ageSeconds": 6.8 },
+      "lapCompletedAgeSeconds": 31.3,
+      "gearChangedAgeSeconds": 0.9,
+      "pausedForSeconds": null
+    },
+    "notifications": [
+      { "id": 12, "group": "gearboxMode", "text": "Gearbox: Sport", "kind": "info", "ageSeconds": 0.4 }
+    ],
+    "notificationTtlSeconds": 2.5
+  },
+  "nav": {
+    "active": false,
+    "status": "idle",
+    "remainingMeters": null,
+    "totalMeters": null,
+    "etaSeconds": null,
+    "sharedBy": null
+  },
+  "coop": {
+    "inSession": true,
+    "players": [
+      {
+        "name": "Mate", "hue": 200.0, "color": "#6bdafd",
+        "x": -1190.2, "y": 96.0, "z": 2290.1, "heading": 1.9, "paused": false
+      }
+    ]
+  }
+}
+```
+
+In a drift event `hud.mode` is `"drift"`, the three `extras` lap times are `null`, and
+`hud.drift` is filled in instead of being `null`:
+
+```json
+"drift": {
+  "score": 4210.0,
+  "best": 9800.0,
+  "windowAgeSeconds": 1.2,
+  "intervalSeconds": 3.0,
+  "chip": { "gain": 640.0, "ageSeconds": 4.5 },
+  "lastRiseAgeSeconds": 0.1
+}
+```
+
+## Why it looks like this
+
+- **The packet is sent unchanged, and the fixed values live beside it.** A theme that already
+  knows the game's data keeps working, and nobody has to guess which conversion was applied.
+  The cost is a few duplicated values; the benefit is that `packet` never lies.
+- **Ages instead of timestamps.** The app's clock is not the page's clock. "Seconds ago" works
+  in a page without any shared clock, and a test mode can produce the same values every run.
+- **`null` instead of `0` or `-1`.** `0` is a real value for rpm, position and lap times; only
+  `null` can say "no value".
+- **No secrets in the object.** Co-op join and room codes, addresses and player ids, file
+  paths, and large game data (the map picture, terrain) are never sent, because a theme is
+  someone else's code running on the user's machine.

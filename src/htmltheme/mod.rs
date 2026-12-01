@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 pub mod cli;
+pub mod data;
 pub mod manifest;
 
 use std::fmt;

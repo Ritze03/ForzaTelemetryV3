@@ -4,14 +4,14 @@
 // The only place that knows the data object's field names.
 function read(d) {
   return {
-    speed: d?.speed ?? 0,
-    unit: d?.speedUnit ?? "km/h",
-    gear: d?.gear ?? "N",
-    rpm: d?.rpm ?? 0,
-    position: d?.racePosition ?? 0, // 0 = free roam, no race
-    lap: d?.lap ?? 0,
-    drifting: d?.drifting ?? false,
-    driftScore: d?.driftScore ?? 0,
+    speed: d?.extras?.speed ?? 0,
+    unit: d?.units?.speed ?? "km/h",
+    gear: d?.extras?.gear ?? "N",
+    rpm: d?.packet?.currentEngineRpm ?? 0,
+    position: d?.extras?.position ?? 0, // null (shown as 0) = free roam, no race
+    lap: d?.extras?.lap ?? 0,
+    drifting: d?.hud?.mode === "drift",
+    driftScore: d?.hud?.drift?.score ?? 0,
   };
 }
 
@@ -32,7 +32,12 @@ function render(d) {
 
 // Placeholder values first, so the page also looks right with no game running or opened in
 // a plain browser (no `forza` object).
-render({ speed: 123, gear: 4, rpm: 5400, racePosition: 2, lap: 1, drifting: true, driftScore: 4200 });
+render({
+  packet: { currentEngineRpm: 5400 },
+  extras: { speed: 123, gear: "4", position: 2, lap: 1 },
+  units: { speed: "km/h" },
+  hud: { mode: "drift", drift: { score: 4200 } },
+});
 
 if (typeof forza !== "undefined") {
   render(forza.data);
