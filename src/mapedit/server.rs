@@ -896,17 +896,18 @@ mod tests {
     }
 
     /// "Reset to project data" loads `project.json`, which the page only takes when it is stamped
-    /// with the installed nav: on an install of the other fitting network (the 2026-11-30 update)
-    /// the server stamps it so.
+    /// with the installed nav: on an install of the other fitting network (one that has not taken
+    /// the 2026-11-30 update; the project file is stamped for the updated nav) the server stamps
+    /// it so.
     #[test]
     fn project_json_is_stamped_for_the_installed_nav() {
         let r = rig("projstamp");
-        let nav = Nav { sha1: "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e".into(), nodes: 38611, polys: vec![], cls: vec![], hi: vec![], orphans: vec![] };
+        let nav = Nav { sha1: "a88c69f49c16e8aa86b883cd978328d737144202".into(), nodes: 38473, polys: vec![], cls: vec![], hi: vec![], orphans: vec![] };
         let current = RoadTypes::current(&r.dir.join("none.json"), &nav);
         r.server.install(Arc::new(Fake { nav, set: Mutex::new(vec![]) }), current);
         let served = RoadTypes::parse(&r.get("project.json").text()).unwrap();
         let n = served.nav.expect("nav block");
-        assert_eq!((n.sha1.as_str(), n.nodes), ("39890567b3553dcc8aa7deb7f13cbc4691e4fc4e", 38611));
+        assert_eq!((n.sha1.as_str(), n.nodes), ("a88c69f49c16e8aa86b883cd978328d737144202", 38473));
         assert_eq!(served.types.len(), RoadTypes::project().types.len());
     }
 

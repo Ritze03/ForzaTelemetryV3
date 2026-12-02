@@ -275,7 +275,7 @@ All coordinates are world metres (x east, z north; heights ride along for phase 
   walked, removed edges break the chain, the type comes from the file (missing = slot 0), and
   **consecutive same-type edges are chained** (so dashes run on across nodes); jump edges become
   `jumps` (take-off from `jump_from`, else the first node); `added` links follow as single segments.
-  On the project data: 1 798 chains / 41 380 vertices (edges: road 21 701, offroad 7 237, other 317,
+  On the project data: 1 801 chains (1 798 / 41 380 vertices before the 2026-11-30 update and the project file's stadium circuit swap) (edges: road 21 701, offroad 7 237, other 372,
   trail 3 943, cross-country 144, tunnel 904, highway 4 996, turnaround 340, jump 18; a real-install
   test pins them). **Joins (D81):** `RoadLayer::joins()` says how every chain end meets the rest
   (`End::Dead` / `End::Join { next, slot }` = exactly one other piece goes on / `End::Junction` = 3+

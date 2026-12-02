@@ -1075,7 +1075,7 @@ mod tests {
     fn canon_real_matches_python() {
         let rt = RoadTypes::project();
         let (_, v) = unwrap_js(&canon_js(&rt), "FH6");
-        assert_eq!(v["types"].as_object().unwrap().len(), 39382);
+        assert_eq!(v["types"].as_object().unwrap().len(), 39437);
         assert_eq!(v["added"].as_array().unwrap().len(), 218);
         if let Some((_, p)) = ref_js("data/canon.js", "FH6") {
             // The Python canon.js was built from the then-current project file; if that file hasn't

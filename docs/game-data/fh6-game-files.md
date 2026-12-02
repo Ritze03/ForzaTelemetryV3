@@ -714,8 +714,8 @@ install (not 54 of 75 — 17 slugs just use a different string id, see [names](f
 
 The user marked the whole road network and the race types **by hand** in the map viewer's editor on 2026-10-03, against the in-game map. The result is committed as
 `assets/map/fh6-road-types.json` (moved there from `tools/fh6-extract/data/` in I25; originally ids and types only, **no coordinates**, so no game data; format `fh6-road-types` v1 when first committed, v2 now with the user's own points, see [fh6-map-tooling.md](fh6-map-tooling.md); read in Rust by `src/gamedata/roadtypes.rs`). The viewer
-starts from it and has a "Reset to project data" button. Contents (nav sha1 `a88c69f4…`, 38 473 nodes): 39 360 of 39 383 edges painted + 43 added links (road 553.9 km, offroad 207.5,
-other 6.7, not set 0.4) and **93 of 170 races typed**: rally 21, road 21, cross country 19, street 17, story 6, touge 5, drag 3, wristband 1.
+starts from it and has a "Reset to project data" button. Contents of the first export (nav sha1 `a88c69f4…`, 38 473 nodes): 39 360 of 39 383 edges painted + 43 added links (road 553.9 km, offroad 207.5,
+other 6.7, not set 0.4) and 93 of 170 races typed. **Today** (user export 13, 2026-12-02; nav sha1 `39890567…`, 38 611 nodes): 39 437 typed edges + 218 added links, 124 user points, 88 removed edges and **94 races typed**; the numbers per type are in [fh6-map-tooling.md](fh6-map-tooling.md#fh6-road-types-v2). The 2026-11-30 update's new stadium circuit (race 6002 "Yukimi Circuit", nodes 52505+) is typed `other` there, has **no race mark yet**, and the old circuit (race 6001 "Edamame Circuit") was removed from the roads by the user.
 
 - **Race types** are the six the game states (road / street / rally / cross country / touge / drag) plus **story** (a Horizon Story pin: Horizon Invitational 8006,
   story routes 11017, 11044, 30002–30004) and **wristband** (a Wristband event; DE "Armband-Event", the game's own term; so far only 8004 "Mech My Day", a showcase like "Launch Control").

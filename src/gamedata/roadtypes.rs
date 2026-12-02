@@ -122,8 +122,8 @@ pub struct NavRef {
 }
 
 /// SHA-1s of nav files whose node ids and edges are one and the same network: the 2026-10
-/// install (the project file's `nav`) and the 2026-11-30 update, which only added 138 nodes /
-/// 142 edges and renumbered nothing. A file stamped with either one fits an install of either.
+/// install and the 2026-11-30 update (the project file's `nav` now), which only added 138 nodes
+/// / 142 edges and renumbered nothing. A file stamped with either one fits an install of either.
 /// *Why a list:* the SHA-1 and node count are the only stamp, and any other change to the nav
 /// file (an update that renumbers ids) must still count as "a different game version"; a
 /// structural check (every key's nodes exist and are linked) would also accept a renumbered
@@ -573,27 +573,54 @@ mod tests {
         fake_nav(PROJECT_SHA1_NAV, 38473)
     }
 
+    /// The project file's data as an install of the 2026-10 nav file would have saved it.
+    fn old_stamped() -> RoadTypes {
+        let mut p = RoadTypes::project();
+        p.nav = Some(NavRef { file: "Brio_00.nav".into(), sha1: PROJECT_SHA1_NAV.into(), nodes: 38473 });
+        p
+    }
+
     #[test]
     fn project_file_numbers() {
         let p = RoadTypes::project();
         assert_eq!(p.version, 2);
         let nav = p.nav.as_ref().expect("nav");
-        assert_eq!((nav.file.as_str(), nav.sha1.as_str(), nav.nodes), ("Brio_00.nav", PROJECT_SHA1_NAV, 38473));
-        assert_eq!(p.types.len(), 39382);
-        assert_eq!(p.types_order.len(), 39382);
+        // stamped for the 2026-11-30 nav file (the stadium circuit of that update is typed in it)
+        assert_eq!((nav.file.as_str(), nav.sha1.as_str(), nav.nodes), ("Brio_00.nav", UPDATED_SHA1_NAV, 38611));
+        assert_eq!(p.types.len(), 39437);
+        assert_eq!(p.types_order.len(), 39437);
         assert_eq!(p.added.len(), 218);
         assert_eq!(p.points.len(), 124);
         assert!(p.points.keys().all(|&id| id >= USER_ID0));
         assert_eq!(p.moved.len(), 1);
-        assert_eq!(p.removed.len(), 1);
+        assert_eq!(p.removed.len(), 88, "the old stadium circuit (87 edges) + 1");
         assert_eq!(p.jump_from.len(), 18);
         assert_eq!(p.races.len(), 94, "race marks are an opaque passthrough but must all be kept");
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert_eq!(p.skipped, 0);
         assert!(p.based_on.is_none());
-        assert!(p.nav_matches(&project_nav()));
-        assert!(!p.nav_matches(&fake_nav("deadbeef", 38473)));
-        assert!(!p.nav_matches(&fake_nav(PROJECT_SHA1_NAV, 5)));
+        assert!(p.nav_matches(&fake_nav(UPDATED_SHA1_NAV, 38611)));
+        assert!(p.nav_matches(&project_nav()), "an install that has not taken the game update fits too");
+        assert!(!p.nav_matches(&fake_nav("deadbeef", 38611)));
+        assert!(!p.nav_matches(&fake_nav(UPDATED_SHA1_NAV, 5)));
+    }
+
+    /// The project file types the 2026-11-30 stadium circuit (nodes 52505+, which the 2026-10 nav
+    /// file does not have). An install that has not taken the update still gets the project file
+    /// without the "different game version" note, stamped for its own nav; the keys of the missing
+    /// nodes stay in the data and are never looked up (every consumer walks the nav's own edges).
+    #[test]
+    fn project_on_an_install_without_the_update() {
+        let p = RoadTypes::project();
+        assert_eq!(p.types.keys().filter(|k| k.b >= 52505).count(), 142, "the new circuit's typed edges");
+        let old = project_nav();
+        let c = RoadTypes::current_with(RoadTypes::project(), "p", Path::new("/nonexistent/none.json"), &old);
+        assert_eq!(c.source, Source::Project);
+        assert!(c.note.is_none(), "{:?}", c.note);
+        let n = c.types.nav.as_ref().unwrap();
+        assert_eq!((n.sha1.as_str(), n.nodes), (PROJECT_SHA1_NAV, 38473), "handed on stamped for the old install");
+        assert_eq!(c.types.types.len(), 39437);
+        assert!(RoadTypes::validate_for_save(&c.types.to_json_string(), &old).is_ok());
     }
 
     /// The 2026-10 and the 2026-11-30 nav files are one network (same ids): data stamped for
@@ -602,7 +629,7 @@ mod tests {
     #[test]
     fn nav_stamps_of_the_same_network_fit_each_other() {
         let (old, new) = (fake_nav(PROJECT_SHA1_NAV, 38473), fake_nav(UPDATED_SHA1_NAV, 38611));
-        let p = RoadTypes::project(); // stamped for the 2026-10 file
+        let p = old_stamped(); // data stamped for the 2026-10 file (the project file is stamped for the 2026-11-30 one)
         assert!(p.nav_matches(&old) && p.nav_matches(&new));
         assert!(!p.nav_matches(&fake_nav("deadbeef", 38611)));
         let updated = NavRef { file: "Brio_00.nav".into(), sha1: UPDATED_SHA1_NAV.into(), nodes: 38611 };
@@ -620,18 +647,18 @@ mod tests {
 
         // `current`: project and an override saved on the old install, both on the updated install
         let dir = crate::gamedata::tempdir("rtsame");
-        let f = user_file(&dir, &RoadTypes::project().to_json_string());
+        let f = user_file(&dir, &old_stamped().to_json_string());
         let c = RoadTypes::current_with(RoadTypes::project(), "p", &f, &new);
         assert_eq!(c.source, Source::Override);
         assert!(c.note.is_none(), "{:?}", c.note);
         assert_eq!(c.types.nav.as_ref().unwrap().sha1, UPDATED_SHA1_NAV);
-        let c = RoadTypes::current_with(RoadTypes::project(), "p", &dir.join("missing.json"), &new);
+        let c = RoadTypes::current_with(old_stamped(), "p", &dir.join("missing.json"), &new);
         assert_eq!(c.source, Source::Project);
         assert!(c.note.is_none(), "{:?}", c.note);
         assert_eq!(c.types.nav.as_ref().unwrap().nodes, 38611);
         // ...and the other way round: data saved after the update, on an install that has not updated
         let f = user_file(&dir, &adopted.to_json_string());
-        let c = RoadTypes::current_with(RoadTypes::project(), "p", &f, &old);
+        let c = RoadTypes::current_with(old_stamped(), "p", &f, &old);
         assert_eq!((c.source, c.note), (Source::Override, None));
         assert_eq!(c.types.nav.as_ref().unwrap().sha1, PROJECT_SHA1_NAV);
         std::fs::remove_dir_all(dir).ok();
@@ -674,7 +701,7 @@ mod tests {
         }
         // and the output parses back to the same thing
         let q = RoadTypes::parse(&out).unwrap();
-        assert_eq!((q.types.len(), q.added.len(), q.points.len(), q.races.len()), (39382, 218, 124, 94));
+        assert_eq!((q.types.len(), q.added.len(), q.points.len(), q.races.len()), (39437, 218, 124, 94));
     }
 
     #[test]

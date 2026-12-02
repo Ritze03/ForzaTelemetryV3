@@ -942,12 +942,12 @@ mod tests {
         let by = |t: RoadType| l.roads.edge_counts[t.index() as usize];
         assert_eq!(
             [by(RoadType::Road), by(RoadType::Offroad), by(RoadType::Other), by(RoadType::Trail), by(RoadType::Crosscountry), by(RoadType::Tunnel), by(RoadType::Highway), by(RoadType::Turnaround), by(RoadType::Jump)],
-            [21_701, 7_237, 317, 3_943, 144, 904, 4_996, 340, 18]
+            [21_701, 7_237, 372, 3_943, 144, 904, 4_996, 340, 18]
         );
-        // the 142 edges the 2026-11-30 update added are not typed in the project file (the user does that in the map editor)
-        assert_eq!(l.roads.edge_counts[0], 142, "untyped edges");
+        // the 142 edges the 2026-11-30 update added are typed in the project file now (all `other`, the new stadium circuit)
+        assert_eq!(l.roads.edge_counts[0], 0, "untyped edges");
         assert_eq!(l.roads.jumps.len(), 18);
-        assert_eq!(l.roads.chains(), 1807); // 1798 before the update
+        assert_eq!(l.roads.chains(), 1801); // 1798 before the 2026-11-30 update, 1807 with it, 1801 with the old stadium circuit removed and the new one typed
         // D81: how the chain ends meet, and the overpasses (the 2D outline over a lower road).
         let j = l.roads.joins();
         let (mut dead, mut join, mut junction) = (0, 0, 0);
@@ -959,7 +959,7 @@ mod tests {
             }
         }
         eprintln!("chain ends: {dead} dead (incl. the turnarounds'), {join} joined, {junction} at a junction; {} overpasses", j.overpasses.len());
-        assert_eq!((dead, join, junction, j.overpasses.len()), (775, 838, 2001, 507)); // (775, 830, 1991, 503) before the update
+        assert_eq!((dead, join, junction, j.overpasses.len()), (775, 834, 1993, 506)); // (775, 830, 1991, 503) before the 2026-11-30 update, (775, 838, 2001, 507) with it and the old stadium circuit
         assert!(l.roads.vertices() > 40_000);
         // Every vertex is finite and on the map.
         for c in l.roads.by_type.iter().flatten() {

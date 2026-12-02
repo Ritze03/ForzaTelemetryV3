@@ -65,7 +65,9 @@ and "this edge is now unset" / "this link was deleted" are expressed by absence,
 overlay could not represent (the project's entry would come back). Save stamps `based_on` (the
 SHA-1 of the embedded project file), which is how the card knows the project data was updated
 after the user's save. An unreadable override or one for another nav graph is **ignored, never
-deleted**, and the card says why.
+deleted**, and the card says why. The project file is stamped for the 2026-11-30 nav file;
+an install on the 2026-10 one still counts as matching (both are one network, see the tooling
+doc's "The `nav` stamp and game updates"), so neither gets a "different game version" note.
 
 **Race marks pass through.** The app build of the editor has no race lines, so marks cannot be
 matched to routes; they are kept verbatim and written back, so a Save does not lose the 94

@@ -633,15 +633,15 @@ fn real_install_graph() {
     let g = RouteGraph::build(&nav, &rt, &pos);
     let t_build = t.elapsed();
     eprintln!("graph: {} nodes, {} edges; node_positions {t_pos:?}, build {t_build:?}", g.node_count(), g.edge_count());
-    assert_eq!((g.node_count(), g.edge_count()), (38_735, 39_742)); // 38 597 / 39 600 before the 2026-11-30 update: +138 nodes, +142 edges, all of them untyped
+    assert_eq!((g.node_count(), g.edge_count()), (38_735, 39_655)); // 38 597 / 39 600 before the 2026-11-30 update: +138 nodes, +142 edges; the project file now removes the 87 edges of the old stadium circuit (39 742 with the 2026-11-30 update and no removal)
     let count = |t: RoadType| g.edges().iter().filter(|e| e.kind == t.index()).count();
-    assert_eq!([count(RoadType::Road), count(RoadType::Offroad), count(RoadType::Highway), count(RoadType::Trail), count(RoadType::Tunnel), count(RoadType::Turnaround), count(RoadType::Other), count(RoadType::Crosscountry), count(RoadType::Jump)], [21_701, 7_237, 4_996, 3_943, 904, 340, 317, 144, 18]);
+    assert_eq!([count(RoadType::Road), count(RoadType::Offroad), count(RoadType::Highway), count(RoadType::Trail), count(RoadType::Tunnel), count(RoadType::Turnaround), count(RoadType::Other), count(RoadType::Crosscountry), count(RoadType::Jump)], [21_701, 7_237, 4_996, 3_943, 904, 340, 372, 144, 18]);
     assert!(t_build.as_millis() < if cfg!(debug_assertions) { 3000 } else { 300 }, "{t_build:?}");
 
     // Connectivity (the scout's numbers; jumps are one-way and leave out of these unions).
     let ti = |t: RoadType| t.index();
     let not_turn = |k: u8| k != ti(RoadType::Turnaround);
-    assert_eq!(components(&g, not_turn)[0], 38_732); // 38 594 + the 138 new nodes
+    assert_eq!(components(&g, not_turn)[0], 38_649); // 38 594 before the 2026-11-30 update, 38 732 with it: the old stadium circuit (83 nodes) was part of this island, its replacement is an island of its own
     let rt_only = components(&g, |k| k == ti(RoadType::Road) || k == ti(RoadType::Tunnel));
     eprintln!("road+tunnel components: {:?}", &rt_only[..6]);
     assert_eq!(rt_only[0], 21_719);

@@ -11,6 +11,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 - **Overlay themes on Windows**: themes also work on Windows, as an untested experiment.
 - **Minimap in themes**: a theme can place the app's minimap anywhere on the screen.
 - **Theme settings**: a theme can have its own settings page, shown on the Theme page.
+- **Stadium track**: the maps show the new stadium circuit and no longer the old one.
 
 ### Fixed
 - **Themes after installing**: the installer now also builds what overlay themes need, so themes work in an installed app.

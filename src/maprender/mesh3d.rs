@@ -1531,19 +1531,21 @@ mod tests {
         );
         // Design numbers (prototype, 1 816 chains incl. 18 jump chains): 121 267 samples, 485 068
         // vertices, 2 440 pieces, 2.85 M near indices. The Rust layer had 1 798 chains + 18 jumps;
-        // the 2026-11-30 update's 142 edges make it 1 807 + 18 (the numbers below are those of the
-        // updated install: 121 725 samples, 486 900 vertices, 2 453 pieces, 954 176 / 54 360 triangles
-        // without the caps, 2 102 caps).
+        // the 2026-11-30 update's 142 edges make it 1 807 + 18 (121 725 samples, 486 900 vertices,
+        // 2 453 pieces, 954 176 / 54 360 triangles without the caps, 2 102 caps). The numbers below
+        // are those of the updated install with the project file that removes the old stadium
+        // circuit (87 edges): 121 449 samples, 485 796 vertices, 2 443 pieces, 952 048 / 54 248
+        // triangles without the caps, 2 094 caps.
         // (Pinned like `data::real_install_layers`: the project road-type file and the install are fixed.)
-        // D81 adds 2 102 round caps (dead ends and junctions; the joins of two pieces are mitred):
+        // D81 adds 2 094 round caps (dead ends and junctions; the joins of two pieces are mitred):
         // 7 rim samples, 32 near and 8 far triangles each.
         let caps: u32 = m.pieces.iter().map(|p| p.caps.count_ones()).sum();
-        assert_eq!(caps, 2_102);
-        assert_eq!((m.samples.len(), m.pieces.len(), m.tiles.len()), (121_725 + 2_102 * CAP_RIM, 2_453, 177));
-        assert_eq!(m.vertex_count(), 486_900 + 2_102 * CAP_RIM * VERTS_PER_SAMPLE);
+        assert_eq!(caps, 2_094);
+        assert_eq!((m.samples.len(), m.pieces.len(), m.tiles.len()), (121_449 + 2_094 * CAP_RIM, 2_443, 177));
+        assert_eq!(m.vertex_count(), 485_796 + 2_094 * CAP_RIM * VERTS_PER_SAMPLE);
         assert_eq!(m.vertices.len(), m.vertex_count() * VERTEX_STRIDE);
-        assert_eq!(nt, 954_176 + 2_102 * 4 * CAP_SEGS, "8 triangles per segment, 4 x CAP_SEGS per cap");
-        assert_eq!(ft, 54_360 + 2_102 * CAP_SEGS);
+        assert_eq!(nt, 952_048 + 2_094 * 4 * CAP_SEGS, "8 triangles per segment, 4 x CAP_SEGS per cap");
+        assert_eq!(ft, 54_248 + 2_094 * CAP_SEGS);
         assert!(ft * 4 < nt, "far set must be much lighter: {ft} vs {nt}");
         assert!(m.idx_near.iter().chain(&m.idx_far).all(|&i| (i as usize) < m.vertex_count()));
         // Tangents: unit times the mitre factor (D81), never longer than MITER_MAX.

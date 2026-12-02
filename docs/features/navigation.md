@@ -52,9 +52,9 @@ and `MapLayers::rev` tells the router when to recompute.
 ### Graph
 
 * Built **by node id**, not by coordinates: polylines meet at shared ids (junctions). Nodes =
-  every id with a position (38 597 on the project data: 38 473 nav + 124 user points); edges =
+  every id with a position (38 735 on the project data: 38 611 nav + 124 user points; 38 597 before the 2026-11-30 update); edges =
   each polyline's consecutive pairs minus `removed` (a pair in two polylines is one edge) plus the
-  `added` links between known points (39 600 edges).
+  `added` links between known points (39 655 edges: 39 600 before the 2026-11-30 update, +142 with it, -87 for the old stadium circuit the project file removes).
 * `Edge { a, b, len, kind, curv, wind }`: `len` is 3D when both heights are known (`mesh3d::known_y`
   rule, 0 = unknown), else 2D; `kind` = `RoadType::index` (0 = unset).
 * **Directedness:** every edge has two arcs (`edge << 1 | dir`, CSR adjacency), except a Jump:
@@ -91,7 +91,7 @@ and `MapLayers::rev` tells the router when to recompute.
 | Cross-country | `cross_country` | |
 | Jump | `jumps`, take-off -> landing only | D41 |
 | Tunnel | `road` **or** `highway` | D37: counts as asphalt; the data does not say which kind of road the tunnel is on, so either switch lets it through |
-| Other | `road` | "not classifiable" (317 edges, 6 km); treated as paved |
+| Other | `road` | "not classifiable" (372 edges, 7.2 km, among them the new stadium circuit); treated as paved |
 | Unset | `road` | a raw / partly typed override has every edge unset and must still route; unset is never a reason to exclude |
 | Turnaround | never | a U-turn crossover between the carriageways of a divided road; with no one-way data both carriageways are already usable both ways, so a crossover adds nothing and would draw routes across the median (connectivity is unchanged without them: 27 547 vs 27 550 nodes). They stay in the data for a future "U-turns" rule once one-way is decoded |
 
