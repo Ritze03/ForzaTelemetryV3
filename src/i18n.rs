@@ -1540,8 +1540,6 @@ fn de(s: &str) -> Option<&'static str> {
         "To install a theme, copy its folder into the themes folder, or start the app with --install-theme <folder or .zip>."
             => "Um ein Theme zu installieren, kopiere seinen Ordner in den Theme-Ordner oder starte die App mit --install-theme <Ordner oder .zip>.",
         "The theme helper (forza-web) was not found:" => "Der Theme-Helfer (forza-web) wurde nicht gefunden:",
-        "It ships next to the app; there is nothing to download for it."
-            => "Er liegt der App bei; dafür gibt es nichts herunterzuladen.",
         "The runtime comes from the environment variable" => "Die Laufzeit kommt aus der Umgebungsvariable",
         "The built-in HUD keeps working meanwhile." => "Das eingebaute HUD funktioniert in der Zwischenzeit weiter.",
         "The Chromium runtime is installed." => "Die Chromium-Laufzeit ist installiert.",
@@ -1589,6 +1587,8 @@ fn de(s: &str) -> Option<&'static str> {
         // Reasons built by the app for the Theme page and the settings card (host, page, theme store).
         // The helper's and Chromium's own texts (net::ERR_…, the sandbox reason) stay as they come.
         "FORZA_WEB_BIN={path} does not exist" => "FORZA_WEB_BIN={path} existiert nicht",
+        "Install cmake, ninja and a C++ compiler, then update or reinstall the app; it builds the helper then."
+            => "Installiere cmake, ninja und einen C++-Compiler und aktualisiere die App oder installiere sie neu; dabei wird der Helfer gebaut.",
         "the forza-web helper was not found next to {path}" => "der Helfer forza-web wurde neben {path} nicht gefunden",
         "the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab's Theme page"
             => "die Chromium-Laufzeit in {dir} hat die Version {found}, nicht {want}; installiere die aktuelle auf der Theme-Seite des Overlay-Tabs",

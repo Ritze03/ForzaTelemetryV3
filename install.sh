@@ -51,11 +51,34 @@ build() {
 	mv -f "build/.$NAME.new" "build/$NAME"
 }
 
+# Second step, after the app is in place: the helper forza-web that the overlay themes need (Chromium, built from
+# source: cmake, ninja, a C++ compiler; a 340 MB download the first time, about 5 GB of disk in build/). It is never fatal: the app is
+# already installed and runs without it, so a missing tool or a failed build only prints a note and keeps an older helper.
+# CEF_PATH (the user's, else build/cef) holds the Chromium files, so every update reuses them instead of downloading again.
+build_helper() {
+	h=
+	for t in cmake ninja c++; do command -v "$t" >/dev/null 2>&1 || h="$h $t"; done
+	if [ -n "$h" ]; then helper_note "missing:$h"; return 0; fi
+	[ -n "${CEF_PATH:-}" ] || export CEF_PATH=$dir/build/cef
+	echo "building the theme helper forza-web (the first time this downloads 340 MB and takes a few minutes)"
+	if cargo build --release --locked --color never -p forza-web --target-dir build/target &&
+		cp build/target/release/forza-web build/.forza-web.new && mv -f build/.forza-web.new build/forza-web; then
+		return 0
+	fi
+	rm -f build/.forza-web.new
+	helper_note "the build failed, see above"
+}
+helper_note() {
+	k=; [ ! -f build/forza-web ] || k="; the helper from an earlier install is kept"
+	echo "note: $NAME is installed and works, but overlay themes need the helper forza-web, which was not built ($1$k). It needs cmake, ninja and a C++ compiler (pacman: cmake ninja gcc | dnf: cmake ninja-build gcc-c++ | apt: cmake ninja-build g++) and about 5 GB of disk; install them and run the install or update again"
+}
+
 # Everything created outside the clone is made with link TARGET LINK (a symlink into the clone).
 # Optional extras (autostart, systemd unit): see SPEC.md patterns P4 and P5.
 install_files() {
 	link "$dir/$TARGET" "$bin/$NAME"
 	input_note
+	build_helper
 }
 
 # Remove exactly what install_files created, with unlink_ours. Must work with the build tools gone.

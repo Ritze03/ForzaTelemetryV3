@@ -93,7 +93,10 @@ you're always on the latest version.
 
 **Linux**: run `ritz-get install ForzaTelemetryV3` (or, without ritz-get, clone this repo and
 run `./install.sh --install`; `./install.sh --remove` uninstalls it again), then start
-`ForzaTelemetryV3`. The [Launcher](https://github.com/Ritze03/ForzaTelemetryV3Launcher)
+`ForzaTelemetryV3`. The installer also builds the helper that the overlay themes need; for
+that it needs `cmake`, `ninja` and a C++ compiler (`g++`) on your machine, about 5 GB of disk
+and a one-time 340 MB download during the install. Without them the app installs anyway, just
+without themes (install the three tools and update the app, and the themes work). The [Launcher](https://github.com/Ritze03/ForzaTelemetryV3Launcher)
 (`ForzaTelemetryV3Launcher`) is the alternative that builds and updates the app for you.
 Global hotkeys, the automatic gearbox and backfire read and send key presses through
 `/dev/input`, so add yourself to the `input` group once (`sudo usermod -aG input $USER`,

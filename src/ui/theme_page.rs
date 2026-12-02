@@ -472,7 +472,6 @@ impl ThemePage {
         theme::card(ui, tr("Chromium runtime"), |ui| {
             if let Err(e) = &self.helper {
                 status_line(ui, theme::DANGER, &format!("{} {e}", tr("The theme helper (forza-web) was not found:")));
-                hint(ui, tr("It ships next to the app; there is nothing to download for it."));
             }
             if let Some(dir) = runtime_from_env() {
                 hint(ui, &format!("{} FORZA_WEB_RUNTIME ({}).", tr("The runtime comes from the environment variable"), dir.display()));

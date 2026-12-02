@@ -228,9 +228,16 @@ pub fn find_helper() -> Result<PathBuf, String> {
         .ok_or_else(|| helper_not_found(&exe))
 }
 
-/// The reason `find_helper` gives (one place, so the Theme page's test pictures show the real text).
+/// The reason `find_helper` gives (one place, so the Theme page's test pictures show the real text):
+/// what is missing and, on Linux, what to do. *Why the second sentence:* the user can act on it
+/// (the installer builds the helper when cmake, ninja and a C++ compiler are there).
 pub fn helper_not_found(exe: &std::path::Path) -> String {
-    tr("the forza-web helper was not found next to {path}").replace("{path}", &exe.display().to_string())
+    let what = tr("the forza-web helper was not found next to {path}").replace("{path}", &exe.display().to_string());
+    if cfg!(target_os = "linux") {
+        format!("{what}. {}", tr("Install cmake, ninja and a C++ compiler, then update or reinstall the app; it builds the helper then."))
+    } else {
+        what
+    }
 }
 
 /// The reason the overlay falls back to the built-in HUD when the helper reports a load error.

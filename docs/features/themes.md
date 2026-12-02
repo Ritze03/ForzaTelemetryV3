@@ -89,7 +89,7 @@ The sections:
 
 ## 1. Overview: configuration, pieces, build
 
-In short: the overlay thread owns a `WebHub` and a `Supervisor` (`src/htmltheme/host.rs`, `src/overlay/web.rs`). The supervisor starts the helper `forza-web` (`crates/forza-web/`) for the chosen theme; the app sends it one JSON data line per telemetry packet over its stdin and gets back finished pictures through shared memory, announced by `frame` lines on its stdout. The overlay draws the newest picture, with the HUD's fade, on the surface the built-in HUD would use. The built-in HUD stays the fallback for every failure (section 3), and the app builds, starts and runs without Chromium: the helper and its runtime are separate things the user installs only when a theme is switched on.
+In short: the overlay thread owns a `WebHub` and a `Supervisor` (`src/htmltheme/host.rs`, `src/overlay/web.rs`). The supervisor starts the helper `forza-web` (`crates/forza-web/`) for the chosen theme; the app sends it one JSON data line per telemetry packet over its stdin and gets back finished pictures through shared memory, announced by `frame` lines on its stdout. The overlay draws the newest picture, with the HUD's fade, on the surface the built-in HUD would use. The built-in HUD stays the fallback for every failure (section 3), and the app builds, starts and runs without Chromium: the helper is built by `install.sh` as a second, optional step (below) and the runtime is downloaded by the app when a theme is first switched on.
 
 ### Configuration fields
 
@@ -146,8 +146,41 @@ only the app (`default-members = ["."]` in the root `Cargo.toml`) and need no Ch
 machine. The workspace has two members: the app and `crates/forza-web`.
 
 Why a workspace with `default-members`: `forza-web` needs the whole CEF distribution at build
-time (see section 9), which nobody who only wants the app should have to download.
-`install.sh` (`cargo build --release --locked`) therefore still builds just the app.
+time (see section 9), which nobody who only wants the app should have to download. A plain
+`cargo build` therefore builds just the app.
+
+**The installer builds the helper too, as a second step that can never fail the install (`install.sh`,
+`build_helper`).** After the app is built, linked and installed, `install.sh` builds
+`cargo build --release --locked -p forza-web --target-dir build/target` and puts the binary at
+`build/forza-web` (through `build/.forza-web.new` and `mv -f`, like the app), which is where the
+app looks for it ("next to the exe": `~/.local/bin/ForzaTelemetryV3` is a symlink to
+`build/ForzaTelemetryV3`, and `current_exe()` resolves it). Rules:
+
+- It runs only when `cmake`, `ninja` and `c++` are on the `PATH`. They are **not** in `check_tools`
+  (a miss there aborts the install with exit 3); a miss here prints one note (what is missing, the
+  package names for pacman, dnf and apt, what themes need it) and the install ends with exit 0.
+- A failed helper build does the same: one note, exit 0, the app installed. An existing
+  `build/forza-web` is kept.
+- `CEF_PATH` is the user's if exported, else `build/cef` in the clone. *Why:* the `cef` crate
+  downloads the distribution into `$CEF_PATH/158.0.6/` when it is missing, so with a fixed folder
+  outside the target dir the download (340 MB) and the unpacking (1.6 GB) happen once, and every
+  update (`ritz-get` runs `install.sh` again) finds them. Without it they would land in the target
+  dir, which cargo may rebuild.
+- An up-to-date helper costs seconds (cargo's own check); only a changed helper crate or a new CEF
+  version rebuilds.
+- At run time the helper needs nothing else next to it: it is linked with `-rpath $ORIGIN`, but the
+  app starts it with `LD_LIBRARY_PATH` set to the runtime folder (section 9), so the bare binary
+  alone in `build/` starts (tested: the installed app's `--screenshot` with only `FORZA_WEB_RUNTIME`
+  set).
+
+*Why the installer builds it:* nothing else can deliver the helper to a user. There are no prebuilt
+releases and `ritz-get` clones the repo and runs `install.sh`, so without this step themes could only
+work in a developer checkout (the first real test on an installed app showed "the forza-web helper
+was not found"). *Why non-fatal:* the app must never depend on Chromium's build tools; a machine
+without cmake or ninja gets the app, and themes the day it gets them (the next update builds the
+helper). *Cost* (measured on the dev machine with the distribution already on disk): see "Delivery
+through the installer" in section 9. The Theme page's message when the helper is missing says what
+to do (`host::helper_not_found`, one place).
 
 Dependencies added: **main crate** (Linux only): `libc` (monotonic clock, one `read`) and
 `memmap2` (the shared mapping); both were already in the dependency tree (sctk, wayland-backend),
@@ -1512,6 +1545,35 @@ distribution once, and a runtime download must be the matching version.
   **Decided by the user after the spike: (c).** See "Runtime delivery decision" below.
 - Hence also: the runtime download must be **version-locked** to the helper (a mismatch fails at
   start), and updating the `cef` crate means a new runtime download for everybody.
+
+#### Delivery through the installer
+
+The helper reaches an installed app by the installer building it (`install.sh`, `build_helper`; the
+rules and the *Why* are in section 1, "The installer builds the helper too"). What that means for
+the build described above:
+
+- `CEF_PATH` is `build/cef` in the clone (or the user's own), so the 340 MB archive (it stays in
+  `build/cef/158.0.6/`) and its 1.6 GB unpacked distribution are fetched once; every update finds
+  them. Without a fixed `CEF_PATH` the crate would download into the target dir, once per profile.
+- Disk, measured: `build/target` 2.9 GB (the app's build 1.3 GB, plus the 1.5 GB copy of
+  `libcef.so` and the other runtime files that step 5 above puts next to the helper in
+  `target/release`), plus `build/cef` about 1.9 GB (archive and unpacked distribution): **about
+  5 GB**. The installed `build/forza-web` itself is 1.2 MB. Only `build/forza-web` is used at run
+  time; `target/release/libcef.so` beside the helper's build is not (the app points the helper at the
+  runtime in `<app data>/web-runtime` with `LD_LIBRARY_PATH`).
+- Time, measured with the distribution already on disk: the clean app build 3 min 06 s, the helper
+  19 s (the wrapper library and the copy of the runtime files); a second install with nothing
+  changed 0.4 s in all (helper 0.13 s); changing `CEF_PATH` between runs makes the helper build
+  rerun (about 11 s, no download). A first install with an empty `build/cef` adds the download and
+  unpacking (about 4 minutes in total, section 9 above).
+- The helper alone in an empty folder starts: the installed app, with `build/forza-web` as the only
+  helper file and only `FORZA_WEB_RUNTIME` set, takes `--screenshot` and the picture is the example
+  theme's (same hash as the test mode's reference). Nothing else has to be copied beside it.
+- **Version skew.** After a failed helper build the previous `build/forza-web` stays, so a new app can
+  meet an old helper. The `ready` line carries `protocol` and `api`, but the app does not check
+  them (`host.rs` reads only `sandbox` from it); an old helper that speaks a changed protocol would
+  show as the theme failing to run three times and the built-in HUD. *Open:* a check of `protocol`
+  against the app's own number would turn that into a clear reason on the Theme page.
 
 #### Runtime delivery decision (made by the user after the spike)
 
