@@ -6,36 +6,53 @@
   <title>Example theme settings</title>
   <style>
     /* The app shows this page inside its own dark window (the "Graphite" look), so the page paints
-       its own background and uses the same few colours. Plain HTML and CSS, nothing external. */
+       its own background and uses the same few colours. Plain HTML and CSS, nothing external.
+       The page can be anything from 240 px to a very wide window wide, so it is laid out
+       responsively: one column of setting rows when narrow, two when there is room. */
     :root { color-scheme: dark; --bg: #191c1f; --field: #15181b; --line: #34393f; --text: #e7e9ec; --dim: #969ca6; --accent: #5b8bf0; }
-    html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, "Segoe UI", sans-serif; }
-    main { padding: 14px 16px 18px; box-sizing: border-box; max-width: 560px; }
-    h1 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin: 0 0 4px; }
-    p.lead { color: var(--dim); margin: 0 0 12px; font-size: 12px; }
-    .row { display: grid; grid-template-columns: minmax(96px, 38%) 1fr 44px; align-items: center; gap: 4px 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+    /* The app's own text is a 13 px monospace face; this stack takes the same look from whatever
+       monospace fonts the system has (Geist Mono when installed). Nothing is embedded. */
+    /* No `min-height: 100%` on html or body: the page's height is then its content's, which is what
+       the app sizes the card to (the background still fills the whole view: it belongs to the canvas). */
+    html, body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 "Geist Mono", ui-monospace, "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace; -webkit-font-smoothing: antialiased; }
+    main { padding: 14px 20px 18px; box-sizing: border-box; max-width: 1400px; }
+    h1 { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin: 0 0 4px; }
+    p.lead { color: var(--dim); margin: 0 0 10px; font-size: 12px; }
+    /* The setting rows: one column; from 900 px two, filled down the first column, then the second. */
+    .rows { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 40px; }
+    @media (min-width: 900px) {
+      .rows { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(3, auto); grid-auto-flow: column; }
+    }
+    .row { display: grid; grid-template-columns: minmax(104px, 36%) 1fr 48px; align-items: center; gap: 4px 12px; min-height: 30px; padding: 8px 0; border-top: 1px solid var(--line); }
     .row label { color: var(--text); }
+    /* A row whose value is shown by the control itself (a text field, the colour) gives the empty
+       value column to the control. */
+    .row output:empty { display: none; }
+    .row > input[type="text"], .row > .colour { grid-column: 2 / -1; }
     .row output { color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     input[type="range"], input[type="checkbox"] { accent-color: var(--accent); }
-    input[type="range"] { width: 100%; margin: 0; }
-    input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
+    input[type="range"] { width: 100%; height: 22px; margin: 0; cursor: pointer; }
+    input[type="checkbox"] { width: 20px; height: 20px; margin: 0; cursor: pointer; }
     /* The colour: a row of swatches (plain buttons) and a text field for a hex value. A colour picker
        (input type="color") opens a popup that the app does not show, so it is not used here. */
-    .colour { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .colour { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
-    .swatches button { width: 22px; height: 22px; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 50%; }
-    .swatches button[aria-pressed="true"] { border-color: var(--text); box-shadow: inset 0 0 0 2px var(--bg); }
-    .colour input[type="text"] { width: 84px; font-variant-numeric: tabular-nums; }
+    .swatches button { width: 28px; height: 28px; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 50%; cursor: pointer; }
+    .swatches button:hover { border-color: var(--dim); }
+    .swatches button[aria-pressed="true"] { border-color: var(--text); box-shadow: inset 0 0 0 3px var(--bg); }
+    .colour input[type="text"] { width: 80px; font-variant-numeric: tabular-nums; }
     input[type="text"][aria-invalid="true"] { border-color: #e5534b; }
-    input[type="text"] { width: 100%; box-sizing: border-box; padding: 5px 8px; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+    input[type="text"] { width: 100%; box-sizing: border-box; height: 30px; padding: 4px 9px; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
     input[type="text"]::placeholder { color: var(--dim); }
-    #reset { margin-top: 12px; padding: 6px 14px; color: var(--text); background: #262a30; border: 1px solid #343941; border-radius: 4px; font: inherit; cursor: pointer; }
+    #reset { margin-top: 10px; padding: 7px 16px; color: var(--text); background: #262a30; border: 1px solid #343941; border-radius: 4px; font: inherit; cursor: pointer; }
     #reset:hover { background: #2d3238; }
     /* A ring on whatever has the keyboard, so keyboard use is visible. */
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    #note { color: var(--dim); margin: 12px 0 0; font-size: 12px; }
+    #note { color: var(--dim); margin: 10px 0 0; font-size: 12px; }
+    #note:empty { display: none; }
     /* Narrow: the label gets its own line above the control. */
     @media (max-width: 340px) {
-      .row { grid-template-columns: 1fr 44px; }
+      .row { grid-template-columns: 1fr 48px; }
       .row label { grid-column: 1 / -1; }
     }
   </style>
@@ -44,11 +61,13 @@
   <main>
     <h1>Example theme</h1>
     <p class="lead">Changes are saved as you make them and show in the overlay at once.</p>
-    <div class="row"><label for="driver">Driver name</label><input id="driver" type="text" maxlength="24" placeholder="none" autocomplete="off" spellcheck="false"><output></output></div>
-    <div class="row"><label for="accent">Number colour</label><div class="colour"><div class="swatches" id="swatches" role="group" aria-label="Number colour"></div><input id="accent" type="text" maxlength="7" placeholder="#rrggbb" autocomplete="off" spellcheck="false"></div><output></output></div>
-    <div class="row"><label for="showGear">Show the gear</label><input id="showGear" type="checkbox"><output></output></div>
-    <div class="row"><label for="labelSize">Label size</label><input id="labelSize" type="range" min="9" max="24" step="1"><output></output></div>
-    <div class="row"><label for="panelOpacity">Panel opacity</label><input id="panelOpacity" type="range" min="0" max="1" step="0.05"><output></output></div>
+    <div class="rows">
+      <div class="row"><label for="driver">Driver name</label><input id="driver" type="text" maxlength="24" placeholder="none" autocomplete="off" spellcheck="false"><output></output></div>
+      <div class="row"><label for="accent">Number colour</label><div class="colour"><div class="swatches" id="swatches" role="group" aria-label="Number colour"></div><input id="accent" type="text" maxlength="7" placeholder="#rrggbb" autocomplete="off" spellcheck="false"></div><output></output></div>
+      <div class="row"><label for="showGear">Show the gear</label><input id="showGear" type="checkbox"><output></output></div>
+      <div class="row"><label for="labelSize">Label size</label><input id="labelSize" type="range" min="9" max="24" step="1"><output></output></div>
+      <div class="row"><label for="panelOpacity">Panel opacity</label><input id="panelOpacity" type="range" min="0" max="1" step="0.05"><output></output></div>
+    </div>
     <button id="reset" type="button">Reset to defaults</button>
     <p id="note"></p>
   </main>

@@ -22,7 +22,9 @@
 //! * the keyboard is forwarded only while the page has focus: a click inside gives it, Escape, a
 //!   click outside, a click on another widget or the window losing focus take it away. Escape is
 //!   never forwarded;
-//! * wheel events over the page are the page's: the outer scroll area does not also scroll;
+//! * wheel events over the page are the page's while it can scroll that way (its layout report says:
+//!   [`page_takes_wheel`]); otherwise they are left to the outer scroll area, which scrolls. The page's
+//!   height follows its content ([`follow_height`]);
 //! * Ctrl+C / Ctrl+X / Ctrl+V arrive from egui as `Copy` / `Cut` / `Paste` events: paste is typed into
 //!   the page as characters, copy and cut ask the helper for the page's selection.
 
@@ -31,7 +33,7 @@ use std::time::{Duration, Instant};
 use egui::{vec2, Color32, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::htmltheme::host::PageCursor;
-use crate::htmltheme::page::{mods, Button, Input, PageRunner, PageState, Spec};
+use crate::htmltheme::page::{mods, Button, Input, Layout, PageRunner, PageState, Spec};
 use crate::i18n::tr;
 use crate::theme;
 use crate::ui::overlay_tab::status_line;
@@ -57,13 +59,21 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// The helper stops this long after the card was last drawn (the Theme page or the Overlay tab was
 /// left): long enough that a quick look at another tab and back does not restart it.
 const GRACE: Duration = Duration::from_millis(1500);
-/// Smallest and largest page, in CSS px. The picture (px = CSS px * scale) is also capped so one
-/// frame stays under about 36 MB, which bounds the helper's, the runner's and the GPU's work.
+/// Smallest page width, in CSS px. The picture (px = CSS px * scale) is capped so one frame stays
+/// under about 36 MB, which bounds the helper's, the runner's and the GPU's work.
 const MIN_W: f32 = 240.0;
-const MIN_H: f32 = 360.0;
-const MAX_H: f32 = 640.0;
 const MAX_PICTURE_W: f32 = 3840.0;
 const MAX_PICTURE_H: f32 = 2400.0;
+/// The page's height (CSS px) before its first layout report, and its floor.
+const DEFAULT_H: u32 = 360;
+const MIN_PAGE_H: u32 = 120;
+/// The page is at most this share of the window high, but at least [`MIN_MAX_H`] px: what fits on
+/// screen with the rest of the Theme page; a taller page scrolls inside itself.
+const MAX_SHARE: f32 = 0.7;
+const MIN_MAX_H: f32 = 240.0;
+/// A page that asks for more height this many times in a row without ever settling (its content
+/// follows the view's height, like `min-height: calc(100vh + 10px)`) is not followed any further.
+const MAX_GROWTH: u8 = 6;
 
 // ---- egui events -> input for the page -----------------------------------------------------
 
@@ -77,6 +87,70 @@ pub struct FrameIn<'a> {
     pub pointer: Option<Pos2>,
     /// `ctx.input(|i| i.time)`, seconds.
     pub time: f64,
+    /// Whether the page can still scroll under the pointer, from its newest layout report;
+    /// `None` before the first (the page then gets every wheel turn).
+    pub room: Option<Room>,
+}
+
+/// Whether the wheel can still scroll something in the page, up and down (the injected script's
+/// report: `Layout::up` / `down`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub up: bool,
+    pub down: bool,
+}
+
+/// Does the page get a wheel turn of `dy` CSS px (positive = the content moves down, i.e. scrolls
+/// towards its top)? Only when it can scroll that way; otherwise the turn is the tab's, so a page
+/// that does not scroll (or sits at its top / bottom) is no dead zone for the wheel. No report
+/// yet, or no vertical part (a horizontal turn: the tab has no horizontal scroll): the page's.
+/// *Why the app decides, from a report:* a round trip per wheel event would be slow and
+/// non-deterministic; the report arrives when the room changes, before the next turn.
+pub fn page_takes_wheel(dy: f32, room: Option<Room>) -> bool {
+    match room {
+        Some(r) if dy > 0.0 => r.up,
+        Some(r) if dy < 0.0 => r.down,
+        _ => true,
+    }
+}
+
+/// The page height to use after a layout report `report` (its content height, CSS px) when the
+/// page is `cur` high now, at most `max`. `grown` counts the consecutive increases (state).
+///
+/// * a report equal to the current height says nothing: the content either fits exactly or fills
+///   the view (`min-height: 100vh`), and the content height cannot be told from the view's.
+///   *This is the rule that keeps the view and the page from chasing each other.* The height stays.
+///   (Only an exact match: the page reports its height rounded up, so content 0.6 px taller than the
+///   view reports 1 px more, and that overflow, which would show a scrollbar, is followed.)
+/// * a smaller report shrinks the page (to at least [`MIN_PAGE_H`]);
+/// * a bigger one grows it, to at most `max` (beyond which the page scrolls inside itself), and at
+///   most [`MAX_GROWTH`] times in a row: a page whose content height follows the view's (a
+///   `calc(100vh + 10px)` one) would otherwise grow to `max` one step at a time.
+pub fn follow_height(cur: u32, report: u32, max: u32, grown: &mut u8) -> u32 {
+    let max = max.max(MIN_PAGE_H);
+    let cur = cur.clamp(MIN_PAGE_H, max);
+    if report == cur {
+        *grown = 0;
+        return cur;
+    }
+    if report < cur {
+        *grown = 0;
+        return report.max(MIN_PAGE_H);
+    }
+    let want = report.min(max);
+    if want > cur {
+        if *grown >= MAX_GROWTH {
+            return cur;
+        }
+        *grown += 1;
+    }
+    want
+}
+
+/// The tallest the page may be in a window `window_h` points high at `ppp` pixels per point.
+fn max_page_height(window_h: f32, ppp: f32) -> u32 {
+    let scale = ppp.clamp(0.5, 4.0);
+    (window_h * MAX_SHARE).max(MIN_MAX_H).min((MAX_PICTURE_H / scale).floor()).floor() as u32
 }
 
 /// What the Theme page must do with egui besides forwarding.
@@ -105,6 +179,9 @@ pub struct Forwarder {
     /// Which of left, middle, right went down inside the page and is still held.
     held: [bool; 3],
     last_press: Option<(f64, Pos2, PointerButton, u8)>,
+    /// The last wheel turn over the page was left to the tab (the page had no room that way), so the
+    /// tab's own scrolling must not be cancelled while it plays out. False when the page took it.
+    pub pass_wheel: bool,
 }
 
 fn button_index(b: PointerButton) -> Option<(usize, Button, u32)> {
@@ -251,6 +328,7 @@ impl Forwarder {
         let mut e = Emit { out, pending_move: None };
         let rel = |p: Pos2| p - f.rect.min;
         let mut wheel = Vec2::ZERO;
+        let mut zoom = false;
         for ev in f.events {
             match ev {
                 Event::PointerMoved(p) => {
@@ -314,8 +392,13 @@ impl Forwarder {
                     }
                 }
                 Event::MouseWheel { unit, delta, modifiers } => {
+                    if !f.pointer.is_some_and(hit) {
+                        continue;
+                    }
                     // Ctrl + wheel is a zoom everywhere else; a page of ours has a fixed scale.
-                    if modifiers.ctrl || !f.pointer.is_some_and(hit) {
+                    // Over the page it is swallowed (neither forwarded nor scrolling the tab).
+                    if modifiers.ctrl {
+                        zoom = true;
                         continue;
                     }
                     wheel += match unit {
@@ -367,10 +450,18 @@ impl Forwarder {
             }
         }
         e.flush();
+        if zoom {
+            self.pass_wheel = false;
+        }
         if wheel != Vec2::ZERO {
             if let Some(p) = f.pointer {
-                let r = rel(p);
-                e.push(Input::Wheel { x: r.x, y: r.y, dx: wheel.x, dy: wheel.y, mods: self.held_mods() });
+                // The page takes the turn when it can scroll that way; else it is the tab's.
+                let takes = page_takes_wheel(wheel.y, f.room);
+                self.pass_wheel = !takes;
+                if takes {
+                    let r = rel(p);
+                    e.push(Input::Wheel { x: r.x, y: r.y, dx: wheel.x, dy: wheel.y, mods: self.held_mods() });
+                }
             }
         }
         res
@@ -453,6 +544,21 @@ pub struct SettingsView {
     pending_copy: Option<CopyKind>,
     /// The state last seen (the runner's, or the test's).
     state: PageState,
+    /// The page's height now, CSS px (0 = not chosen yet): follows its content, see [`follow_height`].
+    height: u32,
+    /// Consecutive increases of `height` ([`follow_height`]'s state).
+    grown: u8,
+    /// The page's newest layout report (content height and scroll room).
+    layout: Option<Layout>,
+    /// What `height` was last decided from: the report's content height, the maximum, the width.
+    h_used: Option<u32>,
+    max_used: u32,
+    width_used: u32,
+    /// The height of the theme shown last, kept while the card is away, so coming back starts at
+    /// the right size instead of the default (a flash of a different height).
+    remembered: Option<(String, u32)>,
+    /// The last change of `height` came from a new report (not from the window): send it at once.
+    immediate: bool,
     #[cfg(test)]
     pub fake: Option<Fake>,
 }
@@ -474,6 +580,13 @@ impl SettingsView {
 
     /// Stop the helper and forget its picture. Never blocks (the runner's thread does the waiting).
     fn release(&mut self) {
+        if let (Some((theme, _)), true) = (&self.running, self.height > 0) {
+            self.remembered = Some((theme.clone(), self.height));
+        }
+        self.layout = None;
+        self.h_used = None;
+        self.grown = 0;
+        self.height = 0;
         if let Some(r) = &self.runner {
             if self.running.is_some() {
                 r.stop();
@@ -489,6 +602,18 @@ impl SettingsView {
         self.cursor = PageCursor::Default;
         self.blocked = false;
         self.state = PageState::Off;
+    }
+
+    /// The test's stand-in for the page's layout report (the fake helper sends none).
+    #[cfg(test)]
+    pub fn set_layout(&mut self, l: Option<Layout>) {
+        self.layout = l;
+    }
+
+    /// The page's height now (CSS px), for the tests.
+    #[cfg(test)]
+    pub fn page_height(&self) -> u32 {
+        self.height
     }
 
     /// Is a helper running for the card right now (for the tests and the status of the Theme page)?
@@ -520,12 +645,25 @@ impl SettingsView {
             return hint(ui, text, theme::WARN);
         }
         let ppp = ui.ctx().pixels_per_point();
-        let view = page_view(ui.available_width(), ui.ctx().content_rect().height(), ppp);
+        let width = ui.available_width();
+        let max_h = max_page_height(ui.ctx().content_rect().height(), ppp);
+        if self.height == 0 {
+            // A fresh start: the height this theme had when the card was last shown, else the default.
+            self.height = self.remembered.as_ref().filter(|(t, _)| t == info.theme).map_or(DEFAULT_H, |(_, h)| *h);
+            self.h_used = None;
+            self.grown = 0;
+        }
+        let mut view = page_view(width, self.height, ppp);
         self.last_drawn = Some(Instant::now());
         if !self.ensure_running(ui.ctx(), info, view) {
             return hint(ui, tr("The settings page could not be started."), theme::DANGER);
         }
         self.poll(ui.ctx(), view);
+        if self.follow(view.css[0], max_h) {
+            // The page's content asked for another height: use it this frame, not the next.
+            view = page_view(width, self.height, ppp);
+            self.ensure_running(ui.ctx(), info, view);
+        }
         if let PageState::Failed(why) = &self.state {
             let why = why.clone();
             status_line(ui, theme::DANGER, &format!("{} {why}", tr("The settings page can't be shown:")));
@@ -550,6 +688,35 @@ impl SettingsView {
         } else {
             hint(ui, tr("Click the page to use it with mouse and keyboard."), theme::TEXT_DIM);
         }
+    }
+
+    /// Choose the page's height from its newest layout report, the window's maximum and the card's
+    /// width (all three can change). Returns true when `height` changed. A report arrives from the
+    /// page after it laid out at the size it has now, so the height chases the content once and
+    /// stops ([`follow_height`]'s rules).
+    fn follow(&mut self, width: u32, max_h: u32) -> bool {
+        let before = self.height;
+        let max_h = max_h.max(MIN_PAGE_H);
+        if width != self.width_used {
+            self.width_used = width;
+            self.grown = 0;
+        }
+        let max_changed = max_h != self.max_used;
+        if max_changed {
+            self.max_used = max_h;
+            self.grown = 0;
+        }
+        let new_report = self.layout.map(|l| l.h) != self.h_used;
+        if new_report || max_changed {
+            self.height = self.height.clamp(MIN_PAGE_H, max_h);
+            if let Some(l) = self.layout {
+                self.h_used = Some(l.h);
+                self.height = follow_height(self.height, l.h, max_h, &mut self.grown);
+            }
+        }
+        let changed = self.height != before;
+        self.immediate = changed && new_report && !max_changed;
+        changed
     }
 
     /// Make sure a helper runs for `info` at `view`; returns false when it could not be started.
@@ -590,7 +757,12 @@ impl SettingsView {
             self.want_since = Some(Instant::now());
         }
         if self.want != self.sent {
-            if self.want_since.is_some_and(|t| t.elapsed() >= RESIZE_DEBOUNCE) {
+            // A change of width, scale or of the maximum is debounced: that is what a dragged window
+            // makes many of. A new height that comes from the page's own report is one step and is
+            // sent at once (the card is already that high; waiting would show a strip of the field colour).
+            let width_same = self.want.zip(self.sent).is_some_and(|(w, s)| w.css[0] == s.css[0] && w.scale == s.scale);
+            if (self.immediate && width_same) || self.want_since.is_some_and(|t| t.elapsed() >= RESIZE_DEBOUNCE) {
+                self.immediate = false;
                 if let (Some(r), Some(v)) = (&self.runner, self.want) {
                     r.resize(v.css, v.scale);
                 }
@@ -628,6 +800,7 @@ impl SettingsView {
         self.state = r.state();
         self.cursor = r.cursor();
         self.blocked = r.blocked();
+        self.layout = r.layout();
         if let Some(f) = r.take_frame() {
             let img = egui::ColorImage::from_rgba_premultiplied([f.w as usize, f.h as usize], &f.rgba);
             match &mut self.tex {
@@ -678,12 +851,7 @@ impl SettingsView {
         let pointer = ctx.pointer_latest_pos();
         let over = pointer.is_some_and(hit);
 
-        // The wheel over the page is the page's: the outer scroll area must not also move.
         if over {
-            ui.input_mut(|i| {
-                i.smooth_scroll_delta = Vec2::ZERO;
-                i.raw_scroll_delta = Vec2::ZERO;
-            });
             ctx.set_cursor_icon(cursor_icon(self.cursor));
         }
 
@@ -698,7 +866,17 @@ impl SettingsView {
         }
         let events = ui.input(|i| i.events.clone());
         let time = ui.input(|i| i.time);
-        let outcome = self.fw.translate(&FrameIn { events: &events, rect, pointer, time }, &hit, &mut out);
+        let room = self.layout.map(|l| Room { up: l.up, down: l.down });
+        let outcome = self.fw.translate(&FrameIn { events: &events, rect, pointer, time, room }, &hit, &mut out);
+        // The wheel over the page is the page's while it can scroll that way: the outer scroll area
+        // must not also move. When it cannot (no room up / down, see `page_takes_wheel`) the turn is
+        // left alone and scrolls the tab.
+        if over && !self.fw.pass_wheel {
+            ui.input_mut(|i| {
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.raw_scroll_delta = Vec2::ZERO;
+            });
+        }
         match outcome.focus {
             Some(true) => ui.memory_mut(|m| m.request_focus(id)),
             Some(false) => ui.memory_mut(|m| m.surrender_focus(id)),
@@ -727,13 +905,13 @@ impl SettingsView {
     }
 }
 
-/// The page's size in CSS px for a card `avail_w` wide in a window `window_h` high, at `ppp` device
-/// pixels per point. The height is a share of the window (a page that fits on screen with the rest of the
-/// Theme page, scrolling inside when it is taller: its own wheel scroll works); the width is the card's. Both are capped (module constants).
-fn page_view(avail_w: f32, window_h: f32, ppp: f32) -> View {
+/// The page's size in CSS px for a card `avail_w` wide and a page `height` high (chosen by
+/// [`follow_height`] from the page's own report), at `ppp` device pixels per point. The width is
+/// the card's; both are capped (module constants, and the picture's size).
+fn page_view(avail_w: f32, height: u32, ppp: f32) -> View {
     let scale = ppp.clamp(0.5, 4.0);
     let w = avail_w.floor().clamp(MIN_W, (MAX_PICTURE_W / scale).floor());
-    let h = (window_h * 0.55).clamp(MIN_H, MAX_H.min((MAX_PICTURE_H / scale).floor())).floor();
+    let h = (height as f32).clamp(MIN_PAGE_H as f32, (MAX_PICTURE_H / scale).floor());
     View { css: [w as u32, h as u32], scale }
 }
 
@@ -742,7 +920,7 @@ mod tests {
     use super::*;
 
     fn frame<'a>(events: &'a [Event], rect: Rect, pointer: Option<Pos2>, time: f64) -> FrameIn<'a> {
-        FrameIn { events, rect, pointer, time }
+        FrameIn { events, rect, pointer, time, room: None }
     }
 
     fn page_rect() -> Rect {
@@ -936,16 +1114,157 @@ mod tests {
     }
 
     #[test]
-    fn the_page_size_follows_the_card_and_the_window_within_the_caps() {
-        let v = page_view(333.7, 820.0, 1.0);
+    fn the_page_size_follows_the_card_and_the_height_within_the_caps() {
+        let v = page_view(333.7, 451, 1.0);
         assert_eq!((v.css, v.scale), ([333, 451], 1.0));
-        // a small window and a narrow card: the floors
-        assert_eq!(page_view(50.0, 400.0, 1.0).css, [240, 360]);
-        // a huge window and card on a HiDPI screen: the picture stays within 3840 x 2400
-        let v = page_view(5000.0, 5000.0, 2.0);
-        assert_eq!(v.css, [1920, 640]);
+        // a narrow card and a tiny height: the floors
+        assert_eq!(page_view(50.0, 10, 1.0).css, [240, MIN_PAGE_H]);
+        // a huge card and height on a HiDPI screen: the picture stays within 3840 x 2400
+        let v = page_view(5000.0, 5000, 2.0);
+        assert_eq!(v.css, [1920, 1200]);
         assert!(v.css[0] as f32 * v.scale <= MAX_PICTURE_W && v.css[1] as f32 * v.scale <= MAX_PICTURE_H);
         // fractional scale: the picture is ceil(css * scale), as the helper paints it
-        assert_eq!(page_view(400.0, 820.0, 1.25).scale, 1.25);
+        assert_eq!(page_view(400.0, 400, 1.25).scale, 1.25);
+    }
+
+    #[test]
+    fn the_largest_page_is_a_share_of_the_window_with_a_floor() {
+        assert_eq!(max_page_height(900.0, 1.0), 630);
+        assert_eq!(max_page_height(600.0, 1.0), 420);
+        assert_eq!(max_page_height(200.0, 1.0), 240, "a tiny window: the floor");
+        assert_eq!(max_page_height(9000.0, 2.0), 1200, "the picture cap");
+    }
+
+    #[test]
+    fn a_short_page_sets_the_height_and_a_taller_one_is_capped() {
+        let mut g = 0u8;
+        // a short page (content 330) in the default 360: the card shrinks to it
+        assert_eq!(follow_height(360, 330, 630, &mut g), 330);
+        // a tall page: grows to the maximum and no further, however often it reports
+        assert_eq!(follow_height(330, 1500, 630, &mut g), 630);
+        assert_eq!(follow_height(630, 1500, 630, &mut g), 630);
+        assert_eq!(follow_height(630, 1501, 630, &mut g), 630);
+        // a page between the current height and the maximum
+        let mut g = 0;
+        assert_eq!(follow_height(360, 500, 630, &mut g), 500);
+        // the floor, and a maximum below it
+        assert_eq!(follow_height(360, 20, 630, &mut g), MIN_PAGE_H);
+        assert_eq!(follow_height(500, 900, 50, &mut g), MIN_PAGE_H);
+    }
+
+    #[test]
+    fn a_report_equal_to_the_view_never_raises_the_height() {
+        // `min-height: 100vh`: the content is as high as the view, whatever the view is.
+        let mut g = 0u8;
+        assert_eq!(follow_height(360, 360, 630, &mut g), 360);
+        assert_eq!(g, 0);
+        // content a fraction of a pixel taller than the view reports one more: that overflow (a
+        // scrollbar) is followed once, then the report equals the view
+        assert_eq!(follow_height(360, 361, 630, &mut g), 361);
+        assert_eq!(follow_height(361, 361, 630, &mut g), 361);
+        assert_eq!(g, 0);
+        // a settled report resets the count of increases
+        g = 5;
+        assert_eq!(follow_height(400, 400, 630, &mut g), 400);
+        assert_eq!(g, 0);
+    }
+
+    #[test]
+    fn a_page_that_follows_its_view_is_followed_a_few_steps_then_left_alone() {
+        // `min-height: calc(100vh + 10px)`: every view height asks for 10 px more.
+        let (mut h, mut g) = (360u32, 0u8);
+        let mut steps = 0;
+        for _ in 0..50 {
+            let next = follow_height(h, h + 10, 630, &mut g);
+            if next != h {
+                steps += 1;
+            }
+            h = next;
+        }
+        assert_eq!((steps, h), (MAX_GROWTH as usize, 360 + 10 * MAX_GROWTH as u32));
+    }
+
+    fn l(h: u32, up: bool, down: bool) -> Layout {
+        Layout { h, up, down }
+    }
+
+    /// A view as the Theme page keeps it, fed reports; returns the height after each.
+    fn feed(v: &mut SettingsView, window_h: f32, reports: &[Layout]) -> Vec<u32> {
+        let max = max_page_height(window_h, 1.0);
+        if v.height == 0 {
+            v.height = DEFAULT_H;
+        }
+        reports
+            .iter()
+            .map(|r| {
+                v.layout = Some(*r);
+                v.follow(1200, max);
+                v.height
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_view_takes_a_report_once_and_a_window_change_applies_the_last_one() {
+        let mut v = SettingsView::default();
+        // short page: 360 -> 330, a repeat of it changes nothing
+        assert_eq!(feed(&mut v, 900.0, &[l(330, false, false), l(330, false, false)]), [330, 330]);
+        // the page then reports the view's height (330) again, with other scroll room: still 330
+        assert_eq!(feed(&mut v, 900.0, &[l(330, true, false)]), [330]);
+        // tall page, small window: capped; a bigger window lets it grow to the new cap
+        let mut v = SettingsView::default();
+        assert_eq!(feed(&mut v, 600.0, &[l(1500, false, true)]), [420]);
+        assert!(!v.follow(1200, max_page_height(600.0, 1.0)), "the same inputs change nothing");
+        assert!(v.follow(1200, max_page_height(1000.0, 1.0)));
+        assert_eq!(v.height, 700);
+        // the window shrinks below the height: clamped
+        assert!(v.follow(1200, max_page_height(600.0, 1.0)));
+        assert_eq!(v.height, 420);
+    }
+
+    #[test]
+    fn the_wheel_goes_to_the_page_only_where_it_can_scroll() {
+        let room = |up, down| Some(Room { up, down });
+        // no report yet: the page's (as before the report existed)
+        assert!(page_takes_wheel(-60.0, None) && page_takes_wheel(60.0, None));
+        // a page that does not scroll: never
+        assert!(!page_takes_wheel(-60.0, room(false, false)) && !page_takes_wheel(60.0, room(false, false)));
+        // at the top (room down only): wheel down (dy < 0) is the page's, wheel up is the tab's
+        assert!(page_takes_wheel(-60.0, room(false, true)));
+        assert!(!page_takes_wheel(60.0, room(false, true)));
+        // at the bottom: the other way round
+        assert!(page_takes_wheel(60.0, room(true, false)));
+        assert!(!page_takes_wheel(-60.0, room(true, false)));
+        // a horizontal turn is the page's (the tab has no horizontal scroll)
+        assert!(page_takes_wheel(0.0, room(false, false)));
+    }
+
+    #[test]
+    fn a_wheel_turn_the_page_cannot_use_is_left_to_the_tab_and_not_forwarded() {
+        let mut fw = Forwarder::default();
+        let inside = Pos2::new(150.0, 100.0);
+        let r = page_rect();
+        let wheel = |dy: f32| Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, dy), modifiers: Modifiers::NONE };
+        let mut go = |fw: &mut Forwarder, ev: Event, room: Option<Room>| {
+            let mut out = Vec::new();
+            fw.translate(&FrameIn { events: &[ev], rect: r, pointer: Some(inside), time: 1.0, room }, &|p| r.contains(p), &mut out);
+            out
+        };
+        // no room at all: nothing forwarded, the tab keeps the turn
+        let out = go(&mut fw, wheel(-1.0), Some(Room { up: false, down: false }));
+        assert!(out.is_empty() && fw.pass_wheel, "{out:?}");
+        // room down: the page takes it, and the latch is off again
+        let out = go(&mut fw, wheel(-1.0), Some(Room { up: false, down: true }));
+        assert_eq!(out.len(), 1);
+        assert!(!fw.pass_wheel);
+        // the page is at its bottom: the next turn down passes on, a turn up is still the page's
+        let at_bottom = Some(Room { up: true, down: false });
+        assert!(go(&mut fw, wheel(-1.0), at_bottom).is_empty() && fw.pass_wheel);
+        assert_eq!(go(&mut fw, wheel(1.0), at_bottom).len(), 1);
+        assert!(!fw.pass_wheel);
+        // Ctrl + wheel is swallowed: not forwarded, and the tab does not scroll either
+        let mut fw = Forwarder { pass_wheel: true, ..Default::default() };
+        let out = go(&mut fw, Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: Modifiers::CTRL }, None);
+        assert!(out.is_empty() && !fw.pass_wheel);
     }
 }

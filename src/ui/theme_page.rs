@@ -695,7 +695,7 @@ mod tests {
         for (name, page, ..) in out.iter_mut() {
             page.settings.fake = match *name {
                 "fallback" | "running" => Some(Fake { state: PageState::Running { no_sandbox: None }, picture: true, blocked: false }),
-                "nosandbox" => Some(Fake { state: PageState::Running { no_sandbox: Some("user namespaces are disabled".into()) }, picture: true, blocked: false }),
+                "nosandbox" => Some(Fake { state: PageState::Running { no_sandbox: Some("user namespaces are disabled (kernel.unprivileged_userns_clone=0) and chrome-sandbox is not setuid root".into()) }, picture: true, blocked: false }),
                 "waiting" => Some(Fake { state: PageState::Starting, picture: false, blocked: false }),
                 "starting" => Some(Fake { state: PageState::Failed(why.clone()), picture: false, blocked: false }),
                 "blocked" => page.settings.fake.take(),
@@ -742,6 +742,30 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    /// The settings card's page follows the height the page reports, up to the window's share, and
+    /// the five cards still fit their panes.
+    #[test]
+    fn the_settings_card_follows_the_height_the_page_reports() {
+        use crate::htmltheme::page::Layout;
+        let (_, mut page, mut cfg, state) = states().into_iter().find(|(n, ..)| *n == "running").unwrap();
+        let env = Env { theme_state: state };
+        let ctx = test_render::context();
+        let mut heights = Vec::new();
+        for (report, window_h) in [(None, 900.0), (Some(300), 900.0), (Some(2000), 900.0), (Some(2000), 500.0)] {
+            page.settings.set_layout(report.map(|h| Layout { h, up: false, down: true }));
+            let (out, _) = test_render::run(&ctx, 1235.0, window_h, |ui| page.show(ui, &mut cfg, &env));
+            assert_eq!(check_panes(&out, 1235.0, "theme page running"), 5);
+            heights.push(page.settings.page_height());
+        }
+        // default; the page's own height; the page is taller than fits: 70 % of the window (630);
+        // a smaller window: its 70 % (350, the floor 240 does not apply)
+        assert_eq!(heights, [360, 300, 630, 350]);
+        if let Some(mut t) = page.test.take() {
+            let _ = t.child.kill();
+            let _ = t.child.wait();
         }
     }
 

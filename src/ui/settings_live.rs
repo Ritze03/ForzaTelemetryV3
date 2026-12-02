@@ -21,9 +21,9 @@ use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 use crate::htmltheme::host::PageFrame;
-use crate::htmltheme::page::{Input, PageRunner, PageState, Spec};
+use crate::htmltheme::page::{Input, Layout, PageRunner, PageState, Spec};
 use crate::htmltheme::settings::{self, Settings};
-use crate::ui::settings_view::{Forwarder, FrameIn};
+use crate::ui::settings_view::{follow_height, Forwarder, FrameIn, Room};
 
 const ID: &str = "i16probe";
 
@@ -62,7 +62,9 @@ impl Rig {
         self.t += 0.1;
         let rect = self.rect;
         let mut out = Vec::new();
-        let o = self.fw.translate(&FrameIn { events: &events, rect, pointer: Some(pointer), time: self.t }, &|p| rect.contains(p), &mut out);
+        // The scroll room is the page's own newest report, as in the Theme page.
+        let room = self.runner.layout().map(|l| Room { up: l.up, down: l.down });
+        let o = self.fw.translate(&FrameIn { events: &events, rect, pointer: Some(pointer), time: self.t, room }, &|p| rect.contains(p), &mut out);
         for i in out {
             self.runner.input(i);
         }
@@ -388,4 +390,128 @@ fn a_hung_page_does_not_hold_up_stopping_the_runner() {
     println!("dropping the runner of a hung page took {took:?}");
     let _ = std::fs::remove_file(path);
     assert!(took < Duration::from_millis(1500), "stopping waited for the page: {took:?}");
+}
+
+// ---- the page's height and the wheel (row 288) -----------------------------------------------
+
+/// Wait until the page's layout report satisfies `f`, and return it.
+fn wait_layout(rig: &Rig, what: &str, f: impl Fn(Layout) -> bool) -> Layout {
+    let t0 = Instant::now();
+    loop {
+        if let Some(l) = rig.runner.layout().filter(|l| f(*l)) {
+            return l;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(8), "timed out waiting for {what}; the newest report: {:?}", rig.runner.layout());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Resize the page the way the Theme page does after it chose another height.
+fn resize(rig: &mut Rig, size: [u32; 2]) {
+    rig.runner.resize(size, 1.0);
+    rig.rect = Rect::from_min_size(rig.rect.min, vec2(size[0] as f32, size[1] as f32));
+}
+
+/// A wheel turn of `notches` lines (positive = down: the content moves up) over the page.
+fn wheel(rig: &mut Rig, notches: f32) {
+    let p = rig.at(150.0, 150.0);
+    rig.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -notches), modifiers: Modifiers::NONE }], p);
+}
+
+/// Remove the settings file a probe page made.
+fn finish(rig: Rig) {
+    let path = rig.settings.path().map(|p| p.to_path_buf());
+    drop(rig);
+    if let Some(p) = path {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// A short page reports its own height, the card uses it, and at that height the page reports it again
+/// (so nothing more changes); a page with no room to scroll says so and the wheel is left to the tab.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_short_page_reports_its_height_and_leaves_the_wheel_to_the_tab() {
+    let id = "c288short";
+    let _cleanup = probe_theme(id, "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#191c1f}</style><div style='height:300px'></div><script>onscroll = () => forza.settings.set('scrolled', 1);</script>");
+    let mut rig = start(id, [400, 360]);
+    let l = wait_layout(&rig, "the first report", |l| l.h > 0);
+    println!("short page report: {l:?}");
+    assert_eq!((l.h, l.up, l.down), (300, false, false));
+    let mut grown = 0;
+    assert_eq!(follow_height(360, l.h, 630, &mut grown), 300, "the card shrinks to the page");
+    // At the new height the page reports 300 again: the rule has nothing to do.
+    resize(&mut rig, [400, 300]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.runner.layout().map(|l| l.h), Some(300));
+    assert_eq!(follow_height(300, 300, 630, &mut grown), 300);
+    // The wheel: no room either way, so nothing is forwarded and the tab keeps the turn.
+    let room = rig.runner.layout().map(|l| Room { up: l.up, down: l.down });
+    assert_eq!(room, Some(Room { up: false, down: false }));
+    wheel(&mut rig, 3.0);
+    assert!(rig.fw.pass_wheel, "a page that cannot scroll leaves the wheel to the tab");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.value("scrolled"), None, "the page did not get the wheel");
+    finish(rig);
+}
+
+/// A tall page: the report is its full height, the card caps it, the wheel scrolls inside while there
+/// is room and is left to the tab at the end (and at the top for a turn up).
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_tall_page_is_capped_and_the_wheel_scrolls_inside_until_its_end() {
+    let id = "c288tall";
+    let _cleanup = probe_theme(id, "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#191c1f}body{height:1000px}</style><script>onscroll = () => forza.settings.set('scrolled', Math.round(scrollY));</script>");
+    let mut rig = start(id, [400, 360]);
+    let l = wait_layout(&rig, "the first report", |l| l.h > 0);
+    println!("tall page report: {l:?}");
+    assert_eq!((l.h, l.up, l.down), (1000, false, true));
+    let mut grown = 0;
+    assert_eq!(follow_height(360, l.h, 500, &mut grown), 500, "capped at the maximum");
+    resize(&mut rig, [400, 500]);
+    // Room down: the wheel goes to the page and scrolls it.
+    wheel(&mut rig, 3.0);
+    assert!(!rig.fw.pass_wheel);
+    rig.until("the page to scroll", |r| r.value("scrolled").and_then(|v| v.as_f64()).is_some_and(|v| v > 50.0));
+    // Scrolled to the end: no room down any more (the report follows), the next turn down is the tab's.
+    for _ in 0..12 {
+        wheel(&mut rig, 5.0);
+    }
+    let l = wait_layout(&rig, "the page at its end", |l| !l.down && l.up);
+    println!("report at the end: {l:?}");
+    assert_eq!(l.h, 1000, "scrolling does not change the content height");
+    std::thread::sleep(Duration::from_millis(900));
+    let at_end = rig.value("scrolled").and_then(|v| v.as_f64());
+    wheel(&mut rig, 3.0);
+    assert!(rig.fw.pass_wheel, "at its end the page leaves a turn down to the tab");
+    // ... while a turn up is still the page's.
+    wheel(&mut rig, -3.0);
+    assert!(!rig.fw.pass_wheel);
+    rig.until("the page to scroll back up", |r| r.value("scrolled").and_then(|v| v.as_f64()) < at_end);
+    finish(rig);
+}
+
+/// A page that fills its view (`min-height: 100vh`) reports the view's height whatever it is: the rule
+/// never raises the card from that, so the two do not chase each other.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_page_that_fills_its_view_does_not_make_the_card_grow() {
+    let id = "c288fill";
+    let _cleanup = probe_theme(id, "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#191c1f}body{min-height:100vh}</style><div style='height:200px'></div><script>forza.settings.set('x', 1);</script>");
+    let mut rig = start(id, [400, 360]);
+    let l = wait_layout(&rig, "the first report", |l| l.h > 0);
+    println!("100vh page report at 360: {l:?}");
+    assert_eq!(l.h, 360);
+    let mut grown = 0;
+    assert_eq!(follow_height(360, l.h, 630, &mut grown), 360);
+    // Whatever height the card has, the report equals it: no growth, however often.
+    let mut h = 360;
+    for next in [420, 500, 300] {
+        resize(&mut rig, [400, next]);
+        wait_layout(&rig, "the report at the new height", |l| l.h == next);
+        h = follow_height(h, next, 630, &mut grown);
+    }
+    assert_eq!(h, 300, "it follows the card; it never asks for more");
+    assert_eq!(grown, 0);
+    finish(rig);
 }

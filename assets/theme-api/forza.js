@@ -6,10 +6,15 @@
 // a text to the app, and keeps the function it returns, `deliver(kind, json)`, in Rust: the page
 // only ever gets `window.forza`, never `send` or `deliver`.
 //
+// A second argument, `sendLayout` (string -> nothing), is only given for a settings page shown
+// inside the app (top frame): it is the channel of the layout reporter below, which tells the
+// app the page's content height and whether the wheel can still scroll it. It is no API of the
+// page; the page only feels it through the reports being sent.
+//
 // Adding to the API later means: add a member to `forza` below and, if the app pushes something
 // new into the page, a handler under `handlers` (the helper delivers a message of kind K by
 // calling `handlers[K](json)`).
-(function (send) {
+(function (send, sendLayout) {
   "use strict";
 
   // Everything the API relies on is captured now, so a page that later replaces JSON.parse,
@@ -256,6 +261,91 @@
       if (i >= 0) settingsListeners.splice(i, 1);
     };
   }
+
+  // ---- layout reporter (a settings page shown in the app) ---------------------------------
+
+  // The app shows the settings page in a card and sizes the card to the page. For that it needs
+  // two things, sent as the text "h,up,down" through `sendLayout` whenever either changes (at
+  // most every 40 ms): h = the page's content height in CSS px, up / down (1 or 0) = whether a
+  // wheel turn over the pointer can still scroll something up / down (the app then lets the wheel
+  // scroll its own tab when the page cannot). h is the document element's own height when the
+  // page fits its view (a page that fills the view with `min-height: 100vh` thus reports the view's
+  // height, which the app does not take as "grow"), else the scroll height.
+  function startLayoutReporter() {
+    const doc = globalThis.document;
+    const Observer = globalThis.ResizeObserver;
+    const addEvt = globalThis.EventTarget && globalThis.EventTarget.prototype.addEventListener;
+    if (!doc || !computedStyle || !addEvt) return;
+    const THROTTLE_MS = 40;
+    let timer = 0;
+    let last = "";
+    let hovered = null; // the element under the pointer; null when the pointer is outside the page
+
+    // Chromium hands a wheel turn to the innermost scrollable element that can move that way, then
+    // to its parents, last to the page: so "there is room" means any of them can move.
+    function measureRoom(de) {
+      let up = false;
+      let down = false;
+      const rootOverflow = computedStyle(de).overflowY;
+      const bodyIsViewport = rootOverflow === "visible"; // `overflow` of body then belongs to the viewport
+      for (let el = hovered; el && el !== de; el = el.parentElement) {
+        if (el === doc.body && bodyIsViewport) continue;
+        if (el.scrollHeight <= el.clientHeight + 1) continue;
+        const oy = computedStyle(el).overflowY;
+        if (oy !== "auto" && oy !== "scroll" && oy !== "overlay") continue;
+        if (el.scrollTop > 0) up = true;
+        if (el.scrollTop + el.clientHeight < el.scrollHeight - 1) down = true;
+      }
+      const viewportOverflow = bodyIsViewport && doc.body ? computedStyle(doc.body).overflowY : rootOverflow;
+      const se = doc.scrollingElement;
+      if (se && viewportOverflow !== "hidden" && viewportOverflow !== "clip") {
+        if (se.scrollTop > 0) up = true;
+        if (se.scrollTop + se.clientHeight < se.scrollHeight - 1) down = true;
+      }
+      return [up, down];
+    }
+
+    function measure() {
+      timer = 0;
+      const de = doc.documentElement;
+      if (!de) return;
+      let h = de.scrollHeight;
+      if (h <= de.clientHeight + 1) h = de.getBoundingClientRect().height;
+      const room = measureRoom(de);      const key = Math.ceil(h) + "," + (room[0] ? 1 : 0) + "," + (room[1] ? 1 : 0);
+      if (key === last) return;
+      last = key;
+      sendLayout(key);
+    }
+
+    function schedule() {
+      if (!timer) timer = setTimer(measure, THROTTLE_MS);
+    }
+
+    function start() {
+      if (Observer && doc.documentElement) {
+        const ro = new Observer(schedule);
+        ro.observe(doc.documentElement);
+        if (doc.body) ro.observe(doc.body);
+      }
+      schedule();
+    }
+
+    if (doc.readyState === "loading") addEvt.call(doc, "DOMContentLoaded", start);
+    else start();
+    addEvt.call(globalThis, "load", schedule);
+    addEvt.call(globalThis, "resize", schedule);
+    addEvt.call(doc, "scroll", schedule, true);
+    addEvt.call(doc, "mouseover", function (e) {
+      hovered = e.target && e.target.nodeType === 1 ? e.target : null;
+      schedule();
+    }, true);
+    addEvt.call(doc, "mouseout", function (e) {
+      if (!e.relatedTarget) hovered = null;
+      schedule();
+    }, true);
+  }
+
+  if (typeof sendLayout === "function") startLayoutReporter();
 
   // ---- app -> page ------------------------------------------------------------------------
 

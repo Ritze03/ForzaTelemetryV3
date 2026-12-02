@@ -107,6 +107,25 @@ for what works there. It gets the same `forza` object with these differences: `f
 refused, and **`forza.data` is `null` and `onData` is never called** (the page is a form; show your own
 sample values if you want a preview).
 
+**Size and layout of the page.** The page is as wide as the card in the app: anything from 240 CSS px
+to a very wide window (1200 px and more is common), so design it responsively: a media query or a
+flexible grid, for example one column of setting rows below about 900 px and two columns above, with
+the label and its control kept together in a row (the example theme does this). **The card follows
+your page's height**: it is as high as your content, at least 120 px and at most about 70 % of the
+window (never less than 240 px); beyond that the page scrolls inside the card. So:
+
+* let the page be as high as its content. Do not give `html` or `body` a `height` or `min-height` of
+  100 % or `100vh`: a page that fills its view says "as high as the view", which the card cannot tell
+  from "exactly fits", and it then keeps the height it has (it never grows from it). Your page's
+  background still fills the card: set it on `html` or `body` (it paints the whole view);
+* a page whose content gets taller when its view does (`min-height: calc(100vh + 10px)`) is followed
+  a few steps and then left alone; do not do that;
+* the card height can depend on the width (a grid that wraps gets taller), not the other way round;
+* **the wheel:** a turn over your page scrolls your page when it can scroll that way; when it cannot
+  (the page does not scroll, or is at its top or bottom) the turn scrolls the app's own page, so a
+  settings page that fits needs no care. A scrolling element inside your page (`overflow: auto`,
+  a `<textarea>`) works the same way: it takes the turns until it is at its end.
+
 **Controls that do not work on this page.** The page is drawn into a picture by a Chromium that has
 no window, so everything the browser would open **outside the page** is never shown, and the click
 does nothing:

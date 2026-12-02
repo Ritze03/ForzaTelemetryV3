@@ -134,10 +134,13 @@ pub struct State {
     console: Mutex<Budget>,
     blocked: Mutex<Budget>,
     calls: Mutex<Budget>,
+    layouts: Mutex<Budget>,
+    /// A settings page in the app: its `layout` reports are passed on (else they are dropped).
+    report_layout: bool,
 }
 
 impl State {
-    pub fn new(shm: proto::Shm, size: (i32, i32), scale: f32, out: Out, theme: Option<ThemeCfg>, report_delivery: bool) -> Self {
+    pub fn new(shm: proto::Shm, size: (i32, i32), scale: f32, out: Out, theme: Option<ThemeCfg>, report_delivery: bool, report_layout: bool) -> Self {
         let now = Instant::now();
         Self {
             shm: Mutex::new(shm),
@@ -156,6 +159,8 @@ impl State {
             console: Mutex::new(Budget::new(200, now)),
             blocked: Mutex::new(Budget::new(50, now)),
             calls: Mutex::new(Budget::new(500, now)),
+            layouts: Mutex::new(Budget::new(40, now)),
+            report_layout,
         }
     }
 
@@ -1147,6 +1152,11 @@ wrap_client! {
                     pump(&self.state);
                     1
                 }
+                "forza.layout" => {
+                    let body = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                    self.layout(&body);
+                    1
+                }
                 "forza.call" => {
                     let body = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
                     self.call(&body);
@@ -1159,6 +1169,20 @@ wrap_client! {
 }
 
 impl WebClient {
+    /// The settings page's layout report (`forza.js`'s reporter, only when the app asked for it):
+    /// parse it strictly again (the renderer is not trusted), apply the rate limit, pass it on.
+    fn layout(&self, body: &str) {
+        let s = &self.state;
+        if !s.report_layout {
+            return;
+        }
+        if let Ok(line) = ctl::layout_line(body) {
+            if matches!(s.layouts.lock().unwrap().take(Instant::now()), Take::Allow { .. }) {
+                s.out.line(line);
+            }
+        }
+    }
+
     /// A page call: check it again (the renderer is not trusted), apply the rate limit, pass it on.
     fn call(&self, body: &str) {
         let s = &self.state;

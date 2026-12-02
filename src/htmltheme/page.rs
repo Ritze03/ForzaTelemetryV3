@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
 
+pub use super::host::Layout;
 use super::host::{Host, HostEvent, Page, PageCursor, PageFrame, READY_TIMEOUT};
 use super::settings::Settings;
 use crate::i18n::tr;
@@ -133,6 +134,8 @@ struct St {
     selection: Option<String>,
     /// The helper refused the page's request for an address on the internet.
     blocked: bool,
+    /// The page's newest layout report (content height, scroll room); `None` before the first.
+    layout: Option<Layout>,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -164,6 +167,7 @@ impl PageRunner {
             st.cursor = PageCursor::Default;
             st.selection = None;
             st.blocked = false;
+            st.layout = None;
         });
         let _ = self.tx.send(Ctl::Start(spec));
     }
@@ -208,6 +212,11 @@ impl PageRunner {
     /// The selected text the helper answered a [`Input::Copy`] with, once.
     pub fn take_selection(&self) -> Option<String> {
         self.read(|st| st.selection.take(), None)
+    }
+
+    /// The page's newest layout report (kept, not taken: the card compares it with what it used).
+    pub fn layout(&self) -> Option<Layout> {
+        self.read(|st| st.layout, None)
     }
 
     /// Did the helper refuse a request of the page for an address on the internet?
@@ -334,6 +343,7 @@ fn manage(shared: Arc<Shared>, rx: channel::Channel<Ctl>, wake: Wake) {
                 HostEvent::Cursor(c) => set(&mut |st| st.cursor = c),
                 HostEvent::Selection(text) => set(&mut |st| st.selection = Some(text.clone())),
                 HostEvent::Blocked => set(&mut |st| st.blocked = true),
+                HostEvent::Layout(l) => set(&mut |st| st.layout = Some(l)),
                 HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement => {}
             }
         }

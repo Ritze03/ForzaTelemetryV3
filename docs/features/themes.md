@@ -1575,13 +1575,79 @@ theme changed to one without a page); the grace keeps a quick look elsewhere fro
 Works with either renderer and without the game. Measured: leaving the page, helper count 1 to 0
 within 3.5 s; returning, 0 to 1; closing the app leaves no `forza-web` and nothing in `/dev/shm`.
 
-**Size and picture.** The page is as wide as the card's inner width and as high as 55 % of the window
-(360 to 640 CSS px; width at least 240; the picture, CSS px times scale, is capped at 3840 x 2400,
-one frame at most about 37 MB). The resize is sent 150 ms after the card stopped changing size. HiDPI:
+**Size and picture.** The page is as wide as the card's inner width (at least 240 CSS px) and as high as
+**its own content** (row 288, "Height and wheel" below), at least 120 and at most 70 % of the window
+(at least 240 px) beyond which it scrolls inside itself; the picture, CSS px times scale, is capped at
+3840 x 2400, one frame at most about 37 MB. A change of width or of the maximum (a window being
+dragged) is sent to the helper 150 ms after it stopped changing; a new height from the page's own
+report is sent at once. HiDPI:
 `resize` carries `scale` (`pixels_per_point`, 0.5 to 4) and the helper reports it as the screen's device
 scale factor, so text is sharp; the card draws the texture on the pixel grid (one texel per physical
 pixel). The texture is uploaded only when a new frame arrived. Where the page is transparent the
-card's field colour shows. A page taller than the card scrolls inside it.
+card's field colour shows. A page taller than the maximum scrolls inside the card.
+
+**Height and wheel (row 288).** The card is as high as the page's content and the wheel is the tab's
+wherever the page cannot use it. Both need to know things only the page knows, so a small script
+reports them (the **layout reporter**, at the end of `assets/theme-api/forza.js`):
+
+* *Page to app.* The helper starts with `--forza-report-layout` (the app passes it for
+  `Page::Settings` only), puts `forza.layout` into the browser's `extra_info`, and the render
+  process then calls `forza.js` with a second argument, `sendLayout` (a native function; only the
+  top frame of the settings page gets it, and only `forza.js` holds it: the page has no way to call
+  it, it only feels the reports). The reporter sends the text `h,up,down` through it, at most every
+  40 ms and only when it changed, after the document loaded, on a `ResizeObserver` of the html and
+  body elements, on a window `resize`, on a `scroll` anywhere in the page (capture phase, so a nested
+  scroller counts) and on `mouseover` / `mouseout` (the element under the pointer). The browser
+  process parses it strictly (`ctl::layout_line`: three comma separated members, a finite height
+  clamped to `0..=100000` and rounded up, two flags that are exactly `0` or `1`; anything else is
+  dropped), rate limits it (40 per second) and ignores it unless it was started with the flag, then
+  writes the line `{"t":"layout","h":N,"up":bool,"down":bool}`. The app reads it again
+  (`host::Layout::parse`: all three members present and of the right type, finite height, clamped)
+  into `HostEvent::Layout`, which `PageRunner` keeps (`layout()`, newest wins; reset when the page
+  restarts).
+* *`h`* is `documentElement.scrollHeight` when the page overflows its view, else the html element's own
+  box height (`getBoundingClientRect`). *Why not `scrollHeight` alone:* it is never less than the view's
+  height, so a short page in a tall view would report the view and never shrink. *Why the html box:*
+  with an auto height it is the content's.
+* *`up` / `down`* are whether the wheel can still move something under the pointer: the pointer's
+  element and its ancestors that scroll (`overflow-y` auto / scroll / overlay with more content than
+  box) and the page itself (unless `overflow` is hidden on the viewport), at the top / the bottom or
+  not. Chromium gives a turn to the innermost scroller that can move that way and then to its parents,
+  so "any of them can". Without a pointer over the page it is the page's own scroll room.
+
+*The height rule* (`settings_view::follow_height`, pure and unit tested; state kept in
+`SettingsView::follow`): the card chooses the page's height from each new report.
+(1) a report **equal** to the current height says nothing and the height stays (the content either fits
+exactly or fills the view, `min-height: 100vh`, and the content cannot be told from the view: this is
+what keeps the card and the page from chasing each other; the report is the height rounded up, so
+content 0.6 px over the view reports one more and the overflow, which would show a scrollbar, is
+followed once). (2) A smaller report shrinks the card to it (at least 120 px). (3) A bigger one grows it
+to at most the maximum (70 % of the window, at least 240 px, and the picture cap), and **at most six times
+in a row** (the count restarts when a report is equal or smaller, or the width or the maximum
+changes): a page whose content follows its view (`min-height: calc(100vh + 10px)`) would otherwise
+grow to the maximum one step at a time. The page's height may depend on its width (a wrapped grid),
+not on the height we give it: the helper's view is the card's width times the chosen height, and the
+number reported is the content's. A height change from a report is sent to the helper at once; the
+height of the last card is kept per theme while the card is away, so coming back starts at that size
+and not at the default 360 px (no flash of another height). First show: the default 360 px, then
+usually one resize within about 100 ms after the page loaded. A new maximum (window resized) re-applies
+the last report, debounced like a width change. *Why a report and not measuring from outside:* only
+the page knows its layout; the alternatives (a fixed share of the window, as before: part of the
+card empty, its lower end below the window for a short page) were what this replaced.
+
+*The wheel rule* (`settings_view::page_takes_wheel`, in `Forwarder::translate`): a wheel turn over
+the page goes to the page when it can scroll that way (`dy` > 0, content moves down, needs `up`;
+`dy` < 0 needs `down`), else it is **not forwarded and the outer scroll area scrolls** (the app zeroes
+its scroll delta only while the page takes the turns: `Forwarder::pass_wheel`). With no report yet,
+or a turn with no vertical part, the page gets it. The app decides from the last report, so there is
+no round trip per wheel event; the report arrives when the room changes, before the next turn. At
+the end of a page the turn passes on at once (no pause as in a browser). Ctrl + wheel over the page is
+swallowed (it is a zoom elsewhere). *Why the old rule went:* "the wheel over the page is the page's"
+made a page that does not scroll a dead zone, with the card full width (so most of the tab), the tab
+could not be scrolled with the pointer over it. Live proof: `ui::settings_live` (a short page reports
+its height, has no room, a turn is left to the tab; a tall page is capped, a turn scrolls inside,
+at the end the turn down passes on and a turn up is still the page's; a `min-height: 100vh` page
+reports the view's height at every size and the rule never grows from it).
 
 **Card states** (`tr()`, German in `i18n.rs`): theme has no settings page; the helper (`forza-web`) is
 missing; the runtime is missing; the runtime is downloading; starting (spinner); running (picture, a
@@ -1621,10 +1687,10 @@ card maps it to an egui cursor icon and applies it only while the pointer is ove
   inside the page), a 2 px accent ring shows the focus and a hint line says how to leave. App
   hotkeys (global ones) are not egui's keys and are not swallowed. *Why click-to-focus:* typing into
   the app must never reach a page by accident, and the ring makes the state visible.
-* The wheel over the page is the page's: the outer scroll area is not also moved (`smooth_scroll_delta`
-  is zeroed while the pointer is over it). *Why:* a double scroll is worse than a stalled one. Known
-  limit: a page that does not scroll swallows the wheel over its rectangle; move the pointer to the
-  card's border or use the scrollbar. Ctrl+wheel is dropped (a zoom).
+* The wheel over the page is the page's **while it can scroll that way**: the outer scroll area is
+  not also moved (`smooth_scroll_delta` is zeroed). *Why:* a double scroll is worse than a stalled
+  one. When the page has no room in the turn's direction (it does not scroll, or sits at its top /
+  bottom) the turn is the tab's, see "Height and wheel (row 288)". Ctrl+wheel is dropped (a zoom).
 * The helper suppresses everything that would leave the picture: the context menu (disabled),
   JavaScript dialogs, file choosers (`on_file_dialog` cancels), downloads, new windows and printing
   (cancelled), `requestPointerLock` / `requestFullscreen` (removed from `Element.prototype` by the
@@ -1665,6 +1731,24 @@ into the Driver name field changes the file, the wheel scrolls a tall probe page
 `--test-overlay example` next to the app shows a change within 1 s. CPU (debug, headless, the app
 repaints continuously: about 101 % of a core in every state, card or not): helper tree 0.2 % idle with
 the card open, 0.4 % with the pointer moving over it, 0 % with the card hidden.
+
+**Proof (row 288: height and wheel).** Unit tests: `settings_view::tests` (height rule: short page,
+tall page capped, equal report ignored, a one-pixel overflow followed, the `calc(100vh + 10px)` page
+followed six steps then left alone, a window change re-applies the last report; the wheel decision and
+the translator leaving a turn to the tab; ctrl + wheel swallowed), `ctl` (strict parsing of the
+report), `host` (`Layout::parse`), `theme_page` (the card follows reported heights up to 70 % of the
+window). Live (`ui::settings_live`, real helper): the reports of a short, a tall and a
+`min-height: 100vh` page, and the wheel rule against the real page. Real app in headless sway
+(debug build), at 1280 x 900 the whole card is visible without scrolling and ends under the Reset
+button (page 306 px high, no empty area); at 1280 x 600 the wheel over the card scrolls the tab (the
+page cannot scroll) down to the end of the card; with a tall probe theme the wheel scrolls the page
+(card and tab stay where they are) until its end, then the tab; at 700 and 760 px wide the example
+is one column with the colour row on one line, no scrollbar in the page (a first version of the
+rule treated a report 1 px over the view as "equal" and left a 0.6 px overflow with a scrollbar;
+found in this picture, hence the exact-equality rule); a click on a swatch changes `accent` in
+`theme-settings/example.json`, typed text changes `driver`, in one input run "ab", Escape, "cd" only
+"ab" arrives. The sandbox hint of the card wraps like the Renderer card's (seen with the sandbox
+forced off, at 700 px and with a long reason in the pane-fit test).
 
 ### Proof (F286: fixes after an independent check; headless)
 
@@ -1723,7 +1807,8 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
           [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]
           [--forza-url=URL]                                   (phase A only)
           [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]
-                                 [--forza-report-delivery] [--forza-wait-settings]]
+                                 [--forza-report-delivery] [--forza-wait-settings]
+                                 [--forza-report-layout]]
 ```
 
 | Argument | Meaning |
@@ -1733,6 +1818,7 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
 | `--forza-page=REL` | The page to open, relative to DIR. Default `index.html`. An absolute path, `..`, a backslash or NUL is refused at start (exit code 2). A page that does not exist is not an error at start: the helper shows an empty transparent frame, sends `loaded` with status 404 and an `error` of kind `not-found`. |
 | `--forza-report-delivery` | A flag without value (I8). The helper sends a `delivered` line after the page has handled a data frame. Used by `--screenshot`; the overlay does not pass it. |
 | `--forza-wait-settings` | A flag without value (I15). Before the browser is created, wait up to 5 s for the first `settings` line and hand its text to the render process, so the page has `forza.settings.values` at its first script. Without the line the page starts with `{}` and a warning is printed. The app always passes it. |
+| `--forza-report-layout` | A flag without value (row 288). The page is a settings page shown in the app: its `forza.js` gets the layout reporter, and the helper passes its reports on as `layout` lines (below). The app passes it for `Page::Settings` only. |
 | `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss **to addresses outside this machine and the local network**, through the helper's own allow-list proxy; everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
 
 Exit codes: 0 after `quit`, EOF on stdin or a closed control channel; 2 usage error (bad
@@ -1793,6 +1879,7 @@ those two plain words are accepted in both modes.
 | `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a navigation of a frame. With the network granted the proxy reports too, with `url` `proxy:host:port` and `why` `not requested by the page` or `resolves to a local address`. The URL is the page's own text: show it in a problem list, never act on it. |
 | `{"t":"error","kind":"...","msg":"..."}` | A problem. `kind`: `command` (bad line from the app), `call` (a page call the helper refused), `not-found` (a theme file or page that does not exist or was refused), `load` (the page failed to load; the helper then shows `about:blank`), `renderer-terminated` (the page's process crashed or was killed: the page is gone, the helper is alive; send `reload`). |
 | `{"t":"cursor","c":"pointer"}` / `{"t":"selection","text":"..."}` | I16: the pointer the page asks for (a fixed set of names, only when it changes) / the answer to `copy`. |
+| `{"t":"layout","h":N,"up":bool,"down":bool}` | Row 288, only with `--forza-report-layout`: the settings page's content height in CSS px (a whole number, 0 to 100000) and whether the wheel can still scroll something under the pointer up / down. Sent when it changes, at most 40 per second (`layouts` budget; no `suppressed` line). The text comes from the page's own script, so it is parsed strictly again (`ctl::layout_line`) and the app validates it a third time. See "Height and wheel (row 288)". |
 | `{"t":"resized","w":W,"h":H}` | The first frame of the new size was published (after `resize`). |
 | `{"t":"paused"}` / `{"t":"resumed"}` | `pause` / `resume` took effect. |
 | `{"t":"delivered","ns":N}` | Only with `--forza-report-delivery` (I8, the screenshot mode): the page's `onData` callbacks for the data frame sent last have run (the page's `forza.ack` arrived), `ns` on the helper's monotonic clock. |

@@ -39,6 +39,9 @@ thread_local! {
     /// before the first page exists) and from every `settings` message since. A page is created
     /// with it delivered before any of its scripts run.
     static LAST_SETTINGS: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The browser was created for a settings page shown in the app (`EXTRA_LAYOUT`): its pages
+    /// get the layout reporter of `forza.js`.
+    static REPORT_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The revision at the start of a settings text (`{"rev":N,...`), 0 when there is none.
@@ -48,6 +51,10 @@ fn settings_rev(text: &str) -> u64 {
 
 /// The key of the settings text in the browser's `extra_info` (`main.rs` sets it, `on_browser_created` reads it).
 pub const EXTRA_SETTINGS: &str = "forza.settings";
+
+/// The key in `extra_info` that makes the helper give the page's `forza.js` a layout reporter
+/// (`main.rs` sets it for `--forza-report-layout`, `on_browser_created` reads it).
+pub const EXTRA_LAYOUT: &str = "forza.layout";
 
 fn text(s: &CefStringUserfree) -> String {
     CefString::from(s).to_string()
@@ -89,6 +96,40 @@ wrap_v8_handler! {
     }
 }
 
+// `sendLayout(text)`: page -> browser process, the layout reporter's own channel (`h,up,down`, see
+// `ctl::layout_line`). Only handed to `forza.js` of a settings page in the app, and only
+// `forza.js` holds it; the browser process parses the text strictly and rate-limits it.
+wrap_v8_handler! {
+    struct LayoutHandler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> c_int {
+            let Some(arg) = arguments.and_then(|a| a.first()).and_then(|v| v.as_ref()) else { return 1 };
+            if arg.is_string() != 1 {
+                return 1;
+            }
+            let body = text(&arg.string_value());
+            if body.len() > 64 {
+                return 1;
+            }
+            let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame()) else { return 1 };
+            let Some(mut msg) = process_message_create(Some(&CefString::from("forza.layout"))) else { return 1 };
+            if let Some(args) = msg.argument_list() {
+                args.set_string(0, Some(&CefString::from(body.as_str())));
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+            }
+            1
+        }
+    }
+}
+
 /// Call `deliver(kind, payload)` inside `context`.
 fn deliver(context: &V8Context, deliver: &V8Value, kind: &str, payload: &str) {
     let mut context = context.clone();
@@ -114,7 +155,12 @@ fn install(browser: i32, frame: &Frame, context: &mut V8Context) {
         return;
     };
     let Some(send) = v8_value_create_function(Some(&CefString::from("send")), Some(&mut SendHandler::new())) else { return };
-    let Some(d) = factory.execute_function_with_context(Some(context), None, Some(&[Some(send)])).filter(|d| d.is_function() == 1) else {
+    // The second argument is the layout reporter's channel: a settings page in the app, top frame only.
+    let mut args = vec![Some(send)];
+    if REPORT_LAYOUT.get() && frame.is_main() == 1 {
+        args.extend(v8_value_create_function(Some(&CefString::from("sendLayout")), Some(&mut LayoutHandler::new())).map(Some));
+    }
+    let Some(d) = factory.execute_function_with_context(Some(context), None, Some(args.as_slice())).filter(|d| d.is_function() == 1) else {
         eprintln!("forza-web: forza.js threw while starting");
         return;
     };
@@ -178,6 +224,9 @@ wrap_render_process_handler! {
         // passed along when it created it.
         fn on_browser_created(&self, _browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
             if let Some(extra) = extra_info {
+                if extra.has_key(Some(&CefString::from(EXTRA_LAYOUT))) == 1 {
+                    REPORT_LAYOUT.set(true);
+                }
                 let key = CefString::from(EXTRA_SETTINGS);
                 if extra.has_key(Some(&key)) == 1 {
                     let json = text(&extra.string(Some(&key)));

@@ -357,6 +357,31 @@ pub fn selection_line(text: &str) -> String {
 /// The longest selection handed to the app (characters).
 pub const MAX_SELECTION: usize = 16 * 1024;
 
+/// The tallest content height the helper reports (CSS px); a bigger number is clamped to it.
+pub const MAX_LAYOUT_H: f64 = 100_000.0;
+
+/// A settings page's layout report (the injected script's `h,up,down` text, which the renderer
+/// sends): the document's content height and whether the wheel can still scroll something under
+/// the pointer up / down. The renderer is not trusted, so the text is parsed strictly here: a
+/// finite height (clamped to `0..=MAX_LAYOUT_H`, rounded up) and two `0`/`1` flags, nothing else.
+pub fn layout_line(text: &str) -> Result<String, String> {
+    let mut it = text.split(',');
+    let (Some(h), Some(up), Some(down), None) = (it.next(), it.next(), it.next(), it.next()) else {
+        return Err("layout report needs three numbers".into());
+    };
+    let h: f64 = h.parse().map_err(|_| "layout height is not a number".to_string())?;
+    let flag = |s: &str| match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("layout flag must be 0 or 1".to_string()),
+    };
+    if !h.is_finite() {
+        return Err("layout height is not finite".into());
+    }
+    let h = h.clamp(0.0, MAX_LAYOUT_H).ceil() as u32;
+    Ok(json!({"t": "layout", "h": h, "up": flag(up)?, "down": flag(down)?}).to_string())
+}
+
 /// The cursor names of a `cursor` line (the CSS names, what the page asked for in `cursor:`).
 /// Every cursor CEF knows maps to one of these, so the app needs no more than this small set.
 pub const CURSORS: &[&str] =
@@ -594,6 +619,7 @@ mod tests {
             suppressed_line("console", 5),
             cursor_line("pointer"),
             selection_line("a\nb \"c\""),
+            layout_line("331.2,0,1").unwrap(),
         ] {
             assert!(!l.contains('\n'), "{l}");
             let v: serde_json::Value = serde_json::from_str(&l).unwrap();
@@ -601,6 +627,18 @@ mod tests {
         }
         let v: serde_json::Value = serde_json::from_str(&console_line("log", "a\nb", "s", 1)).unwrap();
         assert_eq!(v["msg"], "a\nb");
+    }
+
+    #[test]
+    fn layout_reports_are_parsed_strictly_and_clamped() {
+        let v = |t: &str| serde_json::from_str::<serde_json::Value>(&layout_line(t).unwrap()).unwrap();
+        assert_eq!(v("331.2,0,1"), serde_json::json!({"t": "layout", "h": 332, "up": false, "down": true}));
+        assert_eq!(v("0,1,1")["h"], 0);
+        assert_eq!(v("-50,0,0")["h"], 0, "a negative height is clamped");
+        assert_eq!(v("1e12,0,0")["h"], 100_000, "a huge height is clamped");
+        for bad in ["", "1", "1,0", "1,0,1,0", "NaN,0,0", "inf,0,0", "x,0,0", "10,2,0", "10,0,true", "10,0,", "10, 0,0"] {
+            assert!(layout_line(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]

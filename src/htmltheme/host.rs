@@ -84,6 +84,32 @@ pub enum HostEvent {
     /// The helper refused the page's first request to an address on the internet (once per helper):
     /// the Theme page tells the user the network is off for this theme.
     Blocked,
+    /// A settings page's layout report (see [`Layout`]); only when the host was started for a page shown in the app.
+    Layout(Layout),
+}
+
+/// What a settings page shown in the app tells it about itself (the helper's `layout` line, from the
+/// reporter in `assets/theme-api/forza.js`): the content height in CSS px (already clamped by the
+/// helper, clamped again here) and whether the wheel can still scroll something under the pointer
+/// up / down. The Theme page sizes the card from `h` and lets the wheel through to the tab when
+/// there is no room (`ui/settings_view.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub h: u32,
+    pub up: bool,
+    pub down: bool,
+}
+
+/// The tallest content height taken from a report (CSS px).
+pub const MAX_LAYOUT_H: f64 = 100_000.0;
+
+impl Layout {
+    /// From the helper's `{"t":"layout","h":N,"up":b,"down":b}`; `None` when a member is missing or
+    /// the wrong type or the height is not a finite number. The height is clamped to `0..=MAX_LAYOUT_H`.
+    fn parse(m: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let h = m.get("h")?.as_f64().filter(|h| h.is_finite())?;
+        Some(Self { h: h.clamp(0.0, MAX_LAYOUT_H) as u32, up: m.get("up")?.as_bool()?, down: m.get("down")?.as_bool()? })
+    }
 }
 
 /// The pointer shape a page asked for, the helper's small set of names (`ctl::CURSORS` in
@@ -600,6 +626,10 @@ impl Host {
         if allow_network {
             cmd.arg("--forza-allow-network");
         }
+        // A settings page in the app reports its content height and scroll room (`HostEvent::Layout`).
+        if page == Page::Settings {
+            cmd.arg("--forza-report-layout");
+        }
         if screenshot {
             cmd.arg("--forza-report-delivery");
         }
@@ -972,6 +1002,10 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                 let sel = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 HostEvent::Selection(sel.chars().take(MAX_SELECTION).filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect())
             }
+            Some("layout") => match Layout::parse(&m) {
+                Some(l) => HostEvent::Layout(l),
+                None => continue,
+            },
             _ => continue, // resized, paused, resumed, suppressed: nothing to do
         };
         if !send(ev) {
@@ -1164,7 +1198,7 @@ impl Supervisor {
             HostEvent::Loaded(status) if status >= 400 => {
                 self.give_up(tr("the theme's page did not load (status {status})").replace("{status}", &status.to_string()));
             }
-            HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement | HostEvent::Cursor(_) | HostEvent::Selection(_) | HostEvent::Blocked => {}
+            HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement | HostEvent::Cursor(_) | HostEvent::Selection(_) | HostEvent::Blocked | HostEvent::Layout(_) => {}
             HostEvent::Error { kind, msg } if kind == "load" => self.give_up(page_load_failed(&msg)),
             HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
             HostEvent::Eof => {
@@ -1308,6 +1342,17 @@ impl Supervisor {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_layout_report_is_validated_and_clamped() {
+        let p = |s: &str| Layout::parse(serde_json::from_str::<serde_json::Value>(s).unwrap().as_object().unwrap());
+        assert_eq!(p(r#"{"t":"layout","h":331,"up":false,"down":true}"#), Some(Layout { h: 331, up: false, down: true }));
+        assert_eq!(p(r#"{"t":"layout","h":-5,"up":true,"down":true}"#).map(|l| l.h), Some(0));
+        assert_eq!(p(r#"{"t":"layout","h":1e30,"up":true,"down":true}"#).map(|l| l.h), Some(100_000));
+        for bad in [r#"{"h":1,"up":true}"#, r#"{"h":"1","up":true,"down":true}"#, r#"{"h":1,"up":1,"down":true}"#, r#"{"up":true,"down":true}"#, r#"{"h":null,"up":true,"down":true}"#] {
+            assert_eq!(p(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn read_capped_splits_lines_and_drops_long_ones() {

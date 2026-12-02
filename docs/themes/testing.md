@@ -83,9 +83,13 @@ your overlay page, so what you see is what the browser does, not a mock-up. You 
 game and with either renderer; edit your files, then reload the card by switching to another Overlay
 page and back (the page is stopped a moment after the card leaves the screen and started again).
 
-- **Size:** as wide as the card (the width of the window minus the margins; plan for 300 to 1200 CSS
-  px) and 360 to 640 px high, about half the window. A taller page scrolls inside the card. Use
-  `max-width`, flexible grids or a media query; the example stacks its labels under 340 px.
+- **Size:** as wide as the card (the width of the window minus the margins; plan for 240 to 1300 CSS
+  px) and **as high as your content**: the card follows the height your page reports, at least 120 px
+  and at most about 70 % of the window (240 px at least); a taller page scrolls inside the card. It
+  starts at 360 px and settles within a moment. Do not give `html` or `body` `height: 100%` or
+  `min-height: 100vh`: a page that fills its view cannot say how high its content is, and the card
+  then keeps the height it has. Design for the width: flexible grids or a media query (the example has
+  two columns of settings from 900 px, one below, and puts its labels above the controls under 340 px).
 - **Works:** mouse (hover, click, double click, drag, wheel), typing including umlauts and Unicode,
   Tab and Shift+Tab inside the page, arrow keys, Ctrl+A / C / X / V, text fields, checkboxes, radio
   buttons, ranges, buttons, `:hover` and `:focus-visible` styles, `forza.settings` with live updates
@@ -102,7 +106,10 @@ page and back (the page is stopped a moment after the card leaves the screen and
   dialogs (`alert`, `confirm`, `prompt`), file choosers (`<input type="file">`), downloads,
   `window.open`, `window.close`, printing, the context menu, fullscreen and pointer lock. All of
   these are silently refused.
-- **A page that does not scroll swallows the wheel** over its area; the app's own page does not move.
+- **The wheel** over your page scrolls your page while it can scroll that way (also a scrolling
+  element inside it) and the app's own page otherwise: a page that fits, or one that is at its top or
+  bottom, does not stop the app's page from scrolling. Nothing to do on your side. To see both in a
+  small window, make the page taller than the maximum (a tall `div`) and turn the wheel over the card.
 - `forza.data` is `null` here. Anything else works as on the overlay page; a network request is only
   allowed when the user ticked *Allow network access* for your theme, and the card says so when your
   page tried.

@@ -64,6 +64,9 @@ struct Opts {
     allow_network: bool,
     /// Send a `delivered` line when a data frame reached the page (the app's screenshot mode).
     report_delivery: bool,
+    /// A settings page shown inside the app: its script reports the content height and the scroll
+    /// room (`layout` lines), see `ctl::layout_line`.
+    report_layout: bool,
     /// The app sends a `settings` line first: wait for it before creating the page (theme mode).
     wait_settings: bool,
 }
@@ -102,6 +105,7 @@ fn parse_opts() -> Option<Opts> {
         page: arg("forza-page").unwrap_or_else(|| "index.html".to_owned()),
         allow_network: flag("forza-allow-network"),
         report_delivery: flag("forza-report-delivery"),
+        report_layout: flag("forza-report-layout"),
         wait_settings: flag("forza-wait-settings"),
     })
 }
@@ -280,7 +284,7 @@ fn main() -> std::process::ExitCode {
     let Some(opts) = opts else {
         eprintln!(
             "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH [--forza-scale=F] --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
-             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery] [--forza-wait-settings]]"
+             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery] [--forza-wait-settings] [--forza-report-layout]]"
         );
         return std::process::ExitCode::from(2);
     };
@@ -344,7 +348,7 @@ fn main() -> std::process::ExitCode {
     // SAFETY: the mapping lives until the end of main, after CEF has shut down.
     let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
     shm.init(std::process::id());
-    let state = Arc::new(State::new(shm, opts.size, opts.scale, out, theme_cfg, opts.report_delivery));
+    let state = Arc::new(State::new(shm, opts.size, opts.scale, out, theme_cfg, opts.report_delivery, opts.report_layout));
 
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| CefString::from(p.to_string_lossy().as_ref())).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(&opts.profile) {
@@ -428,6 +432,15 @@ fn main() -> std::process::ExitCode {
                 }
             }
             None => eprintln!("forza-web: no settings line from the app within {} s; the page starts without them", SETTINGS_WAIT.as_secs()),
+        }
+    }
+    // A settings page in the app: tell the renderer to give the page's script the layout reporter.
+    if theme_mode && opts.report_layout {
+        if extra_info.is_none() {
+            extra_info = dictionary_value_create();
+        }
+        if let Some(d) = extra_info.as_mut() {
+            d.set_string(Some(&CefString::from(renderer::EXTRA_LAYOUT)), Some(&CefString::from("1")));
         }
     }
     let browser = browser_host_create_browser_sync(
