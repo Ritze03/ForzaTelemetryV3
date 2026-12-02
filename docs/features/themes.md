@@ -73,9 +73,12 @@ fake data by replacing this one function, so a theme cannot tell the difference.
 ### Finding the helper and the runtime
 
 `FORZA_WEB_BIN` (a file), else `forza-web` next to the app executable, else
-`../release/forza-web` (a dev checkout). The runtime (the CEF files, must contain `libcef.so`):
-`FORZA_WEB_RUNTIME`, else `<app data>/web-runtime` (filled by `htmltheme::runtime::install`, see
-"The runtime download (I10)"); it is put on the helper's `LD_LIBRARY_PATH` and
+`../release/forza-web` (a dev checkout). The runtime (the CEF files): `FORZA_WEB_RUNTIME` (that
+folder as it is; it must contain `libcef.so`, a development folder has no marker), else
+`<app data>/web-runtime` (filled by `htmltheme::runtime::install`, see "The runtime download
+(I10)"), which must be `runtime::status()` = `Ready` (the `forza-runtime.json` marker, the same
+rule as the Theme page, so a half-unpacked folder that only has `libcef.so` is "not installed";
+`find_runtime` / `resolve_runtime`); it is put on the helper's `LD_LIBRARY_PATH` and
 passed as `--forza-runtime`. Chromium flags: `FORZA_WEB_FLAGS` if set, else `disable-gpu` (the
 helper then does not touch the real GPU; this is the default because the game owns it), plus
 `ozone-platform=headless` unless `FORZA_WEB_FLAGS` names a platform (I23, see "The sandbox").
@@ -198,7 +201,14 @@ uses; they create nothing) run before the theme is resolved or anything starts. 
 `Cannot start the test mode: ...` and exits **1**. *Why:* the overlay's normal answer to a missing
 helper is a fallback to the built-in HUD with one log line, so a person who asked to test a theme
 would see a HUD that is not theirs and think the theme was broken. `--screenshot` has no fallback
-and fails with the same kind of message when it starts the helper (exit 1). Tested: with
+and fails with the same kind of message when it starts the helper (exit 1). For the **default**
+runtime folder the lookup applies the Theme page's readiness rule (`runtime::status()` = `Ready`,
+the `forza-runtime.json` marker), so a folder with only a `libcef.so` (a half unpack) is refused
+with `the Chromium runtime is not installed (no complete install in <app data>/web-runtime); install
+it on the Overlay tab's Theme page`, in both modes, exit 1; an explicit `FORZA_WEB_RUNTIME` folder
+only needs `libcef.so`. *Why:* without the marker the CLI would start a helper on a half-unpacked
+runtime and fail with a Chromium error nobody can act on. Tested (`host::tests`, and by hand with a
+data dir whose `web-runtime/` holds only `libcef.so`): with
 `FORZA_WEB_BIN` and `FORZA_WEB_RUNTIME` pointing at nothing, `--test-overlay` exits 1 before any
 window (`the Chromium runtime is missing (no libcef.so in ...)` / `FORZA_WEB_BIN=... does not
 exist`), with no display variables set, so no window could have opened.
@@ -1501,8 +1511,16 @@ those two plain words are accepted in both modes.
 `console` 200 lines; `blocked` plus the `error` kinds `call` and `not-found` together 50;
 `call` 500 (a call over the limit is not passed on, its promise is rejected at once with `rate
 limited: too many forza.call messages`). Over the limit, messages are dropped and counted; the
-next one of that kind that gets through is preceded by a `suppressed` line. Calls over 256 KiB or
-with a bad name never reach the app (`error` of kind `call`).
+next one of that kind that gets through is preceded by a `suppressed` line. Calls over 256 KiB,
+with a bad name or with a payload nested deeper than 126 levels never reach the app (`error` of
+kind `call`), but the page is answered: the helper sends the refusal as a `reply` with the call's
+id (taken from the start of the message, `ctl::call_id`), so the Promise rejects at once.
+*Why the depth is checked in the helper:* the app reads each line with serde_json, whose limit
+is 127 levels for this line (the payload plus the line's own object), and a line it cannot parse
+is dropped without a reply, so the page's Promise would hang until its 30 s timeout. The helper's
+`RawValue` accepts any depth, so `ctl::call_line` counts the nesting itself
+(`ctl::MAX_PAYLOAD_DEPTH` = 126, iterative, a test keeps it equal to what serde_json reads) rather
+than raising the app's limit.
 
 #### Ordering, latest wins, ack
 
@@ -1718,8 +1736,10 @@ the helper exits with code 5 rather than run with an open network).
   bounded (4096 authorities; the page chooses them).
 * The proxy resolves the name itself and refuses the connection if **any** answer is a local
   address (loopback, `10/8`, `172.16/12`, `192.168/16`, `169.254/16` link-local, `100.64/10`
-  shared, `0/8`, multicast and broadcast; IPv6 `::`, `::1`, `fc00::/7`, `fe80::/10`,
-  `fec0::/10`, multicast, and an IPv4 address inside an IPv6 one judged as IPv4:
+  shared, `0/8`, `192.0.0.0/24`, `198.18.0.0/15`, multicast and broadcast; IPv6 `::`, `::1`,
+  `fc00::/7`, `fe80::/10`, `fec0::/10`, multicast, and an IPv4 address inside an IPv6 one (mapped,
+  NAT64, 6to4 `2002::/16`) judged as that IPv4 address; the documentation ranges `192.0.2.0/24`
+  and `2001:db8::/32` are not treated as local:
   `theme::is_local_ip`). That check survives **DNS rebinding** (a name that resolves to
   `127.0.0.1`), and it covers every kind of connection: navigations, iframes, form posts, beacons,
   preconnects, WebSockets.
@@ -1803,7 +1823,7 @@ they changed. The API also captures `console.warn`, `requestAnimationFrame`,
   something the app pushes into the page, a handler `handlers.<kind>` in `forza.js` and a new
   command type in `ctl.rs` that `browser.rs` forwards as the process message `forza.msg
   [kind, json]` (`reply` is the model). Page to app needs only a new `name` for `forza.call`; the
-  helper does not change. Old themes keep working (additive); `forza.version` and `ready.api` are
+  helper does not change. Old themes keep working (additive); `forza.version` and `ready.api` (`ctl::API_VERSION`; a test compares it with `forza.js`) are
   where a change is announced.
 * The page cannot reach anything of the helper beyond this API. The renderer process is still
   treated as untrusted by the browser process: it re-checks every `call` (size, name, JSON),

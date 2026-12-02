@@ -21,7 +21,7 @@ use crate::htmltheme::runtime::{self, InstallError, Phase, Progress, Status};
 use crate::htmltheme::ThemeState;
 use crate::i18n::tr;
 use crate::theme;
-use crate::ui::overlay_tab::{control_row, status_line, THREE_COLS_MIN_W};
+use crate::ui::overlay_tab::{control_row, status_line};
 
 /// How often the runtime state on disk is looked at again (the app calls [`ThemePage::tick`]
 /// every frame; this keeps it to a few stat calls per two seconds).
@@ -199,8 +199,7 @@ impl ThemePage {
     }
 
     /// May the overlay draw an HTML theme? Only on a runtime that `runtime::status()` calls
-    /// `Ready` (the helper start only checks that `libcef.so` exists, so a half-unpacked folder
-    /// would be picked up), or one the developer named with `FORZA_WEB_RUNTIME`. While an install
+    /// `Ready`, or one the developer named with `FORZA_WEB_RUNTIME`. While an install
     /// runs the answer is no, so the built-in HUD is drawn, and the moment it is yes the overlay's
     /// settings change from Internal to Html and the theme starts, no restart needed.
     pub fn html_allowed(&self) -> bool {
@@ -315,18 +314,18 @@ impl ThemePage {
         self.last_frame = frame;
     }
 
-    /// The page: three columns from [`THREE_COLS_MIN_W`] up, else two (like the other pages).
+    /// The page: always two columns, at any width. Left: Renderer, Theme (the picker with its
+    /// network switch). Right: Chromium runtime, Test mode. *Why not three from
+    /// `THREE_COLS_MIN_W` like the other pages:* the user asked for two columns with the runtime on
+    /// the right; the runtime and test cards are short, so a third column would be mostly empty.
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env) {
         if !cfg!(target_os = "linux") {
             theme::card(ui, tr("Theme"), |ui| hint(ui, tr("HTML themes are not available on this system yet.")));
             return;
         }
         let ctx = ui.ctx().clone();
-        let cols: &[&[fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context)]] = if ui.available_width() >= THREE_COLS_MIN_W {
-            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card], &[Self::test_card]]
-        } else {
-            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card, Self::test_card]]
-        };
+        let cols: &[&[fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context)]] =
+            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card, Self::test_card]];
         ui.spacing_mut().item_spacing.x = 8.0;
         theme::columns(ui, cols.len(), |uis| {
             for (ui, cards) in uis.iter_mut().zip(cols) {
@@ -375,7 +374,10 @@ impl ThemePage {
             match &env.theme_state {
                 ThemeState::Running { .. } => (theme::GOOD, tr("The theme is running.").to_string()),
                 ThemeState::Fallback(why) => (theme::DANGER, format!("{} {why}. {}", tr("The theme can't be used:"), tr("The built-in HUD is shown instead."))),
-                ThemeState::Starting | ThemeState::Off => (theme::FAINT, tr("The theme is starting…").to_string()),
+                ThemeState::Starting => (theme::FAINT, tr("The theme is starting…").to_string()),
+                // Html is chosen and allowed, but the overlay has not been told to draw yet: it syncs
+                // (and starts the helper) with the first telemetry packet. Off is its state until then.
+                ThemeState::Off => (theme::FAINT, tr("The theme starts when the game sends data.").to_string()),
             }
         }
     }
@@ -626,6 +628,9 @@ mod tests {
         off.test = Some(TestRun { child: Command::new("sleep").arg("30").spawn().expect("sleep"), stopping: None });
         let why = "user namespaces are disabled (kernel.unprivileged_userns_clone=0) and chrome-sandbox is not setuid root".to_string();
         out.push(("nosandbox", off, html(), ThemeState::Running { no_sandbox: Some(why) }));
+        // Installed and chosen, but no packet has arrived yet: the helper has not been started.
+        out.push(("waiting", page(ready()), html(), ThemeState::Off));
+        out.push(("starting", page(ready()), html(), ThemeState::Starting));
         out
     }
 
@@ -646,7 +651,19 @@ mod tests {
                         });
                         test_render::snapshot(&ctx, &out, &textures, w as u32, 1500, &format!("theme_{name}_{lang:?}_{w}"));
                         assert_eq!(check_panes(&out, w, &format!("theme page {name} {lang:?}")), 4, "{name} {lang:?} at {w} px");
-                        assert_eq!(before, (cfg.overlay.clone(), cfg.theme_network.clone()), "{name} {lang:?} at {w} px: drawing must not change a setting");
+                        // Never more than two columns: the four card frames start at two x positions at most.
+                        let mut lefts: Vec<i32> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|c| match &c.shape {
+                                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(7) && r.stroke.width > 0.0 && r.rect.height() > 40.0 && r.rect.width() > 100.0 => Some(r.rect.left().round() as i32),
+                                _ => None,
+                            })
+                            .collect();
+                        lefts.sort_unstable();
+                        lefts.dedup();
+                        assert_eq!(lefts.len(), 2, "{name} {lang:?} at {w} px: the page is two columns, got card lefts {lefts:?}");
+                        assert_eq!(before,(cfg.overlay.clone(), cfg.theme_network.clone()), "{name} {lang:?} at {w} px: drawing must not change a setting");
                         if let Some(mut t) = page.test.take() {
                             let _ = t.child.kill();
                             let _ = t.child.wait();

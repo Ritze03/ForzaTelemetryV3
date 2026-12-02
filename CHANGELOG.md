@@ -4,6 +4,11 @@ All notable user-facing changes, newest first. Categories: **Added** (new
 features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-02
+
+### Added
+- **Minimap in overlay themes**: a theme can now show the app's minimap wherever it wants it on the screen. A second example theme shows how.
+
 ## 2026-12-01
 
 ### Added

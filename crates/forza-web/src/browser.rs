@@ -876,6 +876,11 @@ impl WebClient {
         match ctl::call_line(body) {
             Err(e) => {
                 s.limited(&s.blocked, "blocked", || ctl::error_line("call", &e));
+                // The page's Promise gets the reason now, not after its timeout. Bounded like the
+                // rate-limit reply: one reply per message the renderer sent.
+                if let Some(id) = ctl::call_id(body) {
+                    send_to_renderer("reply", &ctl::error_reply(id, &e));
+                }
             }
             Ok((id, line)) => match s.calls.lock().unwrap().take(Instant::now()) {
                 Take::Allow { .. } => s.out.line(line),

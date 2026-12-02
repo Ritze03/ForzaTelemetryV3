@@ -151,7 +151,7 @@
   // ---- the API ----------------------------------------------------------------------------
 
   const forza = {
-    version: "1.0",
+    version: "1.1",
     // The latest data object, or null before the first one arrived.
     get data() {
       return data;

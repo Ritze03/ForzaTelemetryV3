@@ -145,7 +145,7 @@ $ forza-telemetry --test-overlay=
 $ forza-telemetry --screenshot shot.png --theme=
 --theme: the theme is empty (give an installed theme's id or a theme folder)
 $ forza-telemetry --test-overlay ./my-theme        # no Chromium runtime installed
-Cannot start the test mode: the Chromium runtime is missing (no libcef.so in /home/you/.local/share/ForzaTelemetryV3/web-runtime)
+Cannot start the test mode: the Chromium runtime is not installed (no complete install in /home/you/.local/share/ForzaTelemetryV3/web-runtime); install it on the Overlay tab's Theme page
 $ forza-telemetry --scenario nonsense --test-overlay
 unknown scenario "nonsense" (one of: all, freeroam, race, drift, pause)
 $ forza-telemetry --scenario race
@@ -164,7 +164,9 @@ Things that do not go together: `--test-overlay` with `--screenshot`; `--at` or 
   **before the window opens**: if either is missing it prints what is missing and exits with 1.
   *Why:* you asked to test a theme, and the normal overlay would quietly show the built-in HUD
   instead (one line in the log), which looks like a theme that does not work. `--screenshot` fails
-  with the same kind of message when it starts the helper. If the helper fails later, while the
+  with the same kind of message when it starts the helper (exit 1). A runtime folder that is only
+  half unpacked counts as not installed, like on the Theme page; a folder you name yourself with
+  `FORZA_WEB_RUNTIME` is taken as it is (it only needs a `libcef.so`). If the helper fails later, while the
   test mode is running (it stops three times in a row, say), the overlay does fall back to the
   built-in HUD, as it does in normal use, and prints one line saying why.
 - Test mode still uses the game's **files** if they are found (for the map), and may create its

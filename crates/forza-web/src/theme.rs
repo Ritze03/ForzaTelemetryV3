@@ -168,7 +168,8 @@ pub fn is_text(mime: &str) -> bool {
 /// Is this address one a page may never reach, even with the network granted: this machine, the
 /// local network, or a range that is not routed on the internet? (Loopback, unspecified, private
 /// RFC 1918, link-local, shared CGN 100.64/10, `0.0.0.0/8`, broadcast, multicast; for IPv6 also
-/// unique-local and link-local, and an IPv4 address inside an IPv6 one is judged as IPv4.)
+/// unique-local and link-local, and an IPv4 address inside an IPv6 one -- mapped, NAT64 or 6to4
+/// `2002::/16` -- is judged as that IPv4 address. Also `192.0.0.0/24` and `198.18.0.0/15`.)
 pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
     use std::net::{IpAddr, Ipv4Addr};
     match ip {
@@ -182,6 +183,8 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
                 || a.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
         }
         IpAddr::V6(a) => {
             let s = a.segments();
@@ -190,6 +193,10 @@ pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
             let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
             if s[..5] == [0; 5] && s[5] == 0xffff || s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
                 return is_local_ip(IpAddr::V4(v4(s[6], s[7])));
+            }
+            // 6to4 (2002::/16) carries an IPv4 address in the next 32 bits: judged as that address.
+            if s[0] == 0x2002 {
+                return is_local_ip(IpAddr::V4(v4(s[1], s[2])));
             }
             s[..6] == [0; 6] // ::, ::1 and the old IPv4-compatible ::a.b.c.d
                 || a.is_multicast()
@@ -582,10 +589,13 @@ mod tests {
         for s in [
             "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.0.1", "169.254.1.1", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.255", "224.0.0.1", "239.255.255.255",
             "255.255.255.255", "::", "::1", "::2", "fe80::1", "febf::1", "fc00::1", "fdff::1", "ff02::1", "fec0::1", "::ffff:10.0.0.1", "::ffff:7f00:1", "64:ff9b::a00:1",
+            "192.0.0.0", "192.0.0.170", "192.0.0.255", "198.18.0.1", "198.19.255.255",
+            "2002:7f00:1::", "2002:0a00:1::1", "2002:c0a8:101::1", "2002:a9fe:1::", "2002:6440::1", "2002::",
         ] {
             assert!(ip(s), "{s} is local");
         }
-        for s in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "192.0.2.1", "2606:4700::1111", "2001:db8::1", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
+        for s in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "192.0.2.1", "2606:4700::1111", "2001:db8::1", "::ffff:8.8.8.8", "64:ff9b::808:808",
+            "192.0.1.1", "192.0.3.1", "198.17.255.255", "198.20.0.0", "198.51.100.1", "2002:0808:0808::1", "2002:5db8:d822::1", "2003::1"] {
             assert!(!ip(s), "{s} is public");
         }
     }

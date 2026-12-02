@@ -1511,6 +1511,7 @@ fn de(s: &str) -> Option<&'static str> {
         "The theme can't be used:" => "Das Theme kann nicht verwendet werden:",
         "The built-in HUD is shown instead." => "Stattdessen wird das eingebaute HUD gezeigt.",
         "The theme is starting…" => "Das Theme startet…",
+        "The theme starts when the game sends data." => "Das Theme startet, sobald das Spiel Daten sendet.",
         "not installed" => "nicht installiert",
         "This theme can't be used:" => "Dieses Theme kann nicht verwendet werden:",
         "The example theme could not be installed:" => "Das Beispiel-Theme konnte nicht installiert werden:",

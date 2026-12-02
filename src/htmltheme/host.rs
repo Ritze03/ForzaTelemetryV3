@@ -131,13 +131,30 @@ pub fn find_helper() -> Result<PathBuf, String> {
 }
 
 /// The Chromium runtime folder: `FORZA_WEB_RUNTIME` (exactly that folder, no further search, so a
-/// wrong path is an error and not a silent other runtime), else `<app data>/web-runtime`, where the
-/// download of a later step puts it. It must hold `libcef.so`.
+/// wrong path is an error and not a silent other runtime), else `<app data>/web-runtime`, where
+/// the download puts it. An explicit folder must hold `libcef.so` (a development folder has no
+/// version marker); the default folder must be one `runtime::status()` calls `Ready`, the rule the
+/// Theme page applies too. *Why:* `libcef.so` alone is there while an unpack is half done (or
+/// after a failed one), and `--screenshot` / `--test-overlay` would then start a helper on it and
+/// fail with a Chromium error instead of saying the runtime is not installed.
 pub fn find_runtime() -> Result<PathBuf, String> {
-    let dir = std::env::var_os("FORZA_WEB_RUNTIME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::config::app_data_dir().join("web-runtime"));
+    let explicit = std::env::var_os("FORZA_WEB_RUNTIME").filter(|p| !p.is_empty()).map(PathBuf::from);
+    resolve_runtime(explicit, &crate::config::app_data_dir())
+}
+
+fn resolve_runtime(explicit: Option<PathBuf>, base: &std::path::Path) -> Result<PathBuf, String> {
+    use super::runtime::{self, Status};
+    let dir = match explicit {
+        Some(dir) => dir,
+        None => {
+            let dir = runtime::runtime_dir_in(base);
+            return match runtime::status_in(base) {
+                Status::Ready { .. } => Ok(dir),
+                Status::WrongVersion { found } => Err(format!("the Chromium runtime in {} is version {found}, not {}; install the current one on the Overlay tab's Theme page", dir.display(), runtime::CEF_VERSION)),
+                Status::Missing | Status::Partial => Err(format!("the Chromium runtime is not installed (no complete install in {}); install it on the Overlay tab's Theme page", dir.display())),
+            };
+        }
+    };
     if dir.join("libcef.so").is_file() {
         Ok(dir)
     } else {
@@ -1044,6 +1061,45 @@ mod tests {
         assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), Some(true));
         assert_eq!(buf, b"last");
         assert_eq!(read_capped(&mut r, &mut buf, 8).unwrap(), None);
+    }
+
+    /// A temp folder removed afterwards (`temp_dir()` follows `TMPDIR`, never /tmp: RAM).
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(name: &str) -> Tmp {
+            let p = std::env::temp_dir().join(format!("forza-host-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(p.join("web-runtime")).unwrap();
+            Tmp(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn default_runtime_must_be_complete_but_an_explicit_folder_only_needs_libcef() {
+        let t = Tmp::new("runtime");
+        let dir = t.0.join("web-runtime");
+        let marker = |version: &str| format!(r#"{{"version":"{version}","stripped":true,"archive_sha256":""}}"#);
+        // nothing at all, and a folder with only libcef.so (a half unpack): not installed
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(resolve_runtime(None, &t.0).unwrap_err().contains("is not installed"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libcef.so"), b"x").unwrap();
+        let e = resolve_runtime(None, &t.0).unwrap_err();
+        assert!(e.contains("the Chromium runtime is not installed") && e.contains("web-runtime"), "{e}");
+        // the same folder named explicitly is taken as it is (a development folder has no marker)
+        assert_eq!(resolve_runtime(Some(dir.clone()), &t.0).unwrap(), dir);
+        assert!(resolve_runtime(Some(t.0.clone()), &t.0).unwrap_err().contains("no libcef.so"));
+        // a marker of another version is refused, with that version named
+        std::fs::write(dir.join(super::super::runtime::MARKER), marker("1.2.3")).unwrap();
+        assert!(resolve_runtime(None, &t.0).unwrap_err().contains("is version 1.2.3"));
+        // the marker of the pinned version makes it ready
+        std::fs::write(dir.join(super::super::runtime::MARKER), marker(super::super::runtime::CEF_VERSION)).unwrap();
+        assert_eq!(resolve_runtime(None, &t.0).unwrap(), dir);
     }
 
     fn shared() -> Shared {

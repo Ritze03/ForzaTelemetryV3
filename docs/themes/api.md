@@ -35,7 +35,9 @@ forza.onData(render);
 
 Sends `{name, payload}` to the app and returns a Promise of the app's answer. The Promise is
 **rejected** when the app answers with an error, when there is no answer within 30 seconds, when
-the message is over 256 KiB, or when `name` is not a non-empty text. At most **500 calls a
+the message is over 256 KiB, when the payload is nested more than **126 levels** deep (rejected
+at once with `the message could not be read: nested too deep (at most 126 levels)`), or when
+`name` is not a non-empty text. At most **500 calls a
 second** get through; the rest are rejected at once with `rate limited: too many forza.call
 messages`. Calls with the names `minimap.set` and `minimap.clear` are the minimap's (below);
 **any other name is answered with the error `unknown call`**. Add `.catch(() => {})` to a call

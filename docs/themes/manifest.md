@@ -4,8 +4,10 @@ A **theme** is a folder of HTML, CSS, JavaScript and assets that draws the in-ga
 (the HUD) instead of the app's built-in one. This page explains what the folder looks like,
 what goes into `theme.json`, how to install a theme, and when an install is refused.
 
-The app ships one small theme, **`example`**, that works and is deliberately plain. Its source
-is in the repository at `assets/themes/example/`; read it next to this page.
+The app ships two small themes that work and are deliberately plain: **`example`**, and
+**`example-minimap`**, which also places the app's minimap (see `api.md`, "The minimap"). Their
+sources are in the repository at `assets/themes/example/` and `assets/themes/example-minimap/`;
+read them next to this page.
 
 ## Folder layout
 

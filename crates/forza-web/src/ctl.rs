@@ -9,6 +9,10 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::json;
 
+/// The theme API version the helper reports in `ready`; `forza.js` carries the same text as
+/// `forza.version` (a test keeps the two equal).
+pub const API_VERSION: &str = "1.1";
+
 /// Largest `forza.call` message the helper accepts from a page (the whole JSON text).
 pub const MAX_CALL: usize = 256 * 1024;
 
@@ -108,8 +112,51 @@ pub fn call_line(text: &str) -> Result<(u64, String), String> {
         return Err("call name must be 1 to 128 bytes".into());
     }
     let payload = c.payload.map(|p| p.get()).unwrap_or("null");
+    if json_depth(payload) > MAX_PAYLOAD_DEPTH {
+        return Err(format!("the message could not be read: nested too deep (at most {MAX_PAYLOAD_DEPTH} levels)"));
+    }
     // `name` is re-serialised by serde_json (escaped); the payload is already valid JSON.
     Ok((c.id, format!("{{\"t\":\"call\",\"id\":{},\"name\":{},\"payload\":{}}}", c.id, json!(c.name), payload)))
+}
+
+/// The id of a call the helper could not read, so the page's Promise can be rejected at once
+/// instead of waiting for its timeout. `forza.js` writes `{"id":N,...` first; a call that does not
+/// start that way is not from `forza.js` and gets no reply.
+pub fn call_id(text: &str) -> Option<u64> {
+    let rest = text.strip_prefix("{\"id\":")?;
+    rest.get(..rest.bytes().take_while(u8::is_ascii_digit).count())?.parse().ok()
+}
+
+/// The deepest nesting of arrays and objects a payload may have. The app reads the line
+/// `{"t":"call",...,"payload":P}` with serde_json, which stops at 127 levels (measured; its limit
+/// is "128"), and the line adds one level around the payload. `RawValue` skips any depth, so
+/// without this check the helper passes on what the app can not read and the app drops it silently.
+pub const MAX_PAYLOAD_DEPTH: usize = 126;
+
+/// The deepest nesting of `[`/`{` in valid JSON text (strings skipped); iterative, so any depth is safe.
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut max, mut in_str, mut esc) = (0usize, 0usize, false, false);
+    for b in text.bytes() {
+        if in_str {
+            match (esc, b) {
+                (true, _) => esc = false,
+                (false, b'\\') => esc = true,
+                (false, b'"') => in_str = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    max = max.max(depth);
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    max
 }
 
 /// A reply line for the page for a call the helper itself refused (`{"id":N,"ok":false,...}`).
@@ -121,9 +168,9 @@ pub fn error_reply(id: u64, why: &str) -> String {
 /// (a member `sandbox_why`, left out otherwise). Additive: an app that does not know them ignores them.
 pub fn ready_line(sandbox: &str, why: &str) -> String {
     if why.is_empty() {
-        json!({"t": "ready", "protocol": 1, "api": "1.1", "sandbox": sandbox}).to_string()
+        json!({"t": "ready", "protocol": 1, "api": API_VERSION, "sandbox": sandbox}).to_string()
     } else {
-        json!({"t": "ready", "protocol": 1, "api": "1.1", "sandbox": sandbox, "sandbox_why": why}).to_string()
+        json!({"t": "ready", "protocol": 1, "api": API_VERSION, "sandbox": sandbox, "sandbox_why": why}).to_string()
     }
 }
 
@@ -263,6 +310,40 @@ mod tests {
         assert!(call_line(r#"{"name":"x"}"#).is_err());
         assert!(call_line("nonsense").is_err());
         assert!(call_line(&format!(r#"{{"id":1,"name":"x","payload":"{}"}}"#, "y".repeat(MAX_CALL))).is_err());
+    }
+
+    #[test]
+    fn forza_js_reports_the_helpers_api_version() {
+        let js = include_str!("../../../assets/theme-api/forza.js");
+        assert!(js.contains(&format!("version: \"{API_VERSION}\",")), "forza.version in forza.js must be {API_VERSION}");
+        let v: serde_json::Value = serde_json::from_str(&ready_line("off", "")).unwrap();
+        assert_eq!(v["api"], API_VERSION);
+    }
+
+    #[test]
+    fn deep_calls_are_refused_with_an_id_to_answer() {
+        // The helper must refuse exactly what the app's serde_json could not read, because the app
+        // drops a line it cannot parse without a reply (the page's Promise would wait 30 s).
+        let nested = |n: usize| format!(r#"{{"id":7,"name":"x","payload":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let app_reads = |line: &str| serde_json::from_str::<serde_json::Value>(line).is_ok();
+        let (_, line) = call_line(&nested(MAX_PAYLOAD_DEPTH)).unwrap();
+        assert!(app_reads(&line), "the app reads what the helper passes on");
+        let e = call_line(&nested(MAX_PAYLOAD_DEPTH + 1)).unwrap_err();
+        assert_eq!(e, "the message could not be read: nested too deep (at most 126 levels)");
+        let too_deep = format!(r#"{{"t":"call","id":7,"name":"x","payload":{}{}}}"#, "[".repeat(MAX_PAYLOAD_DEPTH + 1), "]".repeat(MAX_PAYLOAD_DEPTH + 1));
+        assert!(!app_reads(&too_deep), "the limit is the app's");
+        // objects count like arrays, and brackets in strings (even after an escaped quote) do not count
+        let objs = format!(r#"{{"id":7,"name":"x","payload":{}1{}}}"#, r#"{"a":"#.repeat(MAX_PAYLOAD_DEPTH + 1), "}".repeat(MAX_PAYLOAD_DEPTH + 1));
+        assert!(call_line(&objs).is_err());
+        assert!(call_line(&format!(r#"{{"id":7,"name":"x","payload":"{}\\\"[[["}}"#, "[".repeat(500))).is_ok());
+        // the biggest message still gets an answer (the scan is iterative: no stack to blow)
+        let huge = nested(MAX_CALL / 2 - 40);
+        assert!(call_line(&huge).is_err());
+        assert_eq!(call_id(&huge), Some(7));
+        assert_eq!(call_id(r#"{"id":18446744073709551615,"name":"x"}"#), Some(u64::MAX));
+        assert_eq!(call_id(r#"{"id":99999999999999999999999,"name":"x"}"#), None);
+        assert_eq!(call_id(r#"{"name":"x","id":1}"#), None);
+        assert_eq!(call_id(r#"{"id":}"#), None);
     }
 
     #[test]
