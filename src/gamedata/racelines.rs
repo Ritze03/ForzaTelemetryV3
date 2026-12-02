@@ -494,8 +494,9 @@ mod tests {
         );
     }
 
-    /// Python reference (`extract_racelines.py --step 5` and `--step 0`) on the install of 2026-10.
-    /// A game update changes these files: these are *today's* numbers, so on a mismatch re-run the
+    /// Python reference (`extract_racelines.py --step 5` and `--step 0`) on the install of 2026-10,
+    /// moved on to the 2026-11-30 update by hand: 6 routes more (170 -> 176: 4 circuits, 2
+    /// point-to-point), route 4281 now has more than one section. A game update changes these files: these are *today's* numbers, so on a mismatch re-run the
     /// Python, sanity-check the diff, then update here and in `docs/game-data/fh6-game-files.md`.
     #[test]
     fn real_install_race_lines_reference() {
@@ -508,20 +509,20 @@ mod tests {
         eprintln!("load_all(5 m): {:?}", t0.elapsed());
         assert!(r.skipped.is_empty(), "{:?}", r.skipped);
         let lines = &r.lines;
-        assert_eq!(lines.len(), 170);
+        assert_eq!(lines.len(), 176);
         assert!(lines.windows(2).all(|w| w[0].route < w[1].route), "sorted by route id");
         let circuits: Vec<_> = lines.iter().filter(|l| l.circuit).collect();
-        assert_eq!((lines.len() - circuits.len(), circuits.len()), (127, 43), "point-to-point / circuits");
-        assert!(circuits.iter().all(|l| l.closed), "43/43 circuits close < 3 m");
-        assert_eq!(lines.iter().map(|l| l.pts.len()).sum::<usize>(), 171_564);
-        assert_eq!(lines.iter().filter(|l| !l.circuit).map(|l| l.pts.len()).sum::<usize>(), 130_126);
-        assert_eq!(circuits.iter().map(|l| l.pts.len()).sum::<usize>(), 41_438);
+        assert_eq!((lines.len() - circuits.len(), circuits.len()), (129, 47), "point-to-point / circuits");
+        assert!(circuits.iter().all(|l| l.closed), "47/47 circuits close < 3 m");
+        assert_eq!(lines.iter().map(|l| l.pts.len()).sum::<usize>(), 182_118);
+        assert_eq!(lines.iter().filter(|l| !l.circuit).map(|l| l.pts.len()).sum::<usize>(), 139_327);
+        assert_eq!(circuits.iter().map(|l| l.pts.len()).sum::<usize>(), 42_791);
         let multi: Vec<u32> = lines.iter().filter(|l| l.n_sections != 1).map(|l| l.route).collect();
-        assert_eq!(multi, [132, 281, 351, 1181, 1281, 8008]);
+        assert_eq!(multi, [132, 281, 351, 1181, 1281, 4281, 8008]);
 
         let by = |id: u32| lines.iter().find(|l| l.route == id).unwrap_or_else(|| panic!("no route {id}"));
         let total_km = lines.iter().map(|l| l.length_m).sum::<f64>() / 1000.0;
-        assert!((total_km - 1033.2).abs() < 0.2, "{total_km}");
+        assert!((total_km - 1097.0).abs() < 0.2, "{total_km}");
         assert!((by(5555).length_m - 85_400.0).abs() < 100.0, "{}", by(5555).length_m);
         assert!((by(11045).length_m - 170.4).abs() < 1.0, "{}", by(11045).length_m);
         let longest = lines.iter().max_by(|a, b| a.length_m.total_cmp(&b.length_m)).unwrap();
@@ -551,10 +552,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         let all = load_all(&media, 0.0).expect("race lines at step 0");
         eprintln!("load_all(0): {:?}", t0.elapsed());
-        assert_eq!(all.lines.iter().map(|l| l.pts.len()).sum::<usize>(), 514_463);
+        assert_eq!(all.lines.iter().map(|l| l.pts.len()).sum::<usize>(), 546_104);
     }
 
-    /// Race pins: 36 spheres + 1 touge-only locator + the start line for the rest, minus the routes
+    /// Race pins: 37 spheres + 1 touge-only locator + the start line for the rest, minus the routes
     /// that have no pin; every pin and every sphere / touge route has an `.owt`.
     #[test]
     fn real_install_race_pins() {
@@ -569,9 +570,9 @@ mod tests {
             assert!(routes.contains(&p.n), "{:?} {} has no .owt", p.kind, p.n);
         }
         let pins = race_pins(&pois, &lines);
-        assert_eq!(pins.len(), 167, "170 routes minus 99, 102, 103");
+        assert_eq!(pins.len(), 173, "176 routes minus 99, 102, 103");
         let n = |s| pins.iter().filter(|p| p.source == s).count();
-        assert_eq!((n(PinSource::Sphere), n(PinSource::Touge), n(PinSource::StartLine)), (36, 1, 130));
+        assert_eq!((n(PinSource::Sphere), n(PinSource::Touge), n(PinSource::StartLine)), (37, 1, 135));
         let pin = |r: u32| pins.iter().find(|p| p.route == r).unwrap();
         // user's examples (docs "Race map pins"): sphere pin, not the start line
         assert!((pin(1281).x + 2155.4).abs() < 0.1 && (pin(1281).z + 4744.1).abs() < 0.1, "{:?}", pin(1281));

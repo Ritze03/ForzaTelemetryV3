@@ -14,6 +14,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 
 ### Fixed
 - **Themes after installing**: the installer now also builds what overlay themes need, so themes work in an installed app.
+- **Maps after the game update**: roads are connected at intersections again after the latest game update.
 
 ## 2026-12-01
 

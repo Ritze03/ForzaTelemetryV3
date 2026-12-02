@@ -62,12 +62,29 @@ The override is `<app_data_dir>/map_editor/fh6-road-types.user.json` (`override_
 **The override replaces the project file wholesale; there is no per-entry merge (D60, user decision 2026-10-07).** *Why:* the editor always saves the *complete* state (all typed edges, the full `removed` list). "This edge is now unset" and "this added link was deleted" are expressed by **absence**, which a per-entry overlay cannot represent: the project's entry would resurrect. An overlay would need tombstones, i.e. new format surface for little gain. Rules:
 
 1. No override file: current = project.
-2. Override present, parses, `version` 1 or 2, and its `nav` block matches the installed nav (SHA-1 and node count, the editor's `navOk`; a file with no `nav` block counts as matching): current = override.
+2. Override present, parses, `version` 1 or 2, and its `nav` block matches the installed nav (SHA-1 and node count, the editor's `navOk`, **or both are one of the two known same-network nav files, see "The `nav` stamp and game updates" below**; a file with no `nav` block counts as matching): current = override.
 3. Override unparsable or for another nav: **ignored, never deleted or modified**; current = project; `Current.note` explains why in plain words (Setup shows it, I27).
-4. The project file's own `nav` differs from the installed one (game update): still used, with a note.
+4. The project file's own `nav` differs from the installed one and is not a known same-network file (a game update that renumbered something): still used, with a note ("The project road-type data is for a different game version than your install ...").
 5. **Drawback:** users who saved an override do not get later project improvements. Mitigation: Save stamps `"based_on": "<sha1 of the embedded project file>"` into the override (`RoadTypes::project_sha1()`; the writer emits it on its own line after `nav`), and `Current.project_updated_since_save` is true when the override's `based_on` differs (a missing `based_on` counts as false) so Setup can offer "Reset to project data".
 
 `RoadTypes::validate_for_save(text, &nav)` is the Save endpoint's check: parse + a `nav` block that matches + no skipped entries.
+
+### The `nav` stamp and game updates (2026-12-02)
+
+The `nav` block (`file`, `sha1`, `nodes`) says which nav file the node ids belong to. Two rules, both in `roadtypes.rs`:
+
+1. **`NavRef::matches(&Nav)`**: the same SHA-1 needs the same node count (anything else is damaged data); different SHA-1s match only when **both** are in `SAME_NETWORK_NAV_SHA1`, the list of nav files that are one network with stable ids: today the 2026-10 file (`a88c69f4…`, 38 473 nodes) and the 2026-11-30 file (`39890567…`, 38 611 nodes). `nav_matches`, `validate_for_save` and `current` all use it.
+2. **`adopt_nav`**: `current` hands the types on stamped for the *installed* nav (in memory; files on disk are never touched), and the server stamps `project.json` the same way, because the editor page (`navOk` in `assets/editor/index.html`) only loads data stamped with the installed SHA-1 and node count (`canonBad` / "Reset to project data" would refuse it otherwise). Save then writes the installed nav's stamp.
+
+So the committed project file is **still stamped for the 2026-10 file** (not re-stamped), and works on both installs; an override saved before the update works after it and the other way round, with no note. *Why a list and not a re-stamp of the project file:* a re-stamp fixes only the updated installs, and a not-yet-updated install (same ids, 138 fewer nodes) would then get the "different game version" warning instead. *Why a list and not a structural check* (every typed key's nodes exist and are linked): that would also accept a renumbered network that happens to reuse the ids, and the warning exists for exactly that case; a list says outright which files were compared. *Why not the project file's text:* editing the JSON would also change `project_sha1()` (`based_on`), so every user with an override would be told the project data moved on although nothing in it changed. **A new nav file (a later update) is not in the list: it gets the warning until someone has checked its ids against the project file and added its SHA-1** (checklist below).
+
+### After a game update (checklist)
+
+1. Run the real-install tests: `cargo test real_install` plus `roads_and_roaded_real_parity_with_python`, `p3d_roads_real_round_trip` (`ccorral -- cargo test`; they are meant to fail on a changed install: counts are pinned on purpose). A parse error from `Nav::parse` ("fits no known nav layout") means a *new* layout: look at the header and the bytes between the last road row and list A (see [the nav format](fh6-game-files.md#the-2026-11-30-update-the-list-moved-by-8-bytes)) before touching anything.
+2. **Symptoms of a shifted node list** (what the 2026-11-30 update did to the old reader): roads disconnected at intersections on every map; many more connected components than the ~7 islands of the old network (493 vs 7); far fewer edges than the old file (38 084 vs 39 383+); `real_install_project_matches_nav` failing on "typed edges that are not in the nav graph". The reader's own check (`jumps` over roads) is meant to catch it, but a changed *count* with correct connectivity is a real content change.
+3. Compare the new network with the old one by **node id**, not by position: polylines identical, old edges all present, which ids are new (`removed` / `types` keys that no longer exist show as "typed edges not in the nav graph"). If every old id is stable, add the new file's SHA-1 to `SAME_NETWORK_NAV_SHA1` (and its node count to the tests); the project file needs no edit.
+4. New edges are **untyped** (drawn grey dashed on the maps, "Unmarked (no type)" in the editor's Review spots, routed as Road). Typing them is the user's judgement in the map editor.
+5. Update the pinned numbers of the failing tests to the new values *after* checking each failure is real content (new races / POIs / chests), not a second broken reader; record old -> new in the test comment and in the nav format page.
 
 ## `fix_highways.py` — highway clean-up
 

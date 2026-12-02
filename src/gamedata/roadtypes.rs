@@ -121,6 +121,27 @@ pub struct NavRef {
     pub nodes: u32,
 }
 
+/// SHA-1s of nav files whose node ids and edges are one and the same network: the 2026-10
+/// install (the project file's `nav`) and the 2026-11-30 update, which only added 138 nodes /
+/// 142 edges and renumbered nothing. A file stamped with either one fits an install of either.
+/// *Why a list:* the SHA-1 and node count are the only stamp, and any other change to the nav
+/// file (an update that renumbers ids) must still count as "a different game version"; a
+/// structural check (every key's nodes exist and are linked) would also accept a renumbered
+/// network that happens to reuse the ids.
+const SAME_NETWORK_NAV_SHA1: [&str; 2] = ["a88c69f49c16e8aa86b883cd978328d737144202", "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e"];
+
+impl NavRef {
+    /// Do these ids belong to `nav` (the editor's `navOk`, widened by [`SAME_NETWORK_NAV_SHA1`])?
+    pub fn matches(&self, nav: &Nav) -> bool {
+        let same = |sha: &str| SAME_NETWORK_NAV_SHA1.contains(&sha);
+        if self.sha1 == nav.sha1 {
+            self.nodes as usize == nav.nodes
+        } else {
+            same(&self.sha1) && same(&nav.sha1)
+        }
+    }
+}
+
 /// An undirected edge between two node ids, `a < b`; text form `"a-b"`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct EdgeKey {
@@ -396,7 +417,17 @@ impl RoadTypes {
     /// Does this file belong to `nav` (SHA-1 and node count — the editor's `navOk`)? A file
     /// without a `nav` block counts as matching, like the editor does.
     pub fn nav_matches(&self, nav: &Nav) -> bool {
-        self.nav.as_ref().is_none_or(|n| n.sha1 == nav.sha1 && n.nodes as usize == nav.nodes)
+        self.nav.as_ref().is_none_or(|n| n.matches(nav))
+    }
+
+    /// Stamp this file for `nav` when its `nav` block fits it ([`NavRef::matches`]) but names the
+    /// other network of [`SAME_NETWORK_NAV_SHA1`]. The editor page only loads a file stamped with
+    /// the installed nav's SHA-1 and node count; this is in memory only (files on disk stay as
+    /// they are, and Save writes the installed nav's stamp).
+    pub fn adopt_nav(&mut self, nav: &Nav) {
+        if let Some(n) = self.nav.as_mut().filter(|n| n.matches(nav)) {
+            (n.sha1, n.nodes) = (nav.sha1.clone(), nav.nodes as u32);
+        }
     }
 
     /// The text for the Save endpoint: parse, then require a `nav` block that matches `nav`
@@ -405,7 +436,7 @@ impl RoadTypes {
         let rt = Self::parse(text)?;
         match &rt.nav {
             None => return Err("the file has no nav block".into()),
-            Some(n) if n.sha1 != nav.sha1 || n.nodes as usize != nav.nodes => {
+            Some(n) if !n.matches(nav) => {
                 return Err("the file belongs to a different game road network (nav mismatch)".into())
             }
             _ => {}
@@ -438,13 +469,14 @@ impl RoadTypes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => notes.push(format!("Your saved road types could not be read ({e}). The project data is used instead.")),
         }
-        let (types, source) = match over {
+        let (mut types, source) = match over {
             Some(o) => (o, Source::Override),
             None => (project, Source::Project),
         };
         if source == Source::Project && !types.nav_matches(nav) {
             notes.push("The project road-type data is for a different game version than your install; it is still used, so some edges may be missing or wrong.".into());
         }
+        types.adopt_nav(nav);
         let project_updated_since_save = source == Source::Override && types.based_on.as_deref().is_some_and(|b| b != project_sha1);
         Current { types, source, note: (!notes.is_empty()).then(|| notes.join(" ")), project_updated_since_save }
     }
@@ -530,6 +562,8 @@ mod tests {
     use super::*;
 
     const PROJECT_SHA1_NAV: &str = "a88c69f49c16e8aa86b883cd978328d737144202";
+    /// The nav file after the 2026-11-30 game update (same ids, 138 nodes more).
+    const UPDATED_SHA1_NAV: &str = "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e";
 
     fn fake_nav(sha1: &str, nodes: usize) -> Nav {
         Nav { sha1: sha1.into(), nodes, polys: vec![], cls: vec![], hi: vec![], orphans: vec![] }
@@ -560,6 +594,47 @@ mod tests {
         assert!(p.nav_matches(&project_nav()));
         assert!(!p.nav_matches(&fake_nav("deadbeef", 38473)));
         assert!(!p.nav_matches(&fake_nav(PROJECT_SHA1_NAV, 5)));
+    }
+
+    /// The 2026-10 and the 2026-11-30 nav files are one network (same ids): data stamped for
+    /// either fits an install of either, and is handed on stamped for the install. Any other nav
+    /// still does not fit.
+    #[test]
+    fn nav_stamps_of_the_same_network_fit_each_other() {
+        let (old, new) = (fake_nav(PROJECT_SHA1_NAV, 38473), fake_nav(UPDATED_SHA1_NAV, 38611));
+        let p = RoadTypes::project(); // stamped for the 2026-10 file
+        assert!(p.nav_matches(&old) && p.nav_matches(&new));
+        assert!(!p.nav_matches(&fake_nav("deadbeef", 38611)));
+        let updated = NavRef { file: "Brio_00.nav".into(), sha1: UPDATED_SHA1_NAV.into(), nodes: 38611 };
+        assert!(updated.matches(&new) && updated.matches(&old));
+        assert!(!updated.matches(&fake_nav(UPDATED_SHA1_NAV, 38473)), "the same SHA-1 with another node count is damaged data");
+        let text = p.to_json_string();
+        assert!(RoadTypes::validate_for_save(&text, &new).is_ok());
+        let mut adopted = p.clone();
+        adopted.adopt_nav(&new);
+        assert_eq!(adopted.nav, Some(NavRef { file: "Brio_00.nav".into(), sha1: UPDATED_SHA1_NAV.into(), nodes: 38611 }));
+        assert!(RoadTypes::validate_for_save(&adopted.to_json_string(), &old).is_ok());
+        let mut other = p;
+        other.adopt_nav(&fake_nav("deadbeef", 38611));
+        assert_eq!(other.nav.unwrap().sha1, PROJECT_SHA1_NAV, "a nav that does not fit is not adopted");
+
+        // `current`: project and an override saved on the old install, both on the updated install
+        let dir = crate::gamedata::tempdir("rtsame");
+        let f = user_file(&dir, &RoadTypes::project().to_json_string());
+        let c = RoadTypes::current_with(RoadTypes::project(), "p", &f, &new);
+        assert_eq!(c.source, Source::Override);
+        assert!(c.note.is_none(), "{:?}", c.note);
+        assert_eq!(c.types.nav.as_ref().unwrap().sha1, UPDATED_SHA1_NAV);
+        let c = RoadTypes::current_with(RoadTypes::project(), "p", &dir.join("missing.json"), &new);
+        assert_eq!(c.source, Source::Project);
+        assert!(c.note.is_none(), "{:?}", c.note);
+        assert_eq!(c.types.nav.as_ref().unwrap().nodes, 38611);
+        // ...and the other way round: data saved after the update, on an install that has not updated
+        let f = user_file(&dir, &adopted.to_json_string());
+        let c = RoadTypes::current_with(RoadTypes::project(), "p", &f, &old);
+        assert_eq!((c.source, c.note), (Source::Override, None));
+        assert_eq!(c.types.nav.as_ref().unwrap().sha1, PROJECT_SHA1_NAV);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -802,6 +877,7 @@ mod tests {
         let c = RoadTypes::current(&dir.join("none.json"), &nav);
         assert_eq!(c.source, Source::Project);
         assert!(c.note.is_none(), "{:?}", c.note);
+        assert_eq!(c.types.nav.as_ref().map(|n| (n.sha1.as_str(), n.nodes as usize)), Some((nav.sha1.as_str(), nav.nodes)), "handed on stamped for the install");
         // every typed game edge of the project file is an edge of the real nav graph
         let edges: HashSet<(u32, u32)> = nav.edges().into_iter().collect();
         let missing = c.types.types.keys().filter(|k| !edges.contains(&(k.a, k.b))).count();

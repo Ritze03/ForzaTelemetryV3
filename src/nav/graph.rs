@@ -183,7 +183,7 @@ impl RouteGraph {
     ///    middle along the same polyline, over the covered length (at least [`WIND_MIN_M`]).
     ///    *Why:* the cost wants "is this a touge?", which no single edge can say: the straight
     ///    pieces between hairpins read as straight. A polyline in the nav data is a whole road
-    ///    (1544 on the island, not one per junction), so windowing along it follows the road
+    ///    (1553 on the island, not one per junction), so windowing along it follows the road
     ///    through its junctions. Symmetric, hence direction-independent; added links, jumps and
     ///    polyline ends are not special (an end just has a half window, and the minimum length
     ///    keeps one corner on a short road from reading as winding). ~1 ms extra at build.

@@ -49,7 +49,7 @@ Precision: *exact* = world coordinates straight from the file; *approx* = recons
 | Category | Source (under `media/`) | Count | Precision | Names readable? | Loadable from user install? |
 |---|---|---|---|---|---|
 | Map imagery, 4 seasons | `UI/Textures/Data_Bound/Map_Brio_<Season>.zip` | 4 × 85 BC1 tiles (8192²) | exact | n/a | **yes** |
-| Road graph | `OpenWorld/Brio/Freeroam/Brio_00.nav` | 38 473 nodes / 1 532 roads | exact positions; class partly guessed, one-way/tunnel flags undecoded | no street names | **yes** |
+| Road graph | `OpenWorld/Brio/Freeroam/Brio_00.nav` | 38 611 nodes / 1 541 roads (38 473 / 1 532 before the 2026-11-30 update) | exact positions; class partly guessed, one-way/tunnel flags undecoded | no street names | **yes** |
 | Terrain elevation | GeoChunk0 `tbheightfield\*_cb_/_ul_cluster*.modelbin` | ~5.8 M tris | median 0.17 m vs roads (4 m raster) | n/a | **yes** (needs PGZP) — [terrain](fh6-terrain.md) |
 | Terrain surface ids | GeoChunk0 `tbheightfield\*_square*.phys` | 34.7 M tris, 54 ids | ids exact; **names ours**: 18 confirmed in-game, 4 seen, 32 reasoned | **no** (table encrypted) | **yes** — [terrain](fh6-terrain.md#surface-names-id-table) |
 | Race start line + 12-slot grid + heading + finish | `OpenWorld/Brio/AITracks/Route<N>.nav` (`RVAN` block) | 169 routes (+ route 99 test) | exact (on racing line < 0.1 m) | partial, see next rows | **yes** |
@@ -156,15 +156,16 @@ Little-endian binary, magic `WVAN` ("nav" graph). The same format is used by the
 
 `hdr[]`:
 
-| idx | Value (Brio_00) | Meaning |
+| idx | Value (Brio_00, 2026-12) | Meaning |
 |---|---|---|
-| 0 | 38473 | node count |
-| 1 | 1532 | road count |
-| 2, 3 | 40966 | length of the road→node index list (list **A**) |
-| 4 | 31139 | length of a second list (**B**) — *undecoded* |
+| 0 | 38611 (38473 in 2026-10) | node count |
+| 1 | 1541 (1532) | road count |
+| 2, 3 | 41117 (40966) | length of the road→node index list (list **A**) |
+| 4 | 31520 (31139) | length of a second list (**B**) — *undecoded* |
 | 5 | 23 | number of property names |
-| 6 | 2193 | number of strings |
-| 7..9 | ? | unknown |
+| 6 | 2207 (2193) | number of strings |
+| 7..9 | 299, 23818, 55089 | unknown |
+| 10..13 | 0, 0, 5, 0 | unknown (2026-12; the 2026-10 values were not recorded) |
 
 ### Nodes — at 0x90, `hdr[0]` × 48 bytes
 
@@ -185,7 +186,7 @@ Nodes are ~20 m apart along a road.
 
 ### Road table — at `0x90 + 48·N` (= 0x1c2e40)
 
-1531 full rows × 24 B, then a short 8-byte row for the 1532nd road:
+`N_roads - 1` full rows × 24 B, then a short last row (**8 B before the 2026-11-30 update, 16 B after it**, see "The 2026-11-30 update" below):
 
 | Off | Type | Field |
 |---|---|---|
@@ -194,7 +195,7 @@ Nodes are ~20 m apart along a road.
 | 8 | u64 | cumulative end index into list A |
 | 16 | u64 | cumulative end index into list B |
 
-The 1532nd row is only `{u32 count = 4, u32 flags}` (its two u64 are absent).
+The last row is only `{u32 count, u32 flags}` (its two u64 are absent); since 2026-11-30 an extra `u64` = 0 follows it before list A starts (`{count = 2, flags = 0x14930005, u64 = 0}`). The cumulative-end field of the full rows is verified: on the 2026-12 file it equals the running sum of `count` in 1540 of 1540 rows.
 
 ### List A — directly after the road table
 
@@ -204,21 +205,31 @@ The 1532nd row is only `{u32 count = 4, u32 flags}` (its two u64 are absent).
 
 ### Road class (`flags & 0xffff`) — NOT a surface type
 
-Values {4, 5, 6, 8}, counts 191 / 1084 / 255 / 2. The earlier guess "4 = highway, 5 = normal road, 6 = dirt/track" is **wrong**: the user checked it in the map viewer and every class mixes
+Values {4, 5, 6, 8}, counts 191 / 1084 / 255 / 2 (2026-10; since 2026-11-30 also one road of class 7, over the first `N_roads - 1` rows: 4:191, 5:1084, 6:262, 7:1, 8:2). The earlier guess "4 = highway, 5 = normal road, 6 = dirt/track" is **wrong**: the user checked it in the map viewer and every class mixes
 paved and unpaved roads (measured from the terrain surface under the roads, km paved / off-road / unknown: class 4 = 35 / 19 / 4, 5 = 396 / 172 / 37, 6 = 74 / 10 / 21, 8 = 1 / 0 / 0.2).
 Class 8 is two roads, 97 % on id 10 (asphalt variant; the airfield strip / an oddity). What the class means is unknown (not verified against the property strings); `flags >> 16` unknown.
 *Why it matters:* to know whether a road is paved or off-road, sample the terrain surface id under it — `classify_roads.py`, see [fh6-terrain.md](fh6-terrain.md#surface-kind-paved--off-road-and-the-surface-under-the-roads).
 (`decode_nav.py` also exports the node heights `y` per polyline vertex as `roads.json` `heights`; the road-surface sampler needs them.)
 
 **Node ids for external keys.** `decode_nav.py` also exports `ids` (the stable node id `a` per polyline vertex), `nav` ({file, sha1, nodes}) and `orphans` (nodes in no polyline; 0 today) in
-`roads.json`. **`a` is unique across all 38 473 nodes** (range 1..52504; the u32 `i` at offset 32 is unique too), and the 1544 polylines contain 39 383 distinct node-to-node edges (no
-duplicates), so an edge can be keyed `"<idA>-<idB>"` (idA < idB). The viewer's road editor exports its hand-painted road types that way (see `tools/fh6-extract/README.md`, "Road editor").
+`roads.json`. **`a` is unique across all nodes** (38 473 in 2026-10: range 1..52504; 38 611 since 2026-11-30: up to 52655; the u32 `i` at offset 32 is unique too), and the polylines contain distinct node-to-node edges (no
+duplicates; 1544 polylines / 39 383 edges in 2026-10, 1553 / 39 525 since 2026-11-30), so an edge can be keyed `"<idA>-<idB>"` (idA < idB). The viewer's road editor exports its hand-painted road types that way (see `tools/fh6-extract/README.md`, "Road editor").
 *Why:* ids instead of coordinates keeps game data out of the export (licensing rule), and the ids stay valid across re-reads of the same nav file.
 
 ### Splitting into polylines
 
 A few consecutive entries are jump links (>60 m apart). `decode_nav.py` **splits a road wherever
-two consecutive nodes are >60 m apart** (≈12 gaps), giving 1544 polylines from 1532 roads.
+two consecutive nodes are >60 m apart** (≈12 gaps), giving 1544 polylines from 1532 roads (2026-10) / 1553 from 1541 (2026-12).
+
+### The 2026-11-30 update: the list moved by 8 bytes
+
+The Steam update of 2026-11-30 changed `Brio_00.nav` (3 423 584 B, SHA-1 `39890567…4e`; the 2026-10 file was SHA-1 `a88c69f4…4202`):
+
+- **Layout:** list A starts **8 bytes later** than before (see the last road row above). A reader that kept the old start (`rt + (nr-1)*24 + 8`) reads every road's node list shifted by one element: each road loses its last node and starts with the previous road's last node, and the 60 m split then cuts that bogus first edge. *Symptom on the maps:* roads disconnected at almost every intersection (38 084 edges instead of 39 525, the junction edge of 1 509 polylines missing, 493 components instead of 7). What the 8 bytes are is **unknown**: zeros between the last row's `{count, flags}` and list A (padding, a longer last row, or a new field; no other header field points at it).
+- **How `gamedata::nav::Nav::parse` tells the layouts apart:** the file does not say. It cuts list A at both starts (+8 and +16 after the last full row), counts the places where two consecutive nodes of a road are more than 60 m apart, and takes the candidate with fewer. The right one has about a dozen (12 of 1 541 roads); a list one slot off has one at the start of nearly every road. If neither is plausible (more jumps than half the roads) or neither fits the file, it is an **error**, never a silently shifted network. Never key on the SHA-1 or the file size.
+- **Content:** 38 611 nodes (+138, ids 52505 and up, up to 52655), 1 541 roads (+9), 1 553 polylines (+9: class 5 ×1, 6 ×7, 7 ×1), 39 525 edges (+142, **no edge removed**), 7 connected components (as before), no orphan nodes. Node ids were **not renumbered**: the first 1 544 polylines are node-id for node-id the old ones, and every old node sits within 0.07 m of its old position except node 15884 (moved 2.4 m) and 45570 (5.1 m). The 9 new polylines are all in the west of the map around x ≈ -7 500 … -7 200, z ≈ -2 400 … -1 870 (one new road area); the one class-7 road is among them.
+- **Other game files of that update** (the readers needed no change; only the pinned counts did): 6 more race routes (`Route<N>.owt`: 170 → 176, 47 circuits), 1 more race pin, 1 more treasure car, 5 more chest boards (023-027); see the real-install tests in `poi.rs` / `racelines.rs`.
+- **Road types:** the ids are stable, so the road-type data of the old network is still valid; the 142 new edges are *untyped* until the user types them in the map editor (see [fh6-map-tooling.md](fh6-map-tooling.md), "After a game update").
 
 ### Unknowns
 
@@ -227,7 +238,7 @@ two consecutive nodes are >60 m apart** (≈12 gaps), giving 1544 polylines from
   `oneway_forward`, `road_type`, `road_level`, `is_tunnel`, `is_layered`, `give_way`, `satnav`,
   … (23 names) — but the **per-road values are not decoded**. This is where one-way / tunnel /
   bridge flags and a trustworthy road class would come from.
-- Node fields `b`, `c`, `i`, `l0`, `l1`; header words 7..9.
+- Node fields `b`, `c`, `i`, `l0`, `l1`; header words 7..13; the 8 bytes before list A since 2026-11-30.
 
 ---
 
@@ -363,7 +374,7 @@ Node 0 is **not** the race start (0–1200 m off — lead-in), and some files ha
 **Trimming to one drive** (what `extract_racelines.py` does; the raw file also holds lead-in / lead-out):
 - *point-to-point (127)*: `nodes[start .. finish]`, finish = the node nearest the `RVAN` `finish_line` at or after the start. All 127 end within 3 m (max 2.1 m).
 - *circuit (43)*: one lap rotated to begin at the start node (`nodes[start..j] + nodes[0..start−1]`); `j` = first local-minimum node after the start within 2.6 m of node 0 (regular circuits: the last node). All 43 close within 3 m. 6 files with a lead-out tail (258) are cut at that node.
-- Routes **102 and 103 lie off the playable map**; route **99** is a test route (RVAN start at 0,0). Totals from the script: 170 routes, 171 564 points at 5 m decimation.
+- Routes **102 and 103 lie off the playable map**; route **99** is a test route (RVAN start at 0,0). Totals from the script (2026-10; since the 2026-11-30 update 176 routes, 182 118 points): 170 routes, 171 564 points at 5 m decimation.
 
 *Why the old reader was wrong:* the first version used `u32 @0x20 == 4` → "112 extra header bytes and 2 extra nodes". The real rule is the section count in `h[8]` (4 or 5) and the node count `h[9]`; the old
 code dropped nodes on the multi-section files. `extract_races.py` / `extract_poi.py` now use `fh6owt.py` (start line within 0.1 m of its own line: 165 / 169, was 164 / 169).

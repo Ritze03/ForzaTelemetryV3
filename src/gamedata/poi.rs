@@ -943,7 +943,9 @@ mod tests {
     }
 
     /// Counts of the Python reference (`extract_poi.py` / `extract_geochunk.py --skip-pgeo`) on the
-    /// install of 2026-10 (route0.nt of 6 Oct). A game update changes these files, so these are
+    /// install of 2026-10 (route0.nt of 6 Oct), moved on to the 2026-11-30 update by hand: it added
+    /// 1 race pin (36 -> 37), 1 treasure car (10 -> 11) and 5 chest boards (019 ... 022 -> 023-027,
+    /// 19 -> 24 boards); every other count is the same. A game update changes these files, so these are
     /// *today's* numbers, not constants of the game: on a mismatch re-run the Python extractors,
     /// check the diff makes sense and update both here and in `docs/game-data/fh6-game-files.md`.
     /// (The docs' older "5578 records / 371 locators" were the same data before an update.)
@@ -961,7 +963,7 @@ mod tests {
         use PoiKind::*;
         let mut total = 0;
         for (kind, want) in [
-            (RacePin, 36),
+            (RacePin, 37),
             (TougeEvent, 5),
             (Landmark, 75),
             (StoryActivation, 11),
@@ -976,7 +978,7 @@ mod tests {
             (DragMeetFinish, 3),
             (AftermarketSpot, 44),
             (AftermarketBoard, 44),
-            (TreasureCar, 10),
+            (TreasureCar, 11),
             (Showcase, 2),
             (RushEvent, 3),
             (SpecialEvent, 3),
@@ -996,7 +998,7 @@ mod tests {
             (SpeedZone, 60),
             (Trailblazer, 24),
             (DriftZone, 40),
-            (TreasureChestBoard, 19),
+            (TreasureChestBoard, 24),
             (FlagRushFlag, 6),
         ] {
             assert_eq!(count(kind), want, "{kind:?}");
@@ -1037,15 +1039,17 @@ mod tests {
         // the only off-map items: 11 parking areas at z ~ 18.2-18.4 km (the same off-map band as race routes 102 / 103)
         assert!(far.len() == 11 && far.iter().all(|i| i.kind == Parking && i.z > 18000.0), "{far:?}");
 
-        // the install holds chests 001-022 (boards 004-022 + the Ribbon's 001-003); week 73 (Summer, from 2026-11-05) = 019 (live in game, confirmed 2026-11-06), then 020, 021, 022
+        // the install holds chests 001-027 (boards 004-027 + the Ribbon's 001-003). Before the 2026-11-30 update it held 001-022
+        // and week 73 (Summer, from 2026-11-05) = 019 (live in game, confirmed 2026-11-06); the rule now reads the newest four,
+        // 024-027, as weeks 73-76 (see the "updates land before the rollover" note on `current_treasure_chest`)
         let c = p.current_treasure_chest(73).expect("a chest");
-        assert_eq!((c.kind, c.name.as_str()), (TreasureChestBoard, "DISCOUNT_BOARD_TREASURE_CHEST_019"));
-        assert!((c.x + 512.4).abs() < 1.0 && (c.z - 3516.5).abs() < 1.0, "{c:?}");
-        for (week, name) in [(74, "020"), (75, "021"), (76, "022")] {
+        assert_eq!((c.kind, c.name.as_str()), (TreasureChestBoard, "DISCOUNT_BOARD_TREASURE_CHEST_024"));
+        assert!((c.x - 1610.4).abs() < 1.0 && (c.z - 5270.9).abs() < 1.0, "{c:?}");
+        for (week, name) in [(74, "025"), (75, "026"), (76, "027")] {
             assert_eq!(p.current_treasure_chest(week).map(|c| c.name.clone()), Some(format!("DISCOUNT_BOARD_TREASURE_CHEST_{name}")), "week {week}");
         }
         let nums: Vec<u32> = p.items.iter().filter(|i| matches!(i.kind, TreasureChest | TreasureChestBoard)).filter_map(|i| trailing_number(&i.name)).collect();
-        assert_eq!((nums.iter().min(), nums.iter().max(), nums.len()), (Some(&1), Some(&22), 22));
+        assert_eq!((nums.iter().min(), nums.iter().max(), nums.len()), (Some(&1), Some(&27), 27));
     }
 
     /// The 15 danger signs of `extract_geochunk.py` (`geochunk_pois.json`, positions rounded to

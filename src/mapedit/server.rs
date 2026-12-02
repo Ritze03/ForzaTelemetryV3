@@ -581,7 +581,18 @@ fn get(sh: &Shared, path: &str) -> Resp {
     match path {
         "" | "index.html" => return Resp::file(HTML, sh.index.clone().into_bytes(), NO_STORE),
         "data/app.js" => return Resp::file(JS, APP_JS.as_bytes().to_vec(), NO_STORE),
-        "project.json" => return Resp::file("application/json; charset=utf-8", RoadTypes::project_json().as_bytes().to_vec(), NO_STORE),
+        "project.json" => {
+            // "Reset to project data" loads this; the page wants it stamped with the installed nav.
+            let text = match sh.backend() {
+                Some(b) if RoadTypes::project().nav.is_some_and(|n| n.sha1 != b.nav().sha1) => {
+                    let mut p = RoadTypes::project();
+                    p.adopt_nav(b.nav());
+                    p.to_json_string()
+                }
+                _ => RoadTypes::project_json().to_string(),
+            };
+            return Resp::file("application/json; charset=utf-8", text.into_bytes(), NO_STORE);
+        }
         _ => {}
     }
     if let Some((_, ct, bytes)) = STATIC.iter().find(|(p, _, _)| *p == path) {
@@ -882,6 +893,21 @@ mod tests {
         for (p, _, b) in STATIC {
             assert_eq!(r.get(p).body.len(), b.len(), "{p}");
         }
+    }
+
+    /// "Reset to project data" loads `project.json`, which the page only takes when it is stamped
+    /// with the installed nav: on an install of the other fitting network (the 2026-11-30 update)
+    /// the server stamps it so.
+    #[test]
+    fn project_json_is_stamped_for_the_installed_nav() {
+        let r = rig("projstamp");
+        let nav = Nav { sha1: "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e".into(), nodes: 38611, polys: vec![], cls: vec![], hi: vec![], orphans: vec![] };
+        let current = RoadTypes::current(&r.dir.join("none.json"), &nav);
+        r.server.install(Arc::new(Fake { nav, set: Mutex::new(vec![]) }), current);
+        let served = RoadTypes::parse(&r.get("project.json").text()).unwrap();
+        let n = served.nav.expect("nav block");
+        assert_eq!((n.sha1.as_str(), n.nodes), ("39890567b3553dcc8aa7deb7f13cbc4691e4fc4e", 38611));
+        assert_eq!(served.types.len(), RoadTypes::project().types.len());
     }
 
     #[test]

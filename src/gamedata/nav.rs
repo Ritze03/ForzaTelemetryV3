@@ -5,14 +5,19 @@
 //! `[1]` = road count `NR`, `[2]` = node-index list length `NA`. Nodes: `N × 48 B` at `0x90`
 //! (`f32 pos[3]` = x, **y = height**, z; `f32 up[3]`; `u16` at +24 = the stable node id, unique;
 //! then 20 B we ignore). Road table at `0x90 + 48N`: `NR-1` records of 24 B
-//! `{u32 count, u32 flags, u64, u64}` then a final 8 B `{u32 count, u32 flags}`; class =
-//! `flags & 0xffff` (4/5/6/8), `hi = flags >> 16`. Right after it `u64[NA]` node indices; road
-//! `r` takes the next `count_r` of them.
+//! `{u32 count, u32 flags, u64 end, u64}` then a **last record of 8 B `{u32 count, u32 flags}`
+//! (installs before 2026-11-30) or 16 B (the same plus a zero `u64`, after that update)**; class =
+//! `flags & 0xffff` (4/5/6/7/8), `hi = flags >> 16`. Right after it `u64[NA]` node indices; road
+//! `r` takes the next `count_r` of them. Which of the two layouts a file has is not in its
+//! header: [`Nav::parse`] cuts the list at both starts and takes the one whose roads do not jump
+//! (see there). Never key on the SHA-1 or the file size.
 //!
 //! Roads are split into polylines wherever two consecutive nodes are more than 60 m apart
 //! (3D distance: those are jump links, not road); pieces with fewer than 2 nodes are dropped.
-//! Reference numbers (install of 2026-10): 38 473 nodes, 1 532 roads → 1 544 polylines,
-//! 39 383 unique edges, 0 orphans, SHA-1 `a88c69f4…4202`.
+//! Reference numbers (install of 2026-12, after the 2026-11-30 update): 38 611 nodes, 1 541
+//! roads -> 1 553 polylines, 39 525 unique edges, 0 orphans; the 2026-10 install had 38 473
+//! nodes, 1 532 roads -> 1 544 polylines, 39 383 edges, 0 orphans, SHA-1 `a88c69f4...4202`
+//! (same node ids, see `docs/game-data/fh6-map-tooling.md`).
 //!
 //! The file is 3.4 MB; [`Nav::load`] takes ~20 ms, so it may run anywhere but the UI frame loop.
 
@@ -78,10 +83,6 @@ impl Nav {
         if nr == 0 || n > 10_000_000 || nr > 10_000_000 || na > 100_000_000 {
             return Err("implausible nav header".into());
         }
-        let a_off = rt_off + (nr - 1) * 24 + 8;
-        if d.len() < a_off + 8 * na {
-            return Err("nav file truncated".into());
-        }
         let pos = |i: usize| (f32at(nodes_off + 48 * i), f32at(nodes_off + 48 * i + 4), f32at(nodes_off + 48 * i + 8)); // x, y (height), z
         let nid = |i: usize| u16::from_le_bytes([d[nodes_off + 48 * i + 24], d[nodes_off + 48 * i + 25]]) as u32;
         let mut ids = HashSet::with_capacity(n);
@@ -92,20 +93,47 @@ impl Nav {
         if cnt.iter().sum::<usize>() != na {
             return Err("road table does not sum to the node list".into());
         }
+        let dist = |i: usize, j: usize| {
+            let (a, b) = (pos(i), pos(j));
+            ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt()
+        };
+        // Where the node-index list starts: right after the last road record, which is 8 B long
+        // (installs before the 2026-11-30 game update) or 16 B (after it). Cut into the roads at
+        // each candidate, the right list barely jumps (> SPLIT_M); a list one slot off starts
+        // every road with the previous road's last node, a jump at the start of nearly every road.
+        let table_end = rt_off + (nr - 1) * 24;
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        let mut first_err = None;
+        for gap in [8, 16] {
+            let a_off = table_end + gap;
+            if d.len() < a_off + 8 * na {
+                first_err.get_or_insert("nav file truncated".to_string());
+                continue;
+            }
+            let idx: Vec<usize> = (0..na).map(|k| u64::from_le_bytes(d[a_off + 8 * k..][..8].try_into().unwrap()) as usize).collect();
+            if let Some(i) = idx.iter().find(|&&i| i >= n) {
+                first_err.get_or_insert(format!("road node index {i} out of range"));
+                continue;
+            }
+            let (mut jumps, mut s) = (0, 0);
+            for &c in &cnt {
+                jumps += idx[s..s + c].windows(2).filter(|w| dist(w[0], w[1]) > SPLIT_M).count();
+                s += c;
+            }
+            if best.as_ref().is_none_or(|b| jumps < b.0) {
+                best = Some((jumps, idx));
+            }
+        }
+        let (jumps, idx) = best.ok_or_else(|| first_err.unwrap_or_default())?;
+        if jumps * 2 > nr {
+            return Err(format!("the road node list fits no known nav layout ({jumps} jumps over {nr} roads)"));
+        }
         let mut polys: Vec<Vec<NavVert>> = Vec::new();
         let (mut cls, mut hi) = (Vec::new(), Vec::new());
         let mut used = vec![false; n];
         let mut s = 0;
         for (&c, &f) in cnt.iter().zip(&flags) {
-            let mut idx = Vec::with_capacity(c);
-            for k in 0..c {
-                let o = a_off + 8 * (s + k);
-                let i = u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) as usize;
-                if i >= n {
-                    return Err(format!("road node index {i} out of range"));
-                }
-                idx.push(i);
-            }
+            let road = &idx[s..s + c];
             s += c;
             let mut flush = |cur: &mut Vec<usize>| {
                 if cur.len() > 1 {
@@ -123,12 +151,10 @@ impl Nav {
                 }
                 cur.clear();
             };
-            let Some(&first) = idx.first() else { continue };
+            let Some(&first) = road.first() else { continue };
             let mut cur = vec![first];
-            for w in idx.windows(2) {
-                let (a, b) = (pos(w[0]), pos(w[1]));
-                let dist = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt();
-                if dist > SPLIT_M {
+            for w in road.windows(2) {
+                if dist(w[0], w[1]) > SPLIT_M {
                     flush(&mut cur);
                 }
                 cur.push(w[1]);
@@ -168,64 +194,106 @@ mod tests {
     use super::*;
     use crate::gamedata::install::find_media;
 
-    /// A synthetic nav: 5 nodes, 2 roads. Road 0 = nodes 0-1-2 (class 5, 10 m apart); road 1
-    /// = nodes 2-3 (class 4) which are 100 m apart -> split into two 1-node pieces -> dropped.
-    /// Node 4 is in no road -> orphan. Node ids are 10, 11, 12, 13, 14.
-    fn synthetic() -> Vec<u8> {
-        let (n, nr, na) = (5usize, 2usize, 5usize);
+    /// A synthetic nav, 13 nodes (ids 10..=22), 4 roads far apart (road k at x = 1000 k, 10 m
+    /// between nodes): road 0 = nodes 0-1-2-3 (class 5, hi 7), road 1 = 4-5-6 (class 6), road 2
+    /// = 7-8-9 with node 9 moved 90 m on (a jump: pieces 7-8 and 9, the latter dropped), road 3
+    /// = 10-11 (class 4); node 12 is in no road. `last_record` is the length of the last road
+    /// record: 8 (installs before 2026-11-30) or 16 (after). `shift` rotates the node list one
+    /// slot (a list start that does not fit the file).
+    fn synthetic(last_record: usize, shift: bool) -> Vec<u8> {
+        let (n, nr, na) = (13usize, 4usize, 12usize);
         let rt_off = 0x90 + 48 * n;
-        let a_off = rt_off + (nr - 1) * 24 + 8;
+        let a_off = rt_off + (nr - 1) * 24 + last_record;
         let mut d = vec![0u8; a_off + 8 * na];
         d[0..4].copy_from_slice(b"WVAN");
         for (k, v) in [n as u32, nr as u32, na as u32].into_iter().enumerate() {
             d[0x58 + 4 * k..][..4].copy_from_slice(&v.to_le_bytes());
         }
-        let nodes = [(0.0f32, 1.0f32, 0.0f32), (10.0, 2.0, 0.0), (20.0, 3.0, 0.0), (120.0, 3.0, 0.0), (500.0, 5.0, 500.0)];
-        for (i, (x, y, z)) in nodes.into_iter().enumerate() {
+        let x = |i: usize| match i {
+            0..=3 => 10.0 * i as f32,
+            4..=6 => 1000.0 + 10.0 * (i - 4) as f32,
+            7 | 8 => 2000.0 + 10.0 * (i - 7) as f32,
+            9 => 2100.0,
+            10 | 11 => 3000.0 + 10.0 * (i - 10) as f32,
+            _ => 9000.0,
+        };
+        for i in 0..n {
             let o = 0x90 + 48 * i;
-            for (k, v) in [x, y, z].into_iter().enumerate() {
+            for (k, v) in [x(i), 1.0 + i as f32, 0.0].into_iter().enumerate() {
                 d[o + 4 * k..][..4].copy_from_slice(&v.to_le_bytes());
             }
             d[o + 24..][..2].copy_from_slice(&(10 + i as u16).to_le_bytes());
         }
-        // road table: record 0 (24 B): count 3, flags 5 | 7<<16; last record (8 B): count 2, flags 4
-        d[rt_off..][..4].copy_from_slice(&3u32.to_le_bytes());
-        d[rt_off + 4..][..4].copy_from_slice(&(5u32 | 7 << 16).to_le_bytes());
-        d[rt_off + 24..][..4].copy_from_slice(&2u32.to_le_bytes());
-        d[rt_off + 28..][..4].copy_from_slice(&4u32.to_le_bytes());
-        for (k, i) in [0u64, 1, 2, 2, 3].into_iter().enumerate() {
+        // 24 B records {count, flags, ...}; the last one is shorter
+        for (r, (count, flags)) in [(4u32, 5u32 | 7 << 16), (3, 6), (3, 5), (2, 4)].into_iter().enumerate() {
+            let o = rt_off + 24 * r;
+            d[o..][..4].copy_from_slice(&count.to_le_bytes());
+            d[o + 4..][..4].copy_from_slice(&flags.to_le_bytes());
+        }
+        let mut list: Vec<u64> = (0..=11).collect();
+        if shift {
+            list.rotate_right(1);
+        }
+        for (k, i) in list.into_iter().enumerate() {
             d[a_off + 8 * k..][..8].copy_from_slice(&i.to_le_bytes());
         }
         d
     }
 
+    fn check_synthetic(nav: &Nav) {
+        assert_eq!(nav.nodes, 13);
+        let ids: Vec<Vec<u32>> = nav.polys.iter().map(|p| p.iter().map(|v| v.id).collect()).collect();
+        assert_eq!(ids, vec![vec![10, 11, 12, 13], vec![14, 15, 16], vec![17, 18], vec![20, 21]]);
+        assert_eq!((nav.cls.clone(), nav.hi.clone()), (vec![5, 6, 5, 4], vec![7, 0, 0, 0]));
+        assert_eq!(nav.polys[0][1], NavVert { id: 11, x: 10.0, z: 0.0, y: 2.0 });
+        assert_eq!(nav.edges().len(), 3 + 2 + 1 + 1);
+        // node 9 (the jump piece dropped) and 12 are in no kept polyline
+        assert_eq!(nav.orphans.iter().map(|o| o.0).collect::<Vec<_>>(), vec![19, 22]);
+        assert_eq!(nav.sha1.len(), 40);
+    }
+
     #[test]
     fn synthetic_nav_splits_and_orphans() {
-        let nav = Nav::parse(&synthetic()).unwrap();
-        assert_eq!(nav.nodes, 5);
-        assert_eq!(nav.polys.len(), 1);
-        assert_eq!(nav.polys[0].iter().map(|v| v.id).collect::<Vec<_>>(), vec![10, 11, 12]);
-        assert_eq!((nav.cls[0], nav.hi[0]), (5, 7));
-        assert_eq!(nav.polys[0][1], NavVert { id: 11, x: 10.0, z: 0.0, y: 2.0 });
-        assert_eq!(nav.edges(), vec![(10, 11), (11, 12)]);
-        // nodes 3 (jump piece dropped) and 4 are in no kept polyline
-        assert_eq!(nav.orphans.iter().map(|o| o.0).collect::<Vec<_>>(), vec![13, 14]);
-        assert_eq!(nav.sha1.len(), 40);
+        check_synthetic(&Nav::parse(&synthetic(8, false)).unwrap());
+    }
+
+    /// The 2026-11-30 layout: the last road record is 8 B longer, the node list starts later.
+    /// Both layouts give the same network (the old one must stay readable for installs that did
+    /// not update).
+    #[test]
+    fn nav_with_the_longer_last_record() {
+        let (old, new) = (Nav::parse(&synthetic(8, false)).unwrap(), Nav::parse(&synthetic(16, false)).unwrap());
+        check_synthetic(&new);
+        assert_ne!(old.sha1, new.sha1);
+        assert_eq!(old.polys, new.polys);
+    }
+
+    #[test]
+    fn nav_with_a_list_that_fits_neither_layout_is_refused() {
+        for last_record in [8, 16] {
+            let e = Nav::parse(&synthetic(last_record, true)).unwrap_err();
+            assert!(e.contains("no known nav layout"), "{e}");
+        }
     }
 
     #[test]
     fn malformed_nav_is_err() {
         assert!(Nav::parse(b"WVAN").is_err());
         assert!(Nav::parse(&[0u8; 0x100]).is_err());
-        let mut d = synthetic();
-        d.truncate(d.len() - 8);
-        assert!(Nav::parse(&d).is_err());
-        let mut d = synthetic();
-        d[0x90 + 48 * 3 + 24..][..2].copy_from_slice(&10u16.to_le_bytes()); // duplicate id
-        assert!(Nav::parse(&d).is_err());
+        for last_record in [8, 16] {
+            let mut d = synthetic(last_record, false);
+            d.truncate(d.len() - 8);
+            assert!(Nav::parse(&d).is_err());
+            let mut d = synthetic(last_record, false);
+            d[0x90 + 48 * 3 + 24..][..2].copy_from_slice(&10u16.to_le_bytes()); // duplicate id
+            assert!(Nav::parse(&d).is_err());
+        }
     }
 
-    /// Reference numbers of `decode_nav.py` on the real nav file.
+    /// Reference numbers of the real nav file (install of 2026-12, after the 2026-11-30 update;
+    /// the 2026-10 numbers were sha1 `a88c69f4...`, 38 473 nodes, 1 544 polylines, 39 383 edges,
+    /// classes 4:194 5:1091 6:257 8:2, no orphans; the update added 138 nodes, 9 polylines
+    /// (class 5:1 6:7 7:1) and 142 edges and renumbered nothing).
     #[test]
     fn real_install_nav_reference() {
         let Some(media) = find_media(None) else {
@@ -233,16 +301,16 @@ mod tests {
             return;
         };
         let nav = Nav::load(&media).expect("nav");
-        assert_eq!(nav.sha1, "a88c69f49c16e8aa86b883cd978328d737144202");
-        assert_eq!(nav.nodes, 38473);
-        assert_eq!(nav.polys.len(), 1544); // 1532 roads + jump splits
-        assert_eq!(nav.edges().len(), 39383);
+        assert_eq!(nav.sha1, "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e");
+        assert_eq!(nav.nodes, 38611);
+        assert_eq!(nav.polys.len(), 1553); // 1541 roads + jump splits
+        assert_eq!(nav.edges().len(), 39525);
         assert!(nav.orphans.is_empty());
         let mut hist = std::collections::BTreeMap::new();
         for c in &nav.cls {
             *hist.entry(*c).or_insert(0usize) += 1;
         }
-        assert_eq!(hist, [(4u16, 194usize), (5, 1091), (6, 257), (8, 2)].into_iter().collect());
+        assert_eq!(hist, [(4u16, 194usize), (5, 1092), (6, 264), (7, 1), (8, 2)].into_iter().collect());
         let p0 = &nav.polys[0];
         assert_eq!(p0.iter().take(7).map(|v| v.id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7]);
         assert!((p0[0].x - 3097.3).abs() < 0.05 && (p0[0].z - 586.6).abs() < 0.05, "{:?}", p0[0]);

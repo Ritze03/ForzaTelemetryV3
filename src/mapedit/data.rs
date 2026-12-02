@@ -1039,22 +1039,34 @@ mod tests {
         }
     }
 
+    /// The Python reference data was built from the 2026-10 nav (1544 polylines). The 2026-11-30
+    /// update appended 9 polylines (the first 1544 keep their node ids and order) and moved two
+    /// nodes, 15884 by 2.4 m and 45570 by 5.1 m; so the reference is compared on its own 1544
+    /// polylines, except the four through those two nodes.
     #[test]
     fn roads_and_roaded_real_parity_with_python() {
+        const MOVED_BY_UPDATE: [u64; 2] = [15884, 45570];
         let media = real_media();
         let nav = Nav::load(&media).unwrap();
         let (_, r) = unwrap_js(&roads_js(&nav), "FH6");
         let (_, rd) = unwrap_js(&roaded_js(&nav), "FH6");
-        assert_eq!(r["lines"].as_array().unwrap().len(), 1544);
+        assert_eq!(r["lines"].as_array().unwrap().len(), 1553);
         let Some((_, pr)) = ref_js("data/roads.js", "FH6") else { return eprintln!("SKIP python reference data/roads.js absent") };
         let (_, prd) = ref_js("data/roaded.js", "FH6").unwrap();
+        let old_n = pr["lines"].as_array().unwrap().len();
+        assert_eq!(old_n, 1544);
+        // the first `old_n` entries of `v`, minus the polylines through a moved node
+        let keep: Vec<bool> = prd["ids"].as_array().unwrap().iter().map(|p| !p.as_array().unwrap().iter().any(|id| MOVED_BY_UPDATE.contains(&id.as_u64().unwrap()))).collect();
+        assert_eq!(keep.iter().filter(|k| !**k).count(), 4, "four polylines run through the moved nodes (they are junctions)");
+        let head = |v: &Value| Value::Array(v.as_array().unwrap()[..old_n].iter().zip(&keep).filter(|(_, k)| **k).map(|(x, _)| x.clone()).collect());
         // roads: cls identical, lines identical to 0.1 m
-        assert_eq!(pr["cls"], r["cls"]);
-        assert_same_numbers(&pr["lines"], &r["lines"], "roads.js lines", 0.0);
-        // roaded: nav, ids, y, orphans identical; pre absent
-        assert_eq!(prd["nav"], rd["nav"]);
-        assert!(prd["ids"] == rd["ids"], "roaded ids differ");
-        assert_same_numbers(&prd["y"], &rd["y"], "roaded.js y", 0.0);
+        assert_eq!(head(&pr["cls"]), head(&r["cls"]));
+        assert_same_numbers(&head(&pr["lines"]), &head(&r["lines"]), "roads.js lines", 0.0);
+        // roaded: ids, y, orphans identical; the nav block is the new one; pre absent
+        assert_eq!(rd["nav"]["nodes"], 38611);
+        assert_eq!(rd["nav"]["sha1"], "39890567b3553dcc8aa7deb7f13cbc4691e4fc4e");
+        assert!(prd["ids"].as_array().unwrap()[..] == rd["ids"].as_array().unwrap()[..old_n], "roaded ids differ");
+        assert_same_numbers(&head(&prd["y"]), &head(&rd["y"]), "roaded.js y", 0.0);
         assert_eq!(prd["orphans"], rd["orphans"]);
         assert!(prd.get("pre").is_some() && rd.get("pre").is_none());
     }

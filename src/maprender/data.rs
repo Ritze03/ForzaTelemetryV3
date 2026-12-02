@@ -944,9 +944,10 @@ mod tests {
             [by(RoadType::Road), by(RoadType::Offroad), by(RoadType::Other), by(RoadType::Trail), by(RoadType::Crosscountry), by(RoadType::Tunnel), by(RoadType::Highway), by(RoadType::Turnaround), by(RoadType::Jump)],
             [21_701, 7_237, 317, 3_943, 144, 904, 4_996, 340, 18]
         );
-        assert_eq!(l.roads.edge_counts[0], 0, "untyped edges");
+        // the 142 edges the 2026-11-30 update added are not typed in the project file (the user does that in the map editor)
+        assert_eq!(l.roads.edge_counts[0], 142, "untyped edges");
         assert_eq!(l.roads.jumps.len(), 18);
-        assert_eq!(l.roads.chains(), 1798);
+        assert_eq!(l.roads.chains(), 1807); // 1798 before the update
         // D81: how the chain ends meet, and the overpasses (the 2D outline over a lower road).
         let j = l.roads.joins();
         let (mut dead, mut join, mut junction) = (0, 0, 0);
@@ -958,7 +959,7 @@ mod tests {
             }
         }
         eprintln!("chain ends: {dead} dead (incl. the turnarounds'), {join} joined, {junction} at a junction; {} overpasses", j.overpasses.len());
-        assert_eq!((dead, join, junction, j.overpasses.len()), (775, 830, 1991, 503));
+        assert_eq!((dead, join, junction, j.overpasses.len()), (775, 838, 2001, 507)); // (775, 830, 1991, 503) before the update
         assert!(l.roads.vertices() > 40_000);
         // Every vertex is finite and on the map.
         for c in l.roads.by_type.iter().flatten() {
@@ -974,11 +975,11 @@ mod tests {
         let icons = l.icons.as_ref().expect("POI icons");
         assert!(icons.uv.contains_key(&PoiKind::DangerSign) && icons.uv.contains_key(&PoiKind::TreasureChest));
         assert!(l.pois.current_chest(crate::gamedata::poi::week_index_now()).is_some(), "a current chest this week");
-        // Race lines: 170 routes, 43 circuits, ~171 k points at 5 m.
-        assert_eq!(l.races.lines.len(), 170);
-        assert_eq!(l.races.lines.iter().filter(|r| r.circuit).count(), 43);
+        // Race lines: 176 routes, 47 circuits, ~182 k points at 5 m (170 / 43 / 171 564 before the 2026-11-30 update).
+        assert_eq!(l.races.lines.len(), 176);
+        assert_eq!(l.races.lines.iter().filter(|r| r.circuit).count(), 47);
         let pts: usize = l.races.lines.iter().map(|r| r.pts.len()).sum();
-        assert!((pts as i64 - 171_564).abs() < 200, "{pts}");
+        assert!((pts as i64 - 182_118).abs() < 200, "{pts}");
         // The grid answers: the first race line's own start is found next to itself.
         let r0 = &l.races.lines[0];
         let mut hit = false;
