@@ -241,7 +241,7 @@ copy of the user's overlay config (`Style::apply`; in memory only, nothing is sa
 the theme's own picture. `MapAnim::set_frame_size` makes `minimap::draw` use the given size instead
 of the config's `map_width` / `map_height`; only this HTML-theme path sets it (the built-in HUD
 leaves it `None`). Design, trust boundary and draw order: [themes.md](themes.md), section 8, "The minimap for
-themes"; the Overlay tab's Theme page: [overlay.md](overlay.md).
+themes"; the Overlay tab's Renderer page: [overlay.md](overlay.md).
 
 ## Shared renderer & layers (`src/maprender/`)
 

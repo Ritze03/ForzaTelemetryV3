@@ -1,11 +1,14 @@
-//! Overlay tab: the settings page for the in-game HUD overlay (D24–D28, the tab mockup).
+//! Overlay tab: the settings page for the in-game HUD overlay (D24–D28, the tab mockup; D112).
 //!
-//! A module selector (`theme::segmented`, the Co-Op tab's control) at the top picks which
-//! module's cards the page shows: General, Minimap, Drive cluster, Race / Drift, Notifications,
-//! Theme (`theme_page`: the HTML renderer, themes, runtime, test mode).
-//! The selection is `config.overlay_page` (remembered, never exported). The Minimap page is the
-//! module's *frame* only (shape, size, outline, background; D75); the map layers and view options
-//! live on the Map tab (the Minimap and Dashboard map pages moved there in D67, `map_tab`).
+//! A three-segment selector (`theme::segmented`, the Co-Op tab's control) at the top picks
+//! General, Notifications or Renderer. The Renderer page starts with one box: the two big choices
+//! (Built-in HUD / HTML theme, a click sets `overlay.renderer`) and a second selector with the
+//! pages of the renderer in use only: Layout, Minimap, Drive cluster, Race / Drift for the
+//! built-in HUD, Theme, Test mode, System for an HTML theme (`theme_page`).
+//! The selection is `config.overlay_page` (`OverlayNav`: remembered, never exported). The Minimap
+//! page is the module's *frame* only (shape, size, outline, background; D75); the map layers and
+//! view options live on the Map tab (the Minimap and Dashboard map pages moved there in D67,
+//! `map_tab`).
 //!
 //! It edits `app.config.overlay` (and the shared Hide HUD binding). `ForzaApp::sync_overlay` and the listener's per-frame config push carry every
 //! change to the running HUD, so the page needs no apply step.
@@ -14,11 +17,12 @@
 use egui::{pos2, vec2, Color32, CursorIcon, FontId, Id, Painter, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::app::{ForzaApp, OverlayStatus};
-use crate::config::{ClusterStyle, DriftStyle, HotkeyAction, HudCell, MapShape, MonitorMethod, OverlayConfig, OverlayPage};
+use crate::config::{BuiltinPage, ClusterStyle, DriftStyle, HotkeyAction, HtmlPage, HudCell, MapShape, MonitorMethod, OverlayConfig, OverlayPage, OverlayRenderer};
 use crate::focus::MonitorStatus;
 use crate::hud::layout::Module;
 use crate::i18n::tr;
 use crate::theme;
+use crate::ui::theme_page::ThemePage;
 
 /// From this page width up the cards sit in three columns, below it in two (D28: three at the
 /// 1280 px default window, two near the 800 px minimum). Why 1100: each of three columns is
@@ -28,44 +32,170 @@ pub(crate) const THREE_COLS_MIN_W: f32 = 1100.0;
 type CardFn = fn(&mut Ui, &mut ForzaApp);
 
 pub fn show(ui: &mut Ui, app: &mut ForzaApp) {
-    if page_selector(ui, &mut app.config.overlay_page) {
-        clear_layout_selection(ui.ctx()); // a half-made chip selection must not outlive its tab
+    let opts = [
+        (OverlayPage::General, tr("General")),
+        (OverlayPage::Notifications, tr("Notifications")),
+        (OverlayPage::Renderer, tr("Renderer")),
+    ];
+    if page_selector_with(ui, &mut app.config.overlay_page.page, &opts) {
+        clear_layout_selection(ui.ctx()); // a half-made chip selection must not outlive its page
     }
     ui.add_space(8.0);
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.config.overlay_page {
-        OverlayPage::General => {
-            // Layout first when narrow: it's the one card you can't find by scrolling past settings.
-            cards_page(ui, app, &[&[general], &[monitor], &[layout]], &[&[layout], &[general, monitor]]);
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.config.overlay_page.page {
+        OverlayPage::General => cards_page(ui, app, &[&[general], &[monitor], &[]], &[&[general], &[monitor]]),
+        OverlayPage::Notifications => {
+            hint_col(ui, tr("Drawn by the app with either renderer, on top of the built-in HUD or of the theme."), theme::TEXT_FAINT);
+            ui.add_space(4.0);
+            cards_page(ui, app, &[&[notifications], &[], &[]], &[&[notifications], &[]]);
         }
-        OverlayPage::Minimap => cards_page(ui, app, &[&[minimap, minimap_rendering], &[], &[]], &[&[minimap, minimap_rendering], &[]]),
-        OverlayPage::Cluster => cards_page(ui, app, &[&[cluster], &[], &[]], &[&[cluster], &[]]),
-        OverlayPage::Race => cards_page(ui, app, &[&[race], &[drift], &[]], &[&[race], &[drift]]),
-        OverlayPage::Notifications => cards_page(ui, app, &[&[notifications], &[], &[]], &[&[notifications], &[]]),
-        OverlayPage::Theme => {
-            app.theme_page.on_open(ui.ctx());
-            let env = crate::ui::theme_page::Env { theme_state: app.theme_state() };
-            app.theme_page.show(ui, &mut app.config, &env);
-        }
+        OverlayPage::Renderer => renderer_page(ui, app),
     });
 }
 
-/// The module selector. Fits in one row where the labels do; otherwise (a narrow window, a long
-/// German label) it breaks into two rows, so a label never spills into its neighbour.
-/// Returns true when the selection changed.
-fn page_selector(ui: &mut Ui, page: &mut OverlayPage) -> bool {
-    let opts = [
-        (OverlayPage::General, tr("General")),
-        (OverlayPage::Minimap, tr("Minimap")),
-        (OverlayPage::Cluster, tr("Drive cluster")),
-        (OverlayPage::Race, tr("Race / Drift")),
-        (OverlayPage::Notifications, tr("Notifications")),
-        (OverlayPage::Theme, tr("Theme")),
-    ];
-    page_selector_with(ui, page, &opts)
+/// The HTML renderer exists where the overlay does (Linux, Windows); elsewhere only the built-in
+/// pages are there and the HTML choice is greyed out.
+const HTML_OS: bool = OVERLAY_OS;
+
+/// The Renderer page (D112): the box with the two choices and the second selector, and below it
+/// the cards of the selected page of the renderer in use.
+fn renderer_page(ui: &mut Ui, app: &mut ForzaApp) {
+    if renderer_box(ui, &mut app.config, &mut app.theme_page) {
+        clear_layout_selection(ui.ctx());
+    }
+    ui.add_space(8.0);
+    if html_in_use(&app.config) {
+        let env = crate::ui::theme_page::Env { theme_state: app.theme_state() };
+        let page = app.config.overlay_page.html;
+        app.theme_page.show(ui, &mut app.config, &env, page);
+        return;
+    }
+    match app.config.overlay_page.builtin {
+        BuiltinPage::Layout => cards_page(ui, app, &[&[layout], &[], &[]], &[&[layout], &[]]),
+        BuiltinPage::Minimap => cards_page(ui, app, &[&[minimap, minimap_rendering], &[], &[]], &[&[minimap, minimap_rendering], &[]]),
+        BuiltinPage::Cluster => cards_page(ui, app, &[&[cluster], &[], &[]], &[&[cluster], &[]]),
+        BuiltinPage::Race => cards_page(ui, app, &[&[race], &[drift], &[]], &[&[race], &[drift]]),
+    }
 }
 
-/// [`page_selector`] for any page enum (the Map tab's settings use it too): `opts` in one row
-/// where the labels fit, else in two halves.
+/// Is the HTML theme the renderer in use (and possible on this system)?
+fn html_in_use(cfg: &crate::config::AppConfig) -> bool {
+    HTML_OS && cfg.overlay.renderer == OverlayRenderer::Html
+}
+
+/// The one box at the top of the Renderer page: the two big choices (Built-in HUD / HTML theme;
+/// a click sets `overlay.renderer`) and, right under them, the second selector with the pages of
+/// the renderer in use only. Returns true when the renderer or the page changed.
+pub(crate) fn renderer_box(ui: &mut Ui, cfg: &mut crate::config::AppConfig, tp: &mut ThemePage) -> bool {
+    let html = html_in_use(cfg);
+    let theme_sub = if !HTML_OS {
+        tr("The in-game overlay needs Linux (Wayland or X11) or Windows.").to_string()
+    } else {
+        match tp.theme_label(&cfg.overlay.theme) {
+            t if t.is_empty() => tr("A theme draws the HUD. No theme is selected.").to_string(),
+            t => tr("A theme draws the HUD: {theme}").replace("{theme}", &t),
+        }
+    };
+    let choices = [
+        Choice { title: tr("Built-in HUD"), sub: tr("Minimap, Drive cluster, Race / Drift, placed in a grid").to_string(), in_use: !html, enabled: true },
+        Choice { title: tr("HTML theme"), sub: theme_sub, in_use: html, enabled: HTML_OS },
+    ];
+    let mut changed = false;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if let Some(i) = choice_cards(ui, &choices) {
+            let r = if i == 0 { OverlayRenderer::Internal } else { OverlayRenderer::Html };
+            changed |= cfg.overlay.renderer != r;
+            tp.choose_renderer(cfg, r, ui.ctx());
+        }
+        let html = html_in_use(cfg); // the choice may just have changed it
+        let nav = &mut cfg.overlay_page;
+        changed |= if html {
+            let opts = [(HtmlPage::Theme, tr("Theme")), (HtmlPage::Test, tr("Test mode")), (HtmlPage::System, tr("System"))];
+            page_selector_with(ui, &mut nav.html, &opts)
+        } else {
+            let opts = [
+                (BuiltinPage::Layout, tr("Layout")),
+                (BuiltinPage::Minimap, tr("Minimap")),
+                (BuiltinPage::Cluster, tr("Drive cluster")),
+                (BuiltinPage::Race, tr("Race / Drift")),
+            ];
+            page_selector_with(ui, &mut nav.builtin, &opts)
+        };
+    });
+    changed
+}
+
+/// One of the two big choices of [`renderer_box`].
+struct Choice {
+    title: &'static str,
+    sub: String,
+    in_use: bool,
+    /// False: greyed out, not clickable (no HTML renderer on this system).
+    enabled: bool,
+}
+
+/// Two selectable cards side by side, each half the width and both the height of the taller one.
+/// The one in use has the accent border and fill and an "In use" badge, the other "Not in use".
+/// Real widgets: hover wash, pointing hand, focus ring, Tab / Space / Enter. Returns the index
+/// clicked. Why custom drawn: the segmented control has no room for a two-line label and a
+/// badge, and a `Button` can't hold a wrapped subline.
+fn choice_cards(ui: &mut Ui, choices: &[Choice; 2]) -> Option<usize> {
+    const PAD: f32 = 12.0;
+    const GAP: f32 = 8.0;
+    const BADGE_H: f32 = 18.0;
+    let w = ((ui.available_width() - GAP) / 2.0).max(0.0);
+    let inner_w = (w - 2.0 * PAD).max(0.0);
+    let galleys: Vec<_> = choices
+        .iter()
+        .map(|c| {
+            let (title, sub) = if c.enabled { (theme::TEXT, theme::TEXT_DIM) } else { (theme::TEXT_FAINT, theme::TEXT_FAINT) };
+            let p = ui.painter();
+            (p.layout(c.title.to_owned(), FontId::proportional(16.0), title, inner_w), p.layout(c.sub.clone(), FontId::proportional(12.0), sub, inner_w))
+        })
+        .collect();
+    let h = galleys.iter().map(|(t, s)| 2.0 * PAD + t.size().y + 4.0 + s.size().y + 8.0 + BADGE_H).fold(0.0_f32, f32::max);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let mut clicked = None;
+    for (i, (c, (title, sub))) in choices.iter().zip(galleys).enumerate() {
+        let r = Rect::from_min_size(row.min + vec2(i as f32 * (w + GAP), 0.0), vec2(w, h));
+        let resp = ui.interact(r, ui.id().with(("renderer_choice", i)), if c.enabled { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, c.enabled, c.in_use, c.title));
+        if c.enabled {
+            resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+        }
+        let p = ui.painter();
+        let (fill, stroke) = match (c.in_use, resp.hovered() && c.enabled) {
+            (true, _) => (theme::SEL, Stroke::new(2.0, theme::ACCENT)),
+            (false, true) => (theme::HOV, Stroke::new(1.0, theme::STROKE_MID)),
+            (false, false) => (Color32::TRANSPARENT, Stroke::new(1.0, theme::BORDER)),
+        };
+        p.rect(r, 10.0, theme::FIELD, Stroke::NONE, egui::StrokeKind::Inside);
+        p.rect(r, 10.0, fill, stroke, egui::StrokeKind::Inside);
+        if resp.has_focus() {
+            p.rect_stroke(r.expand(2.0), 11.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Outside);
+        }
+        let mut y = r.top() + PAD;
+        let th = title.size().y;
+        p.galley(pos2(r.left() + PAD, y), title, theme::TEXT);
+        y += th + 4.0;
+        p.galley(pos2(r.left() + PAD, y), sub, theme::TEXT_DIM);
+        // The badge sits at the bottom, so both cards' badges line up.
+        let (text, bg, fg) = if c.in_use { (tr("In use"), theme::ACCENT, theme::PRIMARY_TEXT) } else { (tr("Not in use"), theme::TRACK, theme::TEXT_DIM) };
+        let badge = p.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), fg);
+        let br = Rect::from_min_size(pos2(r.left() + PAD, r.bottom() - PAD - BADGE_H), vec2(badge.size().x + 16.0, BADGE_H));
+        p.rect_filled(br, BADGE_H / 2.0, bg);
+        p.galley(br.center() - badge.size() / 2.0, badge, fg);
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// The page selector for any page enum (the Overlay tab's two selectors and the Map tab's settings
+/// use it): `opts` in one row where the labels fit, else in two halves, so a label never spills
+/// into its neighbour (a narrow window, a long German label). Returns true when the selection
+/// changed.
 pub(crate) fn page_selector_with<T: PartialEq + Copy>(ui: &mut Ui, page: &mut T, opts: &[(T, &str)]) -> bool {
     let mut changed = false;
     egui::Frame::new()
@@ -203,9 +333,13 @@ fn general(ui: &mut Ui, app: &mut ForzaApp) {
         overlay_status_line(ui, app);
         hide_hud_row(ui, app);
         let o = &mut app.config.overlay;
-        pct_row(ui, tr("Scale"), &mut o.scale, 50.0, 200.0, 5.0, None);
-        pct_row(ui, tr("Plate opacity"), &mut o.plate_opacity, 0.0, 100.0, 1.0, None);
-        theme::checkbox_row(ui, &mut o.fade, tr("Fade on show / hide"));
+        // Why they are here and not on the Renderer page: all three also reach an HTML theme, but
+        // only through what the app draws itself (`WebHub::compose`): the HUD's fade covers the
+        // theme's picture too; scale and plate opacity are read by the notifications only.
+        pct_row(ui, tr("Scale"), &mut o.scale, 50.0, 200.0, 5.0, Some(tr("The size of the built-in HUD and of the notifications. A theme sets the size of its own parts itself.")));
+        pct_row(ui, tr("Plate opacity"), &mut o.plate_opacity, 0.0, 100.0, 1.0, Some(tr("How solid the plates behind the built-in HUD and the notifications are. A theme draws its own plates.")));
+        theme::checkbox_row(ui, &mut o.fade, tr("Fade on show / hide"))
+            .on_hover_text(tr("The HUD fades in and out instead of switching. Works the same for the built-in HUD and for an HTML theme."));
         theme::checkbox_row(ui, &mut o.focus_only, tr("Only when game window is focused"))
             .on_hover_text(tr("Hides the HUD while another window is focused. Uses the Window Detection method set in Setup."));
     });
@@ -1072,7 +1206,8 @@ pub(crate) mod tests {
             let three = w >= THREE_COLS_MIN_W;
             let general: Card = general_stand_in;
             let pages: Vec<(&str, usize, Vec<Vec<Card>>)> = vec![
-                ("general", 2, if three { vec![vec![general], vec![layout]] } else { vec![vec![layout, general]] }),
+                ("general", 1, vec![vec![general]]),
+                ("layout", 1, vec![vec![layout]]),
                 ("minimap", 1, vec![vec![minimap]]),
                 ("cluster", 1, vec![vec![cluster]]),
                 ("race", 2, vec![vec![race], vec![drift]]),
@@ -1115,6 +1250,62 @@ pub(crate) mod tests {
                         });
                         let n = check_panes(&out, w, &format!("minimap {lang:?} {shape:?}"));
                         assert_eq!(n, 1, "{lang:?} {shape:?} at {w} px");
+                    }
+                }
+            });
+        }
+    }
+
+    /// The Renderer page with the built-in HUD in use (D112): the box (two choices of the same
+    /// height, side by side, and the four-page selector) above the page's cards, in both languages
+    /// at every width: nothing cut off or overlapping, one frame for the box plus the page's cards,
+    /// and drawing changes no setting.
+    #[test]
+    fn renderer_page_with_the_built_in_hud_stays_inside_its_panes() {
+        use crate::i18n::{with_language, Language};
+        let pages: [(BuiltinPage, usize); 4] = [(BuiltinPage::Layout, 1), (BuiltinPage::Minimap, 2), (BuiltinPage::Cluster, 1), (BuiltinPage::Race, 2)];
+        for lang in [Language::English, Language::German] {
+            with_language(lang, || {
+                for w in WIDTHS {
+                    for (sub, cards) in pages {
+                        let mut c = AppConfig::default();
+                        c.overlay_page = crate::config::OverlayNav { page: OverlayPage::Renderer, builtin: sub, html: HtmlPage::Theme };
+                        let mut tp = ThemePage::default();
+                        let before = c.overlay.clone();
+                        let out = render(&format!("overlay_renderer_builtin_{sub:?}_{lang:?}"), w, 1400.0, |ui, _| {
+                            renderer_box(ui, &mut c, &mut tp);
+                            ui.add_space(8.0);
+                            theme::columns(ui, if w >= THREE_COLS_MIN_W { 3 } else { 2 }, |uis| {
+                                uis[0].spacing_mut().item_spacing.y = 0.0;
+                                let mut o = c.overlay.clone();
+                                match sub {
+                                    BuiltinPage::Layout => layout_card(&mut uis[0], &mut o),
+                                    BuiltinPage::Minimap => {
+                                        minimap_card(&mut uis[0], &mut o);
+                                        minimap_rendering_card(&mut uis[0], &mut c, &mut false);
+                                    }
+                                    BuiltinPage::Cluster => cluster_card(&mut uis[0], &mut o, false),
+                                    BuiltinPage::Race => {
+                                        race_card(&mut uis[0], &mut o);
+                                        drift_card(&mut uis[1], &mut o);
+                                    }
+                                }
+                            });
+                        });
+                        assert_eq!(check_panes(&out, w, &format!("renderer {sub:?} {lang:?}")), 1 + cards, "{sub:?} {lang:?} at {w} px");
+                        assert_eq!(before, c.overlay, "{sub:?} {lang:?} at {w} px: drawing must not change a setting");
+                        // The two choices are the same height and half the box's width each.
+                        let mut choices: Vec<Rect> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|c| match &c.shape {
+                                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(10) && r.stroke.width > 0.0 => Some(r.rect),
+                                _ => None,
+                            })
+                            .collect();
+                        choices.dedup();
+                        assert_eq!(choices.len(), 2, "{sub:?} {lang:?} at {w} px: {choices:?}");
+                        assert!((choices[0].height() - choices[1].height()).abs() < 0.5 && (choices[0].width() - choices[1].width()).abs() < 0.5, "{choices:?}");
                     }
                 }
             });
@@ -1178,54 +1369,50 @@ pub(crate) mod tests {
         assert_eq!(o.map_layers, layers);
     }
 
-    /// The module selector: one row where the labels fit, two rows where they don't (the long
-    /// German labels at the window minimum), and its labels never run into each other.
+    /// The selectors: one row where the labels fit, two rows where they don't (the long German
+    /// labels at the window minimum), and their labels never run into each other. The three
+    /// option sets are the top selector, the built-in HUD's and the HTML theme's pages.
     #[test]
     fn page_selector_never_overlaps_its_labels() {
-        let en = [
-            (OverlayPage::General, "General"),
-            (OverlayPage::Minimap, "Minimap"),
-            (OverlayPage::Cluster, "Drive cluster"),
-            (OverlayPage::Race, "Race / Drift"),
-            (OverlayPage::Notifications, "Notifications"),
+        let sets: [(&str, [&[&str]; 2]); 3] = [
+            ("top", [&["General", "Notifications", "Renderer"], &["Allgemein", "Benachrichtigungen", "Renderer"]]),
+            ("builtin", [&["Layout", "Minimap", "Drive cluster", "Race / Drift"], &["Layout", "Minikarte", "Fahranzeige", "Rennen / Drift"]]),
+            ("html", [&["Theme", "Test mode", "System"], &["Theme", "Testmodus", "System"]]),
         ];
-        let de = [
-            (OverlayPage::General, "Allgemein"),
-            (OverlayPage::Minimap, "Minikarte"),
-            (OverlayPage::Cluster, "Fahranzeige"),
-            (OverlayPage::Race, "Rennen / Drift"),
-            (OverlayPage::Notifications, "Benachrichtigungen"),
-        ];
-        for (lang, opts) in [("en", &en), ("de", &de)] {
-            for w in [600.0, 700.0, 800.0, 1000.0, 1280.0] {
-                let mut page = OverlayPage::General;
-                let out = render(&format!("overlay_selector_{lang}"), w, 120.0, |ui, _| {
-                    page_selector_with(ui, &mut page, opts);
-                });
-                let mut labels: Vec<Rect> = Vec::new();
-                for c in &out.shapes {
-                    if let egui::Shape::Text(t) = &c.shape {
-                        labels.push(t.visual_bounding_rect());
+        for (set, langs) in sets {
+            for (lang, labels) in ["en", "de"].into_iter().zip(langs) {
+                let opts: Vec<(usize, &str)> = labels.iter().copied().enumerate().collect();
+                for w in [600.0, 700.0, 800.0, 1000.0, 1280.0] {
+                    let mut page = 0;
+                    // Inside the Renderer box's frame, as on the real page (it narrows the selector).
+                    let out = render(&format!("overlay_selector_{set}_{lang}"), w, 120.0, |ui, _| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| page_selector_with(ui, &mut page, &opts));
+                    });
+                    let mut rects: Vec<Rect> = Vec::new();
+                    for c in &out.shapes {
+                        if let egui::Shape::Text(t) = &c.shape {
+                            rects.push(t.visual_bounding_rect());
+                        }
                     }
-                }
-                assert_eq!(labels.len(), 5, "{lang} at {w} px: {:?}", out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>());
-                for (i, a) in labels.iter().enumerate() {
-                    assert!(a.left() >= 0.0 && a.right() <= w, "{lang} at {w} px: label leaves the window: {a:?}");
-                    for b in &labels[i + 1..] {
-                        assert!(!a.expand(2.0).intersects(*b), "{lang} at {w} px: labels touch: {a:?} / {b:?}");
+                    assert_eq!(rects.len(), opts.len(), "{set} {lang} at {w} px");
+                    for (i, a) in rects.iter().enumerate() {
+                        assert!(a.left() >= 0.0 && a.right() <= w, "{set} {lang} at {w} px: label leaves the window: {a:?}");
+                        for b in &rects[i + 1..] {
+                            assert!(!a.expand(2.0).intersects(*b), "{set} {lang} at {w} px: labels touch: {a:?} / {b:?}");
+                        }
                     }
                 }
             }
         }
     }
 
-    /// The remembered page round-trips through the config JSON and is never exported.
+    /// The remembered pages round-trip through the config JSON and are never exported.
     #[test]
     fn remembered_page_is_saved_but_not_exported() {
         let mut c = AppConfig::default();
-        c.overlay_page = OverlayPage::Race;
+        c.overlay_page = crate::config::OverlayNav { page: OverlayPage::Renderer, builtin: BuiltinPage::Race, html: HtmlPage::System };
         let back: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!(back.overlay_page, OverlayPage::Race);
+        assert_eq!(back.overlay_page, c.overlay_page);
         let all = vec![true; crate::config::KEY_GROUPS.len()];
         assert!(!crate::config::export_selected(&c, &all).contains("overlay_page"));
     }

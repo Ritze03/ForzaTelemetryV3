@@ -8,15 +8,14 @@ is to run the theme in the test mode and **read the terminal**: see [Testing](te
 
 ## The overlay does not show my theme
 
-The Overlay tab's **Theme page** says why in one line under the renderer choice. These are the
+The Overlay tab's **Theme page** (Renderer, with **HTML theme** chosen) says why in one line under the picker. These are the
 lines and what they mean:
 
 | What the page says | What it means, and what to do |
 |---|---|
-| **The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme.** | The renderer is *Internal*. Under **Renderer** choose **HTML Renderer**. |
 | **The overlay is off. Turn it on on the General page.** | The overlay itself is switched off. |
-| **The Chromium runtime is not installed. The built-in HUD is shown instead.** | Themes need Chromium. Click **Download runtime** on the same page (about 340 MB, once). Without a network, see "No network for the download" below. |
-| **Downloading the runtime. The built-in HUD is shown meanwhile.** | Wait for it to finish; the page shows the steps. |
+| **The Chromium runtime is not installed. The built-in HUD is shown instead.** | Themes need Chromium. Click **Download runtime** on the **System** page (about 340 MB, once). Without a network, see "No network for the download" below. |
+| **Downloading the runtime. The built-in HUD is shown meanwhile.** | Wait for it to finish; the **System** page shows the steps. |
 | **The theme starts when the game sends data.** | The overlay only starts the theme while the game sends data. Start the game (or use the [test mode](testing.md)), then it appears. |
 | **The theme is starting…** | Usually a fraction of a second; the first start after installing the runtime can take a few seconds. |
 | **The built-in HUD is shown instead.** (after a reason) | The theme failed to run three times in a row (the page would not load, or the helper stopped), or its page is missing. The reason is on the same page and in the app's log. Fix it and switch the theme off and on again. |
@@ -53,7 +52,7 @@ screenshot. Nothing a page does can crash the app.
 |---|---|---|---|
 | A **callback throws** (one given to `onData`, `onRequested` or `settings.onChange`) | `theme console [error] Error: boom (forza://api/forza.js:407)` | Prints the error; the other callbacks run as before, and the next object calls this one again. | Fix the bug; guard what can be `null`. |
 | A script has an **uncaught error**, or a Promise is rejected and nobody handles it | `theme console [error] Uncaught ReferenceError: x is not defined (index.html:8)`, or `Uncaught (in promise) Error: ...` | Prints it. That script stops at the line, and what ran before it stays (the callbacks it had registered still work); other `<script>` elements and the page go on. | Read the first error line of the terminal: later problems usually follow from it. |
-| A page **never returns** (an endless loop) | In the test mode the last log line is yours and nothing follows; the overlay's picture stops changing; one CPU core is busy. `--screenshot` ends with `Cannot take the screenshot: the page did not take the data within 10 s` (exit code 1). | Nothing: it does not stop the page and does not start it again, and the rest of the app works. Saving a fixed file does **not** unstick it (tried: no reload within 12 s). | Stop the test mode and start it again; in the app, switch the renderer to Internal and back to HTML Renderer (or restart the app). Keep loops short; use the data callbacks instead of waiting. |
+| A page **never returns** (an endless loop) | In the test mode the last log line is yours and nothing follows; the overlay's picture stops changing; one CPU core is busy. `--screenshot` ends with `Cannot take the screenshot: the page did not take the data within 10 s` (exit code 1). | Nothing: it does not stop the page and does not start it again, and the rest of the app works. Saving a fixed file does **not** unstick it (tried: no reload within 12 s). | Stop the test mode and start it again; in the app, switch the renderer to Built-in HUD and back to HTML theme (or restart the app). Keep loops short; use the data callbacks instead of waiting. |
 | The **helper stops** (it crashed, was killed, or says nothing within 15 s) | `overlay: theme helper failed (the helper stopped (signal: 9 (SIGKILL))); starting it again in 1 s` | Starts it again after 1 s, then 2 s, and your page loads from scratch. | Nothing, if the page is written as below. |
 | The helper stops **three times in a row** | `overlay: theme "<id>" can't be used: ... (3 starts in a row failed); drawing the built-in HUD instead`; the Theme page names the reason | Gives up and draws the built-in HUD. A helper that ran for 60 seconds from its first picture before it failed starts the count over, so a rare crash never ends there. Choosing the theme or the renderer again, or (in the test mode) saving a theme file, clears the count. | Find why it fails (the reason is on the Theme page); fix the theme. |
 | The page or `theme.json` is **missing or invalid** | `can't be used: ...` with the reason, at once | No restarts (they could not help): the built-in HUD is drawn. In the test mode a broken file only prints the reason and the last working version stays on screen. | Fix the files. |
@@ -142,7 +141,7 @@ placement with `--test-overlay`.
 - In `--test-overlay` a theme **run by path** is reloaded within about a second of a file change. A
   theme run by **id** (installed) is not watched: reinstall it, or run the folder by path.
 - The real overlay reads a theme when it starts it; after reinstalling, to be sure you have the new
-  one, switch the theme off and on again on the Theme page, or restart the app.
+  one, switch the renderer to **Built-in HUD** and back to **HTML theme**, or restart the app.
 - A page cached by Chromium: not possible, files are never cached.
 - The **settings page** in the app: switch to another Overlay page and back to reload the card.
 - You edited a file outside the folder you run: `./my-theme` and `my-theme` (an id) are two

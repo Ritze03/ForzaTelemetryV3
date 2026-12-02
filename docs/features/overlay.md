@@ -110,7 +110,7 @@ Windows module is just another surface backend with the same `OverlayHandle` API
 Linux backends (`overlay/web.rs`), drawing the theme's picture into the offscreen FBO before the
 readback, under the same fade; the minimap a theme asks for and the fallback to the built-in HUD
 work as on Linux. What is different, and why, is in `docs/features/themes.md`, section 12 (Windows). The
-Theme page says "experimental" on Windows.
+Theme page (Renderer → Theme) says "experimental" on Windows.
 
 **Render path.** `Renderer` (egui + `egui_glow`) draws into an **offscreen FBO** on a private
 **WGL context** (a legacy `wglCreateContext` on a hidden 1x1 helper window; drivers return their
@@ -902,40 +902,70 @@ shared Hide HUD binding);
 `ForzaApp::sync_overlay` and the listener's per-frame config push apply every change to the
 running HUD, so there's no Apply button.
 
-**Module selector (D63).** At the top, a segmented control (`theme::segmented`, the Co-Op
-tab's transport control, in a `WELL` frame) picks which module's settings the page shows.
-*Why:* the user asked for "a multi-selector ... used as tabs so the user can configure the
-individual modules on one page". (D63 also put all the map settings here; **D67 moved them to
-the [Map tab](map-tab.md)**: "Instead of having the settings for the minimap and the dashboard
-map in the overlay, we should ... create a new [tab] that is only used for configuring those
-two maps." What stays here is the HUD itself, including the Minimap module's on/off, its
-cell in the Layout card and, since D75, its frame.)
-Tabs (`config::OverlayPage`):
+**Two selectors (D112).** At the top, a three-segment control (`theme::segmented`, the Co-Op
+tab's transport control, in a `WELL` frame, `page_selector_with`): **General** | **Notifications**
+| **Renderer**. The **Renderer** page starts with one bordered box: two large choices side by side,
+**Built-in HUD** and **HTML theme** (the one in use highlighted, with an "In use" / "Not in use"
+badge; a click sets `overlay.renderer`, see "The Renderer page"), and directly below them, inside
+the same box, a second full-width selector with the pages of the renderer in use only. Below the
+box the selected page's cards.
 
-| Tab | Cards |
-|---|---|
-| **General** | General, Monitor Detection, Layout (three columns from 1100 px, otherwise two with Layout first) |
-| **Minimap** | Minimap frame (D75: shape, size, corner radius, outline, background, Reset frame) + Minimap rendering (D110: the essential map settings, "Advanced settings…") |
-| **Drive cluster** | Drive Cluster |
-| **Race / Drift** | Race Block, Drift Counter |
-| **Notifications** | Notifications |
-| **Theme** | Renderer, Theme, Chromium runtime, Test mode (always two columns, unlike the other pages; see "The Theme page") |
+| Selector | Pages | Cards |
+|---|---|---|
+| top | **General** | General, Monitor Detection (three columns from 1100 px, otherwise two) |
+| top | **Notifications** | Notifications, with one faint line: drawn by the app with either renderer, on top of the built-in HUD or of the theme |
+| top | **Renderer** | the box, then the page below |
+| Built-in HUD in use | **Layout** | Layout (the 3×3 grid, Edge margin, Module spacing, Reset layout) |
+| | **Minimap** | Minimap frame (D75: shape, size, corner radius, outline, background, Reset frame) + Minimap rendering (D110: the essential map settings, "Advanced settings…") |
+| | **Drive cluster** | Drive Cluster |
+| | **Race / Drift** | Race Block, Drift Counter |
+| HTML theme in use | **Theme** | Theme (picker, network switch, status, themes folder), Theme settings full width below |
+| | **Test mode** | Test mode |
+| | **System** | Chromium runtime |
 
-- *Why one tab per module:* the grouping follows the HUD modules of the Layout grid (Minimap,
-  Drive cluster, Race / Drift), plus Notifications. The Minimap page returned in D75 as the module's
-  *frame* only (the map layers stay on the Map tab). An old saved `overlay_page` of `dashboard_map`
-  (that page moved) loads as General (`serde(alias)` on `OverlayPage::General`); `minimap` now
-  selects the new Minimap page.
-- **Remembered across restarts** in the top-level config key `overlay_page` (an `OverlayPage`
-  enum). It is in `config::EXPORT_EXCLUDE`: where the user last looked is not a setting, so it
+- *Why grouped by renderer (D112), the user's reasons, said 2026-12-02:* "we'll have to rebuild the
+  overlay Tab in a way, that makes it more easily understandable. Right now, the internal settings
+  are really highlighted, even when the HTML Renderer is selected." With a theme drawing the HUD
+  the Minimap, Drive cluster, Race / Drift and Layout pages do nothing, yet they were six equal
+  segments next to the theme page, and the renderer choice itself hid on the last one. Their
+  structure: "a triple selection at the top with: General, Notifications, Renderer. Then below
+  Renderer, the selection for Built-in and HTML theme"; "CHROMIUM RUNTIME should be put under a
+  System tab"; the second selector full width inside one box with the choices. **Decision:** a
+  click on a choice switches the renderer in use *and* shows its settings; there is no browsing
+  of the unused renderer's settings (what is not in use is not shown). *Before D112* the tab was
+  one six-segment selector (General, Minimap, Drive cluster, Race / Drift, Notifications, Theme)
+  with one tab per HUD module; D63 had put one tab per module because the user asked for "a
+  multi-selector ... used as tabs so the user can configure the individual modules on one page".
+  (D63 also put all the map settings here; **D67 moved them to the [Map tab](map-tab.md)**:
+  "Instead of having the settings for the minimap and the dashboard map in the overlay, we should
+  ... create a new [tab] that is only used for configuring those two maps." What stays here is the
+  HUD itself, including the Minimap module's on/off, its cell in the Layout card and, since D75,
+  its frame.)
+- **Renderer names.** The UI says **Built-in HUD** and **HTML theme** (it said Internal and HTML
+  Renderer); the config values stay `Internal` / `Html` (`OverlayRenderer`), so saved configs and
+  presets are untouched.
+- **Remembered across restarts** in the top-level config key `overlay_page`
+  (`config::OverlayNav`: the top page, and the page of each renderer's second selector, so
+  switching the renderer and back returns to the page you were on; an object `{"page", "builtin",
+  "html"}`). It is in `config::EXPORT_EXCLUDE`: where the user last looked is not a setting, so it
   must not travel in presets or profile exports, and keeping it out of the `overlay` object
   keeps `overlay` purely the HUD's settings. `AppConfig::load_profile` keeps the current value
-  across a profile switch for the same reason. Switching tab drops the layout grid's chip
-  selection.
-- **One row or two:** the selector breaks into two rows of two when the longest label
-  (German "Benachrichtigungen") doesn't fit its segment, so labels never run into each other
-  at the window minimum (`page_selector_with`, generic over the page enum; the Map tab's
-  settings use it too).
+  across a profile switch for the same reason. Switching any page (either selector, or the
+  renderer) drops the layout grid's chip selection. **Old saved values still load**: the flat
+  string of the six-page selector maps `general` and the older `dashboard_map` (that page moved,
+  D67) to General, `notifications` to Notifications, `minimap` / `cluster` / `race` to Renderer
+  with that built-in page, `theme` to Renderer on Theme (`OverlayNavRepr`, tested by
+  `old_overlay_page_values_load_into_the_new_structure`). A saved sub-page always belongs to its
+  renderer (two enums, `BuiltinPage` and `HtmlPage`), so the renderer in use never shows a page
+  of the other: it shows its own remembered one, the first page by default.
+- **Where other code opens a page:** nothing outside the tab links to a specific Overlay page
+  (`OverlayPage` is read by `overlay_tab` and `config` only; the Minimap rendering card's
+  button goes to the Map tab; the "Overlay tab, Renderer, System" texts in the helper's error
+  reasons are only words).
+- **One row or two:** both selectors break into two rows when the longest label (German
+  "Benachrichtigungen" in the top one, "Rennen / Drift" in the four-page one) doesn't fit its
+  segment, so labels never run into each other at the window minimum (`page_selector_with`,
+  generic over the page enum; the Map tab's settings use it too).
 
 ### Map settings
 
@@ -971,10 +1001,10 @@ module's on/off is the frame card's; the card is greyed with the overlay or the 
 - **General:** Enable overlay, the status line (off / starting / running / disabled reason /
   stopped), the Hide HUD binding row, scale (50-200 %), plate opacity (scales plate, halo
   disc and cap), fade, and **Only when game window is focused** (tooltip points to Setup → Window Detection). There's no "hide when
-  paused" option: that's automatic.
-- **Layout:** one shared 3×3 grid; drag a module chip onto a cell, or select one and click a
+  paused" option: that's automatic. **Scale, plate opacity and fade stay on General although they are about the HUD:** all three also reach an HTML theme, but only through what the app draws itself (`WebHub::compose`): the fade covers the theme's picture, its minimap and the notifications; scale and plate opacity are read by the notifications only (`Renderer::frame_notifications`), a theme sizes and colours its own parts. So none is "built-in only", and each tooltip says what it reaches with a theme (D112).
+- **Layout** (Renderer → Built-in HUD → Layout): one shared 3×3 grid; drag a module chip onto a cell, or select one and click a
   cell / use the arrow keys; **Reset layout**. The selection drops after a cell-click move,
-  on a press outside the grid, on Esc and on a tab or module-tab switch (`clear_layout_selection`), so
+  on a press outside the grid, on Esc and on any page switch of the tab (`clear_layout_selection`), so
   stray arrow keys can't move a chip while you're elsewhere; arrow-key moves keep it so you
   can keep stepping. Under the grid: **Edge margin** and **Module spacing** sliders (px at
   1080p); Reset layout resets them too. Chip stacking in the grid reuses
@@ -982,36 +1012,43 @@ module's on/off is the frame card's; the card is greyed with the overlay or the 
   order, not spacing; a 0 gap would break its scale trick). A module name wider than its chip
   (narrow window) is cut with "…". The drag-and-drop is hand-rolled because egui's `dnd_drop_zone`
   sizes to its content.
-- **Notifications:** Enabled box + the anchor picker (see Notifications).
+- **Notifications:** Enabled box + the anchor picker (see Notifications), on the Notifications page with one faint line saying the app draws them with either renderer (D111: also on top of a theme).
 - **Drive Cluster / Race Block / Drift Counter:** a module on/off toggle plus the
   options listed under Widgets. No style thumbnails (D24).
 - **Rebinding:** the Hide HUD button arms the shared `ForzaApp::capture_rebind` (Esc cancels,
   Backspace clears to "Not set"); see [[hotkeys]].
 
-### The Theme page (`src/ui/theme_page.rs`)
+### The Renderer page (`src/ui/overlay_tab.rs`, `src/ui/theme_page.rs`)
 
-The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`). Five cards:
-**Renderer**, **Theme** (left column), **Chromium runtime**, **Test mode** (right column): always
-two columns, at every width (it used to get a third column from 1100 px), and **Theme settings**
-full width below them (below).
-*Why two:* the runtime and test cards are short, and the user wants the runtime on the right. On a system
-without an HTML renderer (neither Linux nor Windows) the page is one card saying so. `ThemePage` (a field of
-`ForzaApp`) holds UI state only; what the controls write is `overlay.renderer`, `overlay.theme` and
-`theme_network`, which the running overlay follows like any other setting (no Apply button).
+The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`) and, since D112, the
+home of everything the built-in HUD draws as well. At its top one **box** (`renderer_box`): the two
+choices, and under them the second selector with the pages of the renderer in use only (the table
+under "The Overlay tab"). Below the box the selected page's cards, in the page's usual columns
+(`overlay_tab::cards_page`) for the built-in pages. The HTML theme's pages (`ThemePage::show`) are
+always **two columns**, at every width (they used to get a third from 1100 px), with the page's
+card in the left one: **Theme** = the Theme card, and the **Theme settings** card full width below
+it (below); **Test mode** = the Test mode card; **System** = the Chromium runtime card.
+*Why two columns and one card per page:* each page is one short card, a third column would stay
+empty; the user asked to put the runtime "under a System tab" (D112). On a system without an HTML
+renderer (neither Linux nor Windows) the HTML choice is greyed out with the sentence "The in-game
+overlay needs Linux (Wayland or X11) or Windows." as its subline and only the built-in pages
+exist. `ThemePage` (a field of `ForzaApp`) holds UI state only; what the controls write is
+`overlay.renderer`, `overlay.theme` and `theme_network`, which the running overlay follows like any
+other setting (no Apply button).
 
 | Control | Writes / does |
 |---|---|
-| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer and that notifications are drawn by the app with either; the other pages are not touched. **With the HTML renderer no built-in HUD module is drawn**, except the minimap a theme asks for with `forza.minimap` (D10, and the built-in **notifications**, drawn on top of everything, see Notifications, [`themes.md`](themes.md) "The minimap for themes"). The theme's minimap choice (rectangle, shape, layers, view) is applied to an in-memory copy of the overlay config and is **never saved** to the user's settings. `render::Renderer` keeps a second `Hud` (`theme_hud`) and `CoopLayer` (`theme_layer`) for that minimap, apart from the Internal path's `hud` / `layer`, so the eased view and trails of the one never leak into the other (only the map image, icons and 3D objects are shared). |
-| **Status line** (HTML Renderer only) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (`Off` = "The theme starts when the game sends data.", `Starting` = "The theme is starting…", running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). *Why `Off` says that:* the overlay thread follows the settings (and starts the helper) only once a telemetry packet has made a snapshot, so with the HTML renderer chosen and the runtime ready the state stays `Off` until the game sends data; "starting" would be untrue for as long as the game is not running. No new state was needed: `Starting` means a helper is wanted and (being) started. |
-| **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the three embedded themes, `example`, `example-minimap` and `example-data`, are installed on first visit of the page (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
+| **Built-in HUD / HTML theme** choice (D10, D112), in the box | `overlay.renderer` (`Internal`, the default, or `Html`; the config values keep their names). Exactly two options, no combined mode. Two selectable cards side by side, each half the width and both the height of the taller one (custom drawn, `overlay_tab::choice_cards`: hover wash, hand cursor, focus ring, Tab / Space / Enter), the one in use with the accent border and fill and an **In use** badge, the other **Not in use**. Sublines: "Minimap, Drive cluster, Race / Drift, placed in a grid" and "A theme draws the HUD: <name> <version>" (read from the theme list by `ThemePage::theme_label`, which lists the folder without installing anything; "<id> (not installed)" when the folder is gone, "No theme is selected." when the id is empty). A click goes through **one** function, `ThemePage::choose_renderer`: it sets `overlay.renderer` and, choosing the HTML theme with a runtime that is not `Ready`, starts the runtime download (below); choosing what is already in use does nothing. **With the HTML theme no built-in HUD module is drawn**, except the minimap a theme asks for with `forza.minimap` (D10, and the built-in **notifications**, drawn on top of everything, see Notifications, [`themes.md`](themes.md) "The minimap for themes"). The theme's minimap choice (rectangle, shape, layers, view) is applied to an in-memory copy of the overlay config and is **never saved** to the user's settings. `render::Renderer` keeps a second `Hud` (`theme_hud`) and `CoopLayer` (`theme_layer`) for that minimap, apart from the built-in path's `hud` / `layer`, so the eased view and trails of the one never leak into the other (only the map image, icons and 3D objects are shared). *Why a click switches the renderer **and** shows its settings, with no browsing of the unused one's:* the user's decision (D112): the settings of the renderer not in use are noise, which was the complaint. |
+| **Status line** (Theme card) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (`Off` = "The theme starts when the game sends data.", `Starting` = "The theme is starting…", running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). *Why `Off` says that:* the overlay thread follows the settings (and starts the helper) only once a telemetry packet has made a snapshot, so with the HTML theme chosen and the runtime ready the state stays `Off` until the game sends data; "starting" would be untrue for as long as the game is not running. No new state was needed: `Starting` means a helper is wanted and (being) started. On Windows the Theme card starts with one line saying HTML themes are experimental and untested there (I19, D17). |
+| **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when Renderer → Theme or Test mode is opened (no frame of either the frame before; `ThemePage::on_open`, called by `ThemePage::show`) and by **Refresh**; no file watching. When nothing is installed the three embedded themes, `example`, `example-minimap` and `example-data`, are installed on the first visit of one of them (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
 | **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |
-| **Theme settings** card (D5, D13), full width below the columns | The selected theme's own settings page (`pages.settings`), drawn by the Chromium helper and shown as a picture with mouse, scroll and typing forwarded to it (`ui/settings_view.rs`, design in [`themes.md`](themes.md) section 7, "The settings page in the Theme page"). A change is saved by the theme's settings store and reaches the running overlay at once. It works with either renderer and without the game. The helper starts when the card is first drawn and stops 1.5 s after it is not drawn any more (other tab or page, other theme). States: no settings page / helper missing / runtime missing / downloading / starting / running / failed with **Retry** / the page tried to reach the internet. Under the picture one hint line: "Click the page to use it with mouse and keyboard." or, while it has the keys, "Typing goes to the page. Press Esc or click outside it to use the app's keys again." *Why full width and not in the left column below the Theme card:* a settings page wants room (the left column is 330 px at the window minimum, and the right column would stay empty below a tall card); the page's own layout adapts to its width (the example has two columns of settings from 900 px and one below, its labels go above the controls under 340 px). The page is the width of the card and **as high as its own content** (the page reports its height; 120 px at least, 70 % of the window and at least 240 px at most, beyond which it scrolls inside the card), so a short page leaves no empty area and the whole card fits the window; it starts at 360 px and settles within about a tenth of a second. *Why:* a fixed share of the window left part of the card empty for a short page and pushed its lower end below the window. **The wheel** over the page scrolls the page while it can scroll that way and the tab otherwise (page not scrollable, or at its top / bottom), so the full-width card is never a dead zone for the tab's scrolling. Details and rules: [`themes.md`](themes.md) "Height and wheel (row 288)". |
+| **Theme settings** card (D5, D13), full width below the Theme card | The selected theme's own settings page (`pages.settings`), drawn by the Chromium helper and shown as a picture with mouse, scroll and typing forwarded to it (`ui/settings_view.rs`, design in [`themes.md`](themes.md) section 7, "The settings page in the Theme page"). A change is saved by the theme's settings store and reaches the running overlay at once. It works without the game, and its helper does not depend on the renderer in use. The helper starts when the card is first drawn and stops 1.5 s after it is not drawn any more (other tab or page, the built-in HUD chosen, other theme); the rule lives in `SettingsView` and does not care how deep the card is nested. States: no settings page / helper missing / runtime missing / downloading / starting / running / failed with **Retry** / the page tried to reach the internet. Under the picture one hint line: "Click the page to use it with mouse and keyboard." or, while it has the keys, "Typing goes to the page. Press Esc or click outside it to use the app's keys again." *Why full width and not in the left column below the Theme card:* a settings page wants room (the left column is 330 px at the window minimum, and the right column would stay empty below a tall card); the page's own layout adapts to its width (the example has two columns of settings from 900 px and one below, its labels go above the controls under 340 px). The page is the width of the card and **as high as its own content** (the page reports its height; 120 px at least, 70 % of the window and at least 240 px at most, beyond which it scrolls inside the card), so a short page leaves no empty area and the whole card fits the window; it starts at 360 px and settles within about a tenth of a second. *Why:* a fixed share of the window left part of the card empty for a short page and pushed its lower end below the window. **The wheel** over the page scrolls the page while it can scroll that way and the tab otherwise (page not scrollable, or at its top / bottom), so the full-width card is never a dead zone for the tab's scrolling. Details and rules: [`themes.md`](themes.md) "Height and wheel (row 288)". |
 | **Open themes folder** | `htmltheme::themes_dir()` in the system file manager (`map_data::open_folder`, created if missing). One line says how to install: copy the folder there, or `--install-theme <folder or .zip>`. No file dialog (D14). |
-| **Chromium runtime** card | The runtime and the helper, see below. |
-| **Test mode** card | Scenario drop-down (All, Free roam, Race, Drift, Pause) and **Start test mode** / **Stop test mode**, see below. |
+| **Chromium runtime** card | On the **System** page: the runtime and the helper, see below. |
+| **Test mode** card | On the **Test mode** page: scenario drop-down (All, Free roam, Race, Drift, Pause) and **Start test mode** / **Stop test mode**, see below. |
 
 **The runtime download (D9, D23).** Nothing is downloaded until a theme is switched on, so the app
-stays small for people who never use themes (the `cloudflared` pattern). Choosing HTML Renderer with
+stays small for people who never use themes (the `cloudflared` pattern). Choosing the HTML theme with
 a runtime that `runtime::status()` does not call `Ready` (missing, `Partial`, `WrongVersion`)
 starts `runtime::install` on a thread of its own (`runtime-install`); the card shows the phase
 (Downloading the runtime / Checking the download / Unpacking / Making it smaller), a progress bar
@@ -1022,13 +1059,13 @@ the card says the runtime is installed, says so when `Installed.stripped` is fal
 the runtime takes about 1.5 GB), and lists `runtime::missing_system_libs` (run on the same thread,
 off the UI thread) as "These system libraries are missing: ...". On failure the error is shown
 (`error_text`: the sentence translated, the variable parts inserted) with **Retry**; a cancel is a
-quiet "The download was cancelled." with the download button again. (A cancel while unpacking keeps the verified archive, so the next try skips the download; a cancel while downloading deletes it: `runtime.rs` design.) **Remove runtime** is offered
-only while the renderer is Internal and no test window runs, behind the app's inline confirm
-(question, red Remove, Cancel). With `FORZA_WEB_RUNTIME` set the card says the runtime comes from
+quiet "The download was cancelled." with the download button again. (A cancel while unpacking keeps the verified archive, so the next try skips the download; a cancel while downloading deletes it: `runtime.rs` design.) **Remove runtime** (System page) is offered
+while no test window runs (it uses the runtime), behind the app's inline confirm
+(question, red Remove, Cancel). It is there while the HTML theme is in use, the only time the System page exists, and removing the runtime then leaves the choice on HTML theme: the gate below makes the overlay draw the built-in HUD by itself, and the page says the runtime is not installed. *Why not "only while the built-in HUD is in use" as before D112:* the System page is hidden then, so the button could never be reached. With `FORZA_WEB_RUNTIME` set the card says the runtime comes from
 that variable and offers no download; when `host::find_helper` fails it says the helper `forza-web`
 was not found and that it ships next to the app (there is nothing to download for it).
 
-**Reasons are in the UI's language.** Every reason the app itself builds for the Theme page and
+**Reasons are in the UI's language.** Every reason the app itself builds for the Renderer pages and
 the settings card goes through `tr()` with a German value, the variable parts inserted with
 `.replace("{name}", ...)` as the install errors do: `host::find_helper` / `find_runtime` and their
 reasons, the fallback reasons (`give_up`: page missing, page did not load, "N starts in a row
@@ -1038,7 +1075,7 @@ failed", "the helper stopped", no `ready` in time), the settings card's `PageSta
 helper says (`net::ERR_...`, the helper's `sandbox_why`, which is free text and not a stable kind the
 app could map) arrives as text in English and is shown as it came, after a translated sentence. The
 CLI prints the same texts (`--screenshot`, `--test-overlay`, `--install-theme`), in the app's
-language. The Theme page's test pictures build their reasons and the author line with the same
+language. The Renderer pages' test pictures build their reasons and the author line with the same
 functions as the real code (`host::helper_not_found`, `host::page_load_failed`,
 `page::page_status_reason`, `detail`), so the German snapshots show what a user sees.
 
@@ -1090,15 +1127,19 @@ the user's overlay off; a hint can't leave anything behind.
 
 **Layout, tests.** The cards are the usual `theme::card` / `control_row` rows in `theme::columns`
 panes; texts wrap, buttons sit in wrapping rows, the progress bar takes the card width. The test
-`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders ten states (the
-settings card in its own states with a stand-in for the helper: `SettingsView::fake`, a placeholder
-picture; plus a theme without a page and the network hint) and asserts five cards, two columns (Internal; runtime and helper missing after a failed checksum; downloading; installed with a
-fallback, no `strip` and missing libraries; running with a test window and network on; running
-without Chromium's sandbox with a test window and the overlay on; waiting for the first packet;
-starting) at 700, 1000,
-1100 and 1235 px in English and German and checks that every text fits its pane, no card overlaps
-another and drawing changes no setting; with `FORZA_UI_SNAPSHOT_DIR=<dir>` it writes the pictures.
-`html_is_allowed_only_on_a_complete_runtime` covers the gate.
+`ui::theme_page::tests::renderer_pages_stay_inside_their_panes_in_both_languages` renders eleven
+states (the settings card in its own states with a stand-in for the helper: `SettingsView::fake`, a
+placeholder picture; plus a theme without a page and the network hint: built-in HUD in use; runtime
+and helper missing after a failed checksum; downloading; installed with a fallback, no `strip` and
+missing libraries; running with a test window and network on; running without Chromium's sandbox
+with a test window and the overlay on; waiting for the first packet; starting; Windows' experimental
+line) on each of the three pages (Theme: the box, the Theme card and the settings card; Test mode
+and System: the box and one card) at 700, 1000, 1100 and 1235 px in English and German and checks
+that every text fits its pane, no card overlaps another and drawing changes no setting; with
+`FORZA_UI_SNAPSHOT_DIR=<dir>` it writes the pictures. `overlay_tab::tests::renderer_page_with_the_built_in_hud_stays_inside_its_panes`
+does the same for the four built-in pages and also checks that the two choices are equally high and
+equally wide. `html_is_allowed_only_on_a_complete_runtime` covers the gate,
+`choosing_the_renderer_sets_it` the choice.
 
 **Dev override for the download:** `FORZA_WEB_RUNTIME_DEV=1` together with
 `FORZA_WEB_RUNTIME_URL=http://127.0.0.1:PORT/<archive>.tar.bz2` makes `runtime::install` fetch from
@@ -1112,7 +1153,7 @@ Overlay**, appended last so existing group indices don't shift). The Hide HUD bi
 `hotkeys`; the Dashboard map's settings are in the **Mini-settings** group (`minimap_layers`,
 `minimap_*`).
 
-Tests (`ui::test_render`, see the styling guide): every tab (the Theme page too) renders inside its panes at 700,
+Tests (`ui::test_render`, see the styling guide): every tab (the Renderer pages too) renders inside its panes at 700,
 1000, 1100 and 1235 px and the selector at the window minimum in English and German. (The map
 pages' tests moved with them to `ui/map_tab.rs`.)
 

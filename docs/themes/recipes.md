@@ -27,7 +27,7 @@ change the numbers, colours and sizes.
    --at 20`. The picture is transparent where your page is, so open it on a coloured background.
    The moment to use is given under each recipe.
 4. Install it for real when it is done: `forza-telemetry --install-theme ./my-recipe`, then choose
-   it on the Overlay tab's Theme page.
+   it on the Overlay tab (Renderer, Theme page).
 
 Three habits all recipes share, because they are the ones that go wrong:
 

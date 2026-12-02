@@ -166,7 +166,7 @@ the run and deleted when it ends. **To read or copy their files**, find them in 
   (`$XDG_DATA_HOME/ForzaTelemetryV3` when that variable is set) and `%APPDATA%\ForzaTelemetryV3` on
   Windows, or the folder in `FORZA_DATA_DIR` if you set it. The Overlay tab's **Open themes folder**
   button opens it.
-- The app installs the three **when you open the Overlay tab's Theme page and no theme at all is
+- The app installs the three **when you open the Overlay tab's Renderer page with the HTML theme chosen (Theme or Test mode) and no theme at all is
   installed**, so a fresh install has them after that first visit. **Known limit:** if a theme is
   installed already (one of your own, say), the app does not install them, and the folders above are
   not there. Then the only copy is in the app's source repository at `assets/themes/example/`,

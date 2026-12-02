@@ -662,7 +662,7 @@ pub struct ForzaApp {
     _network: Option<NetworkHandle>,
     _fake_feed: Option<crate::htmltheme::testmode::Feeder>,
     overlay: OverlayRuntime,
-    /// The Overlay tab's Theme page: theme list, runtime install, test-mode child (UI state only).
+    /// The Overlay tab's Renderer pages for an HTML theme: theme list, runtime install, test-mode child (UI state only).
     pub theme_page: crate::ui::theme_page::ThemePage,
 }
 

@@ -7,8 +7,8 @@ test and install a theme is in this folder; you do not need the app's source cod
 ## What a theme is
 
 The app can draw a heads-up display (the **HUD**, also called the **overlay**) on top of the game:
-speed, gear, lap times, a minimap and so on. By default it draws its own, the **Internal**
-renderer. With the **HTML Renderer** it draws yours instead: a **theme**, which is a folder of
+speed, gear, lap times, a minimap and so on. By default it draws its own, the **built-in HUD**.
+With the renderer set to **HTML theme** it draws yours instead: a **theme**, which is a folder of
 ordinary web files (HTML, CSS, JavaScript, images, fonts). The app loads your page in a
 web browser engine (Chromium) that has no window, takes the finished picture, and lays it over
 the game. Where your page is transparent, the game shows through. The overlay does not take

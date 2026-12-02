@@ -1481,11 +1481,25 @@ fn de(s: &str) -> Option<&'static str> {
             => "Zeichnet die Navigationsroute und den Zielpunkt auf dieser Karte. Während eines Rennens ist sie ausgeblendet.",
         "1× is a little wider than a highway." => "1× ist etwas breiter als eine Autobahn.",
 
-        // ── Overlay tab: Theme page (HTML renderer, themes, runtime, test mode) ──
+        // ── Overlay tab: Renderer page (built-in HUD / HTML theme, themes, test mode, runtime) ──
         "Theme" => "Theme",
         "Renderer" => "Renderer",
-        "Internal" => "Intern",
-        "HTML Renderer" => "HTML-Renderer",
+        "Built-in HUD" => "Eingebautes HUD",
+        "HTML theme" => "HTML-Theme",
+        "Minimap, Drive cluster, Race / Drift, placed in a grid" => "Minikarte, Fahranzeige, Rennen / Drift, in einem Raster platziert",
+        "A theme draws the HUD: {theme}" => "Ein Theme zeichnet das HUD: {theme}",
+        "A theme draws the HUD. No theme is selected." => "Ein Theme zeichnet das HUD. Es ist kein Theme gewählt.",
+        "In use" => "In Benutzung",
+        "Not in use" => "Nicht in Benutzung",
+        "System" => "System",
+        "Drawn by the app with either renderer, on top of the built-in HUD or of the theme."
+            => "Wird von der App mit beiden Renderern gezeichnet, über dem eingebauten HUD oder dem Theme.",
+        "The size of the built-in HUD and of the notifications. A theme sets the size of its own parts itself."
+            => "Die Größe des eingebauten HUDs und der Benachrichtigungen. Ein Theme legt die Größe seiner eigenen Teile selbst fest.",
+        "How solid the plates behind the built-in HUD and the notifications are. A theme draws its own plates."
+            => "Wie deckend die Hintergründe des eingebauten HUDs und der Benachrichtigungen sind. Ein Theme zeichnet seine eigenen Hintergründe.",
+        "The HUD fades in and out instead of switching. Works the same for the built-in HUD and for an HTML theme."
+            => "Das HUD blendet ein und aus, statt umzuschalten. Gilt für das eingebaute HUD und für ein HTML-Theme gleichermaßen.",
         "Chromium runtime" => "Chromium-Laufzeit",
         "Test mode" => "Testmodus",
         "Scenario" => "Szenario",
@@ -1514,10 +1528,6 @@ fn de(s: &str) -> Option<&'static str> {
         "by" => "von",
         "Test mode could not be started:" => "Der Testmodus konnte nicht gestartet werden:",
         "HTML themes are experimental and untested on Windows." => "HTML-Themes sind unter Windows experimentell und ungetestet.",
-        "The HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer. Notifications are drawn by the app with either renderer."
-            => "Die HUD-Seiten (Fahranzeige, Rennen / Drift) gehören zum internen Renderer. Benachrichtigungen zeichnet die App mit beiden Renderern.",
-        "The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."
-            => "Das eingebaute HUD wird gezeichnet. Wähle den HTML-Renderer, um das HUD mit einem Theme zu zeichnen.",
         "Downloading the runtime. The built-in HUD is shown meanwhile."
             => "Die Laufzeit wird heruntergeladen. Solange wird das eingebaute HUD gezeigt.",
         "The Chromium runtime is not installed. The built-in HUD is shown instead."
@@ -1554,8 +1564,7 @@ fn de(s: &str) -> Option<&'static str> {
         "Remove runtime" => "Laufzeit entfernen",
         "Deletes the downloaded runtime. Themes need it again the next time they are switched on."
             => "Löscht die heruntergeladene Laufzeit. Themes brauchen sie beim nächsten Einschalten erneut.",
-        "Switch to the Internal renderer and stop the test mode first."
-            => "Wechsle zuerst zum internen Renderer und beende den Testmodus.",
+        "Stop the test mode first." => "Beende zuerst den Testmodus.",
         "Delete the runtime?" => "Laufzeit löschen?",
         "Remove" => "Entfernen",
         "Stopping the test mode…" => "Testmodus wird beendet…",
@@ -1571,8 +1580,8 @@ fn de(s: &str) -> Option<&'static str> {
         "This theme has no settings page." => "Dieses Theme hat keine Einstellungsseite.",
         "The settings page needs the theme helper (forza-web), which was not found."
             => "Die Einstellungsseite braucht den Theme-Helfer (forza-web), der nicht gefunden wurde.",
-        "The settings page needs the Chromium runtime. Install it with the Chromium runtime card."
-            => "Die Einstellungsseite braucht die Chromium-Laufzeit. Installiere sie im Kasten Chromium-Laufzeit.",
+        "The settings page needs the Chromium runtime. Install it on the System page."
+            => "Die Einstellungsseite braucht die Chromium-Laufzeit. Installiere sie auf der Seite System.",
         "The Chromium runtime is being downloaded. The settings page appears when it is installed."
             => "Die Chromium-Laufzeit wird heruntergeladen. Die Einstellungsseite erscheint, sobald sie installiert ist.",
         "The settings page could not be started." => "Die Einstellungsseite konnte nicht gestartet werden.",
@@ -1584,16 +1593,16 @@ fn de(s: &str) -> Option<&'static str> {
             => "Tastatureingaben gehen an die Seite. Drücke Esc oder klicke außerhalb, um wieder die Tasten der App zu nutzen.",
         "Click the page to use it with mouse and keyboard." => "Klicke auf die Seite, um sie mit Maus und Tastatur zu bedienen.",
 
-        // Reasons built by the app for the Theme page and the settings card (host, page, theme store).
+        // Reasons built by the app for the Renderer pages and the settings card (host, page, theme store).
         // The helper's and Chromium's own texts (net::ERR_…, the sandbox reason) stay as they come.
         "FORZA_WEB_BIN={path} does not exist" => "FORZA_WEB_BIN={path} existiert nicht",
         "Install cmake, ninja and a C++ compiler, then update or reinstall the app; it builds the helper then."
             => "Installiere cmake, ninja und einen C++-Compiler und aktualisiere die App oder installiere sie neu; dabei wird der Helfer gebaut.",
         "the forza-web helper was not found next to {path}" => "der Helfer forza-web wurde neben {path} nicht gefunden",
-        "the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab's Theme page"
-            => "die Chromium-Laufzeit in {dir} hat die Version {found}, nicht {want}; installiere die aktuelle auf der Theme-Seite des Overlay-Tabs",
-        "the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab's Theme page"
-            => "die Chromium-Laufzeit ist nicht installiert (keine vollständige Installation in {dir}); installiere sie auf der Theme-Seite des Overlay-Tabs",
+        "the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab, Renderer, System"
+            => "die Chromium-Laufzeit in {dir} hat die Version {found}, nicht {want}; installiere die aktuelle im Overlay-Tab unter Renderer, System",
+        "the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab, Renderer, System"
+            => "die Chromium-Laufzeit ist nicht installiert (keine vollständige Installation in {dir}); installiere sie im Overlay-Tab unter Renderer, System",
         "the Chromium runtime is missing (no libcef.so in {dir})" => "die Chromium-Laufzeit fehlt (keine libcef.so in {dir})",
         "the theme's page {page} does not exist" => "die Seite {page} des Themes existiert nicht",
         "{reason} ({n} starts in a row failed)" => "{reason} ({n} Starts hintereinander sind fehlgeschlagen)",

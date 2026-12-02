@@ -928,27 +928,95 @@ pub fn save_car_calibrations(map: &HashMap<i32, CarCalibration>) {
 fn default_true() -> bool { true }
 fn default_profile_name() -> String { "Default".to_string() }
 
-/// The module selector at the top of the Overlay tab (D63): which module's settings the page
-/// shows. Remembered across restarts as the top-level `overlay_page` key, which is in
-/// [`EXPORT_EXCLUDE`]: it is where the user last looked, not a setting, so presets and
-/// profile exports must not carry it (and `overlay` itself stays purely the HUD's settings).
-///
-/// The Minimap and Dashboard map pages moved to the Map tab (D67); a config saved while the
-/// Dashboard map one was selected still loads: the alias maps it to `General`. The Minimap page
-/// is back (D75) as the module's *frame* (shape, size, outline, background); the map layers stay
-/// on the Map tab, so an old saved `minimap` simply selects it.
+/// The top selector of the Overlay tab (D112): General, Notifications or Renderer.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayPage {
     #[default]
+    General,
+    Notifications,
+    Renderer,
+}
+
+/// The second selector's pages while the built-in HUD is the renderer in use (D112).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinPage {
+    #[default]
+    Layout,
+    Minimap,
+    Cluster,
+    Race,
+}
+
+/// The second selector's pages while an HTML theme is the renderer in use (D112).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlPage {
+    #[default]
+    Theme,
+    Test,
+    System,
+}
+
+/// Where the user last looked in the Overlay tab: the top page and, per renderer, the page of
+/// the second selector (so switching the renderer and back returns to the page you were on).
+/// Remembered across restarts as the top-level `overlay_page` key, which is in
+/// [`EXPORT_EXCLUDE`]: it is where the user last looked, not a setting, so presets and
+/// profile exports must not carry it (and `overlay` itself stays purely the HUD's settings).
+///
+/// *Old values:* before D112 the key held one flat string, the page of the six-page selector.
+/// It still loads ([`OverlayNavRepr`]): `general` and the older alias `dashboard_map` select
+/// General, `notifications` Notifications, `minimap` / `cluster` / `race` Renderer with that
+/// built-in page, `theme` Renderer with the Theme page.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(from = "OverlayNavRepr")]
+pub struct OverlayNav {
+    pub page: OverlayPage,
+    pub builtin: BuiltinPage,
+    pub html: HtmlPage,
+}
+
+/// What `overlay_page` may hold on disk: the object, or the old flat string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OverlayNavRepr {
+    New {
+        #[serde(default)]
+        page: OverlayPage,
+        #[serde(default)]
+        builtin: BuiltinPage,
+        #[serde(default)]
+        html: HtmlPage,
+    },
+    Old(OldOverlayPage),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OldOverlayPage {
     #[serde(alias = "dashboard_map")]
     General,
     Minimap,
     Cluster,
     Race,
     Notifications,
-    /// The renderer, theme and test mode page (plan step I12).
     Theme,
+}
+
+impl From<OverlayNavRepr> for OverlayNav {
+    fn from(r: OverlayNavRepr) -> Self {
+        let renderer = |builtin, html| OverlayNav { page: OverlayPage::Renderer, builtin, html };
+        match r {
+            OverlayNavRepr::New { page, builtin, html } => OverlayNav { page, builtin, html },
+            OverlayNavRepr::Old(OldOverlayPage::General) => OverlayNav::default(),
+            OverlayNavRepr::Old(OldOverlayPage::Notifications) => OverlayNav { page: OverlayPage::Notifications, ..Default::default() },
+            OverlayNavRepr::Old(OldOverlayPage::Minimap) => renderer(BuiltinPage::Minimap, HtmlPage::default()),
+            OverlayNavRepr::Old(OldOverlayPage::Cluster) => renderer(BuiltinPage::Cluster, HtmlPage::default()),
+            OverlayNavRepr::Old(OldOverlayPage::Race) => renderer(BuiltinPage::Race, HtmlPage::default()),
+            OverlayNavRepr::Old(OldOverlayPage::Theme) => renderer(BuiltinPage::default(), HtmlPage::Theme),
+        }
+    }
 }
 
 /// The module selector of the Map tab's settings mode (D67): which map's settings the page
@@ -1152,9 +1220,9 @@ pub struct AppConfig {
     // HUD overlay (Overlay tab); absent in older configs → defaults.
     #[serde(default)]
     pub overlay: OverlayConfig,
-    /// Selected module tab of the Overlay tab (UI memory, see [`OverlayPage`]).
+    /// Where the user last looked in the Overlay tab (UI memory, see [`OverlayNav`]).
     #[serde(default)]
-    pub overlay_page: OverlayPage,
+    pub overlay_page: OverlayNav,
     // Map tab (D67). The viewer has no settings of its own (D73): it draws with the Dashboard
     // map's `minimap_*` keys. Old configs may still carry `viewer_*` keys; serde ignores them
     // and the next save drops them. `map_tab_*` are UI memory (settings mode on/off, page).
@@ -1318,7 +1386,7 @@ impl Default for AppConfig {
             coop_list_gear: false,
             coop_list_class: true,
             overlay: OverlayConfig::default(),
-            overlay_page: OverlayPage::default(),
+            overlay_page: OverlayNav::default(),
             map_tab_settings: false,
             map_tab_page: MapPage::default(),
             map_nav_open: false,
@@ -2515,22 +2583,30 @@ mod tests {
 
     use super::*;
 
-    /// A config saved while the Overlay tab's Minimap / Dashboard map page was selected (those
-    /// pages moved to the Map tab, D67) still loads, on General.
+    /// The flat `overlay_page` strings of the six-page selector (before D112) still load: the
+    /// older `dashboard_map` alias (D67) on General, the module pages under Renderer with that
+    /// built-in page, `theme` under Renderer on Theme; the new object round-trips.
     #[test]
-    fn old_overlay_page_values_load_as_general() {
-        let p: OverlayPage = serde_json::from_str("\"dashboard_map\"").unwrap();
-        assert_eq!(p, OverlayPage::General);
-        // The Minimap page is back (D75), so a saved `minimap` selects it.
-        let p: OverlayPage = serde_json::from_str("\"minimap\"").unwrap();
-        assert_eq!(p, OverlayPage::Minimap);
-        let p: OverlayPage = serde_json::from_str("\"race\"").unwrap();
-        assert_eq!(p, OverlayPage::Race);
+    fn old_overlay_page_values_load_into_the_new_structure() {
+        let nav = |s: &str| serde_json::from_str::<OverlayNav>(s).unwrap();
+        let at = |page, builtin, html| OverlayNav { page, builtin, html };
+        use {BuiltinPage as B, HtmlPage as H, OverlayPage as P};
+        assert_eq!(nav("\"general\""), at(P::General, B::Layout, H::Theme));
+        assert_eq!(nav("\"dashboard_map\""), at(P::General, B::Layout, H::Theme));
+        assert_eq!(nav("\"notifications\""), at(P::Notifications, B::Layout, H::Theme));
+        assert_eq!(nav("\"minimap\""), at(P::Renderer, B::Minimap, H::Theme));
+        assert_eq!(nav("\"cluster\""), at(P::Renderer, B::Cluster, H::Theme));
+        assert_eq!(nav("\"race\""), at(P::Renderer, B::Race, H::Theme));
+        assert_eq!(nav("\"theme\""), at(P::Renderer, B::Layout, H::Theme));
+        // The new object, and one with a key missing.
+        let n = at(P::Renderer, B::Race, H::System);
+        assert_eq!(nav(&serde_json::to_string(&n).unwrap()), n);
+        assert_eq!(nav("{\"page\":\"notifications\"}"), at(P::Notifications, B::Layout, H::Theme));
         // Whole-config round trip with an old value in it.
         let mut v = serde_json::to_value(AppConfig::default()).unwrap();
-        v["overlay_page"] = serde_json::json!("dashboard_map");
+        v["overlay_page"] = serde_json::json!("cluster");
         let c: AppConfig = serde_json::from_value(v).unwrap();
-        assert_eq!(c.overlay_page, OverlayPage::General);
+        assert_eq!(c.overlay_page, at(P::Renderer, B::Cluster, H::Theme));
     }
 
     /// The Minimap frame (D75): the defaults are today's pill, an older `overlay` without the keys

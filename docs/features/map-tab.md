@@ -243,7 +243,7 @@ the camera).
 ## Settings mode
 
 The cog on the viewer switches the whole tab to settings; **Back to map** (arrow, top left)
-returns. A **module selector** (the Overlay tab's control: `theme::segmented` in a `WELL` frame,
+returns. A **module selector** (the Overlay tab's selector control: `theme::segmented` in a `WELL` frame,
 `overlay_tab::page_selector_with`, one row or two where the labels don't fit) picks the page:
 
 | Page | Content | Config |
@@ -254,7 +254,7 @@ returns. A **module selector** (the Overlay tab's control: `theme::segmented` in
 
 - **Moved, not copied:** the Minimap and Dashboard map pages came from the Overlay tab
   (D63-D66) with identical content (the Dashboard page was renamed *Dashboard map & Viewer* in D73); the Map data card from Setup. The Overlay tab keeps the HUD
-  modules only (General, Drive cluster, Race / Drift, Notifications), including the Minimap
+  modules only (General, Notifications, and under Renderer → Built-in HUD: Layout, Minimap, Drive cluster, Race / Drift; D112), including the Minimap
   module's cell in its Layout card and, since D75, its **Minimap frame** (shape, size, outline,
   background), plus (D110) a short **Minimap rendering** card of the essentials (view mode, zoom,
   north-up, image, roads, race lines, POIs, co-op teammates / trails) that edits this page's fields;
@@ -267,7 +267,7 @@ returns. A **module selector** (the Overlay tab's control: `theme::segmented` in
 - **Remembered across restarts:** `map_tab_settings` (settings vs viewer) and `map_tab_page`
   (`config::MapPage`), both in `config::EXPORT_EXCLUDE`, like `overlay_page` (where the user
   last looked is not a setting; kept across a profile switch). An old `overlay_page` of
-  `minimap` / `dashboard_map` loads as General. An old `map_tab_page` of `viewer` (the page D73
+  `minimap` / `dashboard_map` loads as General (`dashboard_map`) or Renderer → Minimap (`minimap`, since D112). An old `map_tab_page` of `viewer` (the page D73
   removed) loads as the shared Dashboard map & Viewer page (`#[serde(alias = "viewer")]` on
   `MapPage::DashboardMap`).
 - **Removed config keys (D73):** `viewer_layers`, `viewer_north_up`, `viewer_mirror_edges`,
@@ -345,7 +345,7 @@ saved road types were ignored").
   set (middle click / menu) and routed from the navigation sidebar. Hidden in races regardless.
 - **Image:** satellite on/off, opacity, brightness, saturation (approximate, a grey veil); HUD
   only: **Map plate opacity** (`overlay.map_plate_opacity`, the minimap's own plate, not the
-  General tab's *Plate opacity*); the same field is also on the Overlay tab -> Minimap page
+  General tab's *Plate opacity*); the same field is also on the Overlay tab -> Renderer -> Built-in HUD -> Minimap page
   (**Minimap frame** card, D75).
 - **Roads:** on/off, scale width with zoom (road width in metres, minimum / maximum px; off =
   one fixed width; the three px sliders go up to **100 px**, `maprender::ui::ROAD_PX_MAX`, D74), outline width and opacity, then **By type**: per type a block with

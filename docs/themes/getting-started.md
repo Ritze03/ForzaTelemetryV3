@@ -14,10 +14,10 @@ Themes are drawn by Chromium, the engine of the Chrome browser. The app does not
 because most people never use themes. It is a one-time download of about 340 MB (about 320 MB on
 disk) into the app's data folder, and you start it from the app:
 
-1. Open the app, go to the **Overlay** tab and pick **Theme** in the selector at the top.
-2. In the **Renderer** card choose **HTML Renderer**. The **Chromium runtime** card shows the
-   download and, when it ends, says *The Chromium runtime is installed.* (The built-in HUD keeps
-   working while the download runs.)
+1. Open the app, go to the **Overlay** tab and pick **Renderer** in the selector at the top.
+2. Click the **HTML theme** choice. The download starts; the **System** page shows it and, when it
+   ends, says *The Chromium runtime is installed.* (The built-in HUD keeps working while the
+   download runs.)
 
 Without the runtime, `--screenshot` and `--test-overlay` stop with
 `the Chromium runtime is not installed` and exit code 1. The helper program `forza-web` ships next
@@ -485,23 +485,25 @@ themes folder by hand (the app's **Open themes folder** button opens it).
 
 ## Use it in the app
 
-Go to the **Overlay** tab, **Theme** page. It has these parts:
+Go to the **Overlay** tab and pick **Renderer** in the selector at the top. At the top of that page
+are two large choices, **Built-in HUD** and **HTML theme**; the one in use is marked *In use*, and a
+click on the other switches to it. While a theme is in use, none of the built-in HUD's modules is
+drawn, except the minimap a theme asks for, and the app shows only the pages that belong to the
+theme: **Theme**, **Test mode** and **System**. They are:
 
-- **Renderer**: **Internal** (the built-in HUD) or **HTML Renderer** (a theme). While the renderer is
-  HTML, none of the built-in HUD modules is drawn, except the minimap a theme asks for.
-- **Theme**: a list of the installed themes with name, version and author. Pick yours. A theme whose
+- **Theme** page, **Theme**: a list of the installed themes with name, version and author. Pick yours. A theme whose
   `theme.json` is not valid is greyed out and its error is shown. **Refresh** reads the list again.
   Directly below the list is the per-theme network switch, next.
-- **Allow network access**: off by default. While it is off, the theme can only load its own
+- **Allow network access** (Theme page): off by default. While it is off, the theme can only load its own
   files. When it is on, the theme can reach the internet and sees your game data, including co-op
   player names. It never reaches this computer or the local network. Changing the switch restarts
   the theme. A theme is somebody else's JavaScript, so this is the user's decision for each theme;
   the details are in [Limits and performance](limits.md#what-is-blocked-and-why).
-- **Theme settings**: your settings page (when the theme has one), drawn inside the app. Click it to
+- **Theme settings** (Theme page): your settings page (when the theme has one), drawn inside the app. Click it to
   use mouse and keyboard with it; Esc or a click outside gives the keys back to the app. A change is
-  saved and reaches the running overlay at once. It works with either renderer and without the game.
-- **Chromium runtime**: the download, its state, and **Remove runtime**.
-- **Test mode**: a scenario list and **Start test mode**, which starts a second window of the app
+  saved and reaches the running overlay at once. It works without the game.
+- **System** page, **Chromium runtime**: the download, its state, and **Remove runtime**.
+- **Test mode** page: a scenario list and **Start test mode**, which starts a second window of the app
   with the fake game, the same as `--test-overlay <id>` (a theme chosen by id is not reloaded when
   its files change; run the folder from a terminal for that).
 
@@ -522,6 +524,6 @@ says why.
   canvases). Run them by id: `forza-telemetry --test-overlay example`. To read their files, look in
   the themes folder of your own machine, `<app data>/themes/<id>/` (for example
   `~/.local/share/ForzaTelemetryV3/themes/example/` on Linux); the app puts them there when you open
-  the Overlay tab's Theme page and no theme is installed yet. If you had installed a theme of your own
+  the Overlay tab's Renderer, Theme page and no theme is installed yet. If you had installed a theme of your own
   before that, they are not there (see [the shipped themes](manifest.md#the-shipped-themes)), and the
   source repository has them under `assets/themes/`.

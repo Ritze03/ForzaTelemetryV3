@@ -639,7 +639,7 @@ impl SettingsView {
             self.release();
             let text = match b {
                 Blocker::NoHelper => tr("The settings page needs the theme helper (forza-web), which was not found."),
-                Blocker::NoRuntime => tr("The settings page needs the Chromium runtime. Install it with the Chromium runtime card."),
+                Blocker::NoRuntime => tr("The settings page needs the Chromium runtime. Install it on the System page."),
                 Blocker::Installing => tr("The Chromium runtime is being downloaded. The settings page appears when it is installed."),
             };
             return hint(ui, text, theme::WARN);

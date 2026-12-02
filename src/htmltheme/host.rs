@@ -265,11 +265,11 @@ fn resolve_runtime(explicit: Option<PathBuf>, base: &std::path::Path) -> Result<
             let dir = runtime::runtime_dir_in(base);
             return match runtime::status_in(base) {
                 Status::Ready { .. } => Ok(dir),
-                Status::WrongVersion { found } => Err(tr("the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab's Theme page")
+                Status::WrongVersion { found } => Err(tr("the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab, Renderer, System")
                     .replace("{dir}", &dir.display().to_string())
                     .replace("{found}", &found)
                     .replace("{want}", runtime::CEF_VERSION)),
-                Status::Missing | Status::Partial => Err(tr("the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab's Theme page").replace("{dir}", &dir.display().to_string())),
+                Status::Missing | Status::Partial => Err(tr("the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab, Renderer, System").replace("{dir}", &dir.display().to_string())),
             };
         }
     };
@@ -696,7 +696,7 @@ impl Host {
     }
 
     /// The general start: `page` of `theme`, on `settings`. **The settings page of a theme (the
-    /// Theme page of the Overlay tab, plan step I16) is a second `Host` started with
+    /// Theme page under Renderer in the Overlay tab, plan step I16) is a second `Host` started with
     /// [`Page::Settings`] and the same `Arc<Settings>` (`Settings::shared(id)`) as the overlay's:
     /// a change made in either page then reaches the other at once.** `settings` must be the
     /// settings of `theme` (the page may only ever reach those); [`Settings::in_memory`] makes a

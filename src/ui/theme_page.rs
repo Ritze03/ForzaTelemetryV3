@@ -1,7 +1,9 @@
-//! The Overlay tab's **Theme** page (plan step I12, D9, D10, D14-D16): the renderer selector
-//! (Internal / HTML Renderer), the theme picker with its network switch, the runtime download
-//! and the test mode switch. Design, flows and the *why*: `docs/features/overlay.md`, "The Theme
-//! page"; the pieces it drives: `docs/features/themes.md`.
+//! The Overlay tab's pages of the **HTML theme** renderer (plan step I12, D9, D10, D14-D16, D112):
+//! Renderer → **Theme** (the theme picker with its network switch and status, and the theme's own
+//! settings card), **Test mode** and **System** (the Chromium runtime download). The renderer
+//! choice itself ([`ThemePage::choose_renderer`]) is drawn by `overlay_tab`. Design, flows and the
+//! *why*: `docs/features/overlay.md`, "The Renderer page"; the pieces it drives:
+//! `docs/features/themes.md`.
 //!
 //! `ThemePage` is UI state only (no config): a cached theme list, the runtime install running on
 //! its own thread, and the test-mode child process. Everything it edits is `overlay.renderer`,
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 
-use crate::config::{AppConfig, OverlayRenderer};
+use crate::config::{AppConfig, HtmlPage, OverlayRenderer};
 use crate::htmltheme::fake::Scenario;
 use crate::htmltheme::runtime::{self, InstallError, Phase, Progress, Status};
 use crate::htmltheme::ThemeState;
@@ -33,6 +35,8 @@ const STOP_GRACE: Duration = Duration::from_secs(4);
 struct Row {
     id: String,
     name: String,
+    /// "1.0.0", or empty.
+    version: String,
     /// "1.0.0 · by Author", or empty.
     detail: String,
     /// Why the theme can't be chosen (its `theme.json` is invalid).
@@ -67,6 +71,8 @@ pub struct Env {
 
 pub struct ThemePage {
     themes: Vec<Row>,
+    /// `themes` was read at least once (by [`Self::theme_label`] or by opening a page).
+    listed: bool,
     /// Frame number of the last draw, to notice that the page was just opened.
     last_frame: u64,
     example_tried: bool,
@@ -91,6 +97,7 @@ impl Default for ThemePage {
     fn default() -> Self {
         Self {
             themes: Vec::new(),
+            listed: false,
             last_frame: 0,
             example_tried: false,
             note: None,
@@ -240,15 +247,50 @@ impl ThemePage {
             .map(|t| match t.manifest {
                 Ok(m) => Row {
                     detail: detail(&m.version, &m.author),
+                    version: m.version.clone(),
                     settings_page: m.pages.settings.is_some(),
                     id: t.folder,
                     name: m.name,
                     error: None,
                 },
-                Err(e) => Row { name: t.folder.clone(), id: t.folder, detail: String::new(), error: Some(e.to_string()), settings_page: false },
+                Err(e) => Row { name: t.folder.clone(), id: t.folder, version: String::new(), detail: String::new(), error: Some(e.to_string()), settings_page: false },
             })
             .collect();
+        self.listed = true;
         self.checked = None;
+    }
+
+    /// "Name 1.0.0" of the theme `id` for the renderer choice, "id (not installed)" when no such
+    /// folder exists, empty for no id. Reads the theme list the first time it is asked (a plain
+    /// listing: nothing is installed, that is [`Self::on_open`]'s job on the Theme page), so the
+    /// choice can name the theme before that page was ever opened.
+    pub fn theme_label(&mut self, id: &str) -> String {
+        if !self.listed {
+            self.refresh();
+        }
+        match self.themes.iter().find(|r| r.id == id) {
+            _ if id.is_empty() => String::new(),
+            Some(r) if r.version.is_empty() => r.name.clone(),
+            Some(r) => format!("{} {}", r.name, r.version),
+            None => format!("{id} ({})", tr("not installed")),
+        }
+    }
+
+    /// The renderer choice was clicked: set `overlay.renderer` (D112; the same effect the old
+    /// Renderer selector had). Choosing the HTML theme the first time starts the runtime download
+    /// when it is not installed (D9), unless `FORZA_WEB_RUNTIME` names one. Nothing happens when
+    /// `r` is already the renderer in use.
+    pub fn choose_renderer(&mut self, cfg: &mut AppConfig, r: OverlayRenderer, ctx: &egui::Context) {
+        if cfg.overlay.renderer == r {
+            return;
+        }
+        cfg.overlay.renderer = r;
+        if r == OverlayRenderer::Html {
+            self.runtime = runtime::status();
+            if runtime_from_env().is_none() && !matches!(self.runtime, Status::Ready { .. }) {
+                self.start_install(ctx);
+            }
+        }
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
@@ -306,11 +348,11 @@ impl ThemePage {
 
     // ── The page ──────────────────────────────────────────────────────────────────────
 
-    /// Call before [`Self::show`] on every frame the page is drawn: when the page was just opened
-    /// (no frame of it was drawn the frame before) the installed themes are listed again, and the
-    /// embedded example is installed if nothing is (so the picker is never empty on a fresh
-    /// install; it is tiny and the user did not have to ask).
-    pub fn on_open(&mut self, ctx: &egui::Context) {
+    /// Called by [`Self::show`] on every frame the Theme or Test mode page is drawn: when the page
+    /// was just opened (no frame of one of them was drawn the frame before) the installed themes
+    /// are listed again, and the embedded example is installed if nothing is (so the picker is
+    /// never empty on a fresh install; it is tiny and the user did not have to ask).
+    fn on_open(&mut self, ctx: &egui::Context) {
         let frame = ctx.cumulative_frame_nr();
         if frame > self.last_frame + 1 || self.last_frame == 0 {
             self.refresh();
@@ -324,54 +366,38 @@ impl ThemePage {
         self.last_frame = frame;
     }
 
-    /// The page: always two columns, at any width. Left: Renderer, Theme (the picker with its
-    /// network switch). Right: Chromium runtime, Test mode. *Why not three from
-    /// `THREE_COLS_MIN_W` like the other pages:* the user asked for two columns with the runtime on
-    /// the right; the runtime and test cards are short, so a third column would be mostly empty.
-    pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env) {
-        let ctx = ui.ctx().clone();
-        let cols: &[&[fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context)]] =
-            &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card, Self::test_card]];
-        ui.spacing_mut().item_spacing.x = 8.0;
-        theme::columns(ui, cols.len(), |uis| {
-            for (ui, cards) in uis.iter_mut().zip(cols) {
-                ui.spacing_mut().item_spacing.y = 0.0; // card() owns the 8px inter-card gap
-                for card in *cards {
-                    card(self, ui, cfg, env, &ctx);
-                }
-            }
-        });
-        // Full width below the columns: a settings page wants room (a left-column card would be
-        // 330 px at the window minimum and leave the right column empty), see overlay.md.
-        ui.spacing_mut().item_spacing.y = 0.0;
-        self.settings_card(ui, cfg, env, &ctx);
+    /// One of the HTML theme's pages (Renderer, second selector). Two columns at any width, the
+    /// page's card in the left one. *Why not three from `THREE_COLS_MIN_W` like General:* these
+    /// pages are one short card, a third column would stay empty. The Theme page's settings card
+    /// goes full width below it, see `docs/features/overlay.md`.
+    pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, page: HtmlPage) {
+        if page != HtmlPage::System {
+            self.on_open(ui.ctx()); // the Theme and the Test mode page both read the theme list
+        }
+        self.cards(ui, cfg, env, page);
     }
 
-    fn renderer_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, ctx: &egui::Context) {
-        theme::card(ui, tr("Renderer"), |ui| {
-            let opts = [(OverlayRenderer::Internal, tr("Internal")), (OverlayRenderer::Html, tr("HTML Renderer"))];
-            if theme::segmented(ui, &mut cfg.overlay.renderer, &opts) && cfg.overlay.renderer == OverlayRenderer::Html {
-                // D9: the runtime is downloaded the first time a theme is switched on.
-                self.runtime = runtime::status();
-                if runtime_from_env().is_none() && !matches!(self.runtime, Status::Ready { .. }) {
-                    self.start_install(ctx);
-                }
-            }
-            if self.experimental {
-                hint(ui, tr("HTML themes are experimental and untested on Windows."));
-            }
-            if cfg.overlay.renderer == OverlayRenderer::Html {
-                hint(ui, tr("The HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer. Notifications are drawn by the app with either renderer."));
-                let (col, msg) = self.renderer_status(cfg, env);
-                status_line(ui, col, &msg);
-                // D24: nothing to say while Chromium's sandbox is on; one warning when it is off.
-                if let ThemeState::Running { no_sandbox: Some(why) } = &env.theme_state {
-                    hint_col(ui, &format!("{} {why}", tr("This theme runs without Chromium's sandbox on this system:")), theme::WARN);
-                }
-            } else {
-                hint(ui, tr("The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."));
-            }
+    /// [`Self::show`] without [`Self::on_open`] (the tests draw prepared states: no listing, no
+    /// example install into a data folder).
+    fn cards(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, page: HtmlPage) {
+        let ctx = ui.ctx().clone();
+        let card: fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context) = match page {
+            HtmlPage::Theme => Self::theme_card,
+            HtmlPage::Test => Self::test_card,
+            HtmlPage::System => Self::runtime_card,
+        };
+        ui.spacing_mut().item_spacing.x = 8.0;
+        theme::columns(ui, 2, |uis| {
+            uis[0].spacing_mut().item_spacing.y = 0.0; // card() owns the 8px inter-card gap
+            card(self, &mut uis[0], cfg, env, &ctx);
         });
+        if page == HtmlPage::Theme {
+            // Full width below the card: a settings page wants room (a half-width card would be
+            // 330 px at the window minimum), see overlay.md. Drawn only here, so the helper behind
+            // it stops 1.5 s after the Theme page is left (`SettingsView::tick`).
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.settings_card(ui, cfg, env, &ctx);
+        }
     }
 
     /// One plain sentence for what the HTML renderer is doing now.
@@ -395,8 +421,11 @@ impl ThemePage {
         }
     }
 
-    fn theme_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {
+    fn theme_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, _ctx: &egui::Context) {
         theme::card(ui, tr("Theme"), |ui| {
+            if self.experimental {
+                hint(ui, tr("HTML themes are experimental and untested on Windows."));
+            }
             let selected = self.themes.iter().find(|r| r.id == cfg.overlay.theme);
             let shown = selected.map_or_else(|| format!("{} ({})", cfg.overlay.theme, tr("not installed")), |r| r.name.clone());
             let detail = selected.map(|r| r.detail.clone()).unwrap_or_default();
@@ -423,6 +452,12 @@ impl ThemePage {
             }
             if let Some(n) = &self.note {
                 hint_col(ui, &format!("{} {n}", tr("The example theme could not be installed:")), theme::DANGER);
+            }
+            let (col, msg) = self.renderer_status(cfg, env);
+            status_line(ui, col, &msg);
+            // D24: nothing to say while Chromium's sandbox is on; one warning when it is off.
+            if let ThemeState::Running { no_sandbox: Some(why) } = &env.theme_state {
+                hint_col(ui, &format!("{} {why}", tr("This theme runs without Chromium's sandbox on this system:")), theme::WARN);
             }
 
             // D15: right below the picker, a switch for the selected theme.
@@ -468,7 +503,7 @@ impl ThemePage {
         self.settings.card(ui, &info);
     }
 
-    fn runtime_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, ctx: &egui::Context) {
+    fn runtime_card(&mut self, ui: &mut Ui, _cfg: &mut AppConfig, _env: &Env, ctx: &egui::Context) {
         theme::card(ui, tr("Chromium runtime"), |ui| {
             if let Err(e) = &self.helper {
                 status_line(ui, theme::DANGER, &format!("{} {e}", tr("The theme helper (forza-web) was not found:")));
@@ -510,7 +545,7 @@ impl ThemePage {
                         hint_col(ui, &format!("{} {}", tr("These system libraries are missing:"), missing_libs.join(", ")), theme::WARN);
                     }
                 }
-                self.remove_row(ui, cfg);
+                self.remove_row(ui);
             } else {
                 match &self.outcome {
                     Some(Outcome::Failed(InstallError::Cancelled)) => hint(ui, &error_text(&InstallError::Cancelled)),
@@ -526,13 +561,15 @@ impl ThemePage {
         });
     }
 
-    /// "Remove runtime": only while the renderer is Internal (nothing uses it), asks first.
-    fn remove_row(&mut self, ui: &mut Ui, cfg: &AppConfig) {
-        let free = cfg.overlay.renderer == OverlayRenderer::Internal && self.test.is_none();
+    /// "Remove runtime": not while the test mode runs (its window uses it), asks first. It is
+    /// offered while the HTML theme is the renderer in use (the System page is only there then);
+    /// the overlay then falls back to the built-in HUD by itself, see [`Self::html_allowed`].
+    fn remove_row(&mut self, ui: &mut Ui) {
+        let free = self.test.is_none();
         let resp = ui
             .add_enabled(free && !self.confirm_remove, theme::secondary_button(tr("Remove runtime")))
             .on_hover_text(tr("Deletes the downloaded runtime. Themes need it again the next time they are switched on."))
-            .on_disabled_hover_text(tr("Switch to the Internal renderer and stop the test mode first."));
+            .on_disabled_hover_text(tr("Stop the test mode first."));
         if resp.clicked() {
             self.confirm_remove = true;
         }
@@ -626,9 +663,9 @@ mod tests {
 
     fn rows() -> Vec<Row> {
         vec![
-            Row { id: "example".into(), name: "Example theme".into(), detail: detail("1.0.0", "The Forza Telemetry team"), error: None, settings_page: true },
-            Row { id: "plain".into(), name: "Plain theme".into(), detail: "1.0".into(), error: None, settings_page: false },
-            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some(crate::htmltheme::Manifest::parse(r#"{"id":"Broken","name":"N","version":"1","pages":{"overlay":"i.html"}}"#).unwrap_err().to_string()), settings_page: false },
+            Row { id: "example".into(), name: "Example theme".into(), version: "1.0.0".into(), detail: detail("1.0.0", "The Forza Telemetry team"), error: None, settings_page: true },
+            Row { id: "plain".into(), name: "Plain theme".into(), version: "1.0".into(), detail: "1.0".into(), error: None, settings_page: false },
+            Row { id: "broken".into(), name: "broken".into(), version: String::new(), detail: String::new(), error: Some(crate::htmltheme::Manifest::parse(r#"{"id":"Broken","name":"N","version":"1","pages":{"overlay":"i.html"}}"#).unwrap_err().to_string()), settings_page: false },
         ]
     }
 
@@ -639,7 +676,7 @@ mod tests {
     /// The page in the states a user meets, as (name, page, config, theme state).
     fn states() -> Vec<(&'static str, ThemePage, AppConfig, ThemeState)> {
         let ready = || Status::Ready { version: runtime::CEF_VERSION.into() };
-        let page = |runtime: Status| ThemePage { themes: rows(), last_frame: 1, runtime, checked: Some(Instant::now()), ..Default::default() };
+        let page = |runtime: Status| ThemePage { themes: rows(), listed: true, last_frame: 1, runtime, checked: Some(Instant::now()), ..Default::default() };
         let html = || {
             let mut c = AppConfig::default();
             c.overlay.renderer = OverlayRenderer::Html;
@@ -700,36 +737,34 @@ mod tests {
         out
     }
 
-    /// Every state, both languages, the four widths: five cards, nothing cut off or overlapping,
+    /// Every state, both languages, the four widths, the three pages: the Theme page is its card
+    /// and the settings card, Test mode and System one card each, nothing cut off or overlapping,
     /// and drawing changes no setting (only a click does).
     #[test]
-    fn theme_page_stays_inside_its_panes_in_both_languages() {
+    fn renderer_pages_stay_inside_their_panes_in_both_languages() {
         for lang in [Language::English, Language::German] {
             with_language(lang, || {
                 for w in WIDTHS {
                     for (name, mut page, mut cfg, state) in states() {
                         let before = (cfg.overlay.clone(), cfg.theme_network.clone());
                         let env = Env { theme_state: state };
-                        let ctx = test_render::context();
-                        let (out, textures) = test_render::run(&ctx, w, 1500.0, |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            page.show(ui, &mut cfg, &env);
-                        });
-                        test_render::snapshot(&ctx, &out, &textures, w as u32, 1500, &format!("theme_{name}_{lang:?}_{w}"));
-                        assert_eq!(check_panes(&out, w, &format!("theme page {name} {lang:?}")), 5, "{name} {lang:?} at {w} px");
-                        // Never more than two columns: the five card frames start at two x positions at most.
-                        let mut lefts: Vec<i32> = out
-                            .shapes
-                            .iter()
-                            .filter_map(|c| match &c.shape {
-                                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(7) && r.stroke.width > 0.0 && r.rect.height() > 40.0 && r.rect.width() > 100.0 => Some(r.rect.left().round() as i32),
-                                _ => None,
-                            })
-                            .collect();
-                        lefts.sort_unstable();
-                        lefts.dedup();
-                        assert_eq!(lefts.len(), 2, "{name} {lang:?} at {w} px: the page is two columns, got card lefts {lefts:?}");
-                        assert_eq!(before,(cfg.overlay.clone(), cfg.theme_network.clone()), "{name} {lang:?} at {w} px: drawing must not change a setting");
+                        for (html, cards) in [(HtmlPage::Theme, 2), (HtmlPage::Test, 1), (HtmlPage::System, 1)] {
+                            let ctx = test_render::context();
+                            // The Renderer box above the cards, as on the real page (D112), when the HTML theme is in use.
+                            let boxed = cfg.overlay.renderer == OverlayRenderer::Html;
+                            cfg.overlay_page.html = html;
+                            let (out, textures) = test_render::run(&ctx, w, 1500.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if boxed {
+                                    crate::ui::overlay_tab::renderer_box(ui, &mut cfg, &mut page);
+                                    ui.add_space(8.0);
+                                }
+                                page.cards(ui, &mut cfg, &env, html);
+                            });
+                            test_render::snapshot(&ctx, &out, &textures, w as u32, 1500, &format!("theme_{name}_{html:?}_{lang:?}_{w}"));
+                            assert_eq!(check_panes(&out, w, &format!("{html:?} page {name} {lang:?}")), cards + usize::from(boxed), "{html:?} {name} {lang:?} at {w} px");
+                            assert_eq!(before, (cfg.overlay.clone(), cfg.theme_network.clone()), "{html:?} {name} {lang:?} at {w} px: drawing must not change a setting");
+                        }
                         if let Some(mut t) = page.test.take() {
                             let _ = t.child.kill();
                             let _ = t.child.wait();
@@ -740,8 +775,35 @@ mod tests {
         }
     }
 
+    /// The renderer choice sets `overlay.renderer` and nothing else when nothing needs installing,
+    /// and choosing what is already in use does nothing. (The first switch to HTML with no runtime
+    /// starts the download: not run here, it is a 340 MB network call.)
+    #[test]
+    fn choosing_the_renderer_sets_it() {
+        let ctx = egui::Context::default();
+        let mut page = ThemePage::default();
+        let mut cfg = AppConfig::default();
+        page.choose_renderer(&mut cfg, OverlayRenderer::Internal, &ctx);
+        assert_eq!(cfg.overlay.renderer, OverlayRenderer::Internal);
+        assert!(page.install.is_none());
+        if runtime_from_env().is_some() || matches!(runtime::status(), Status::Ready { .. }) {
+            page.choose_renderer(&mut cfg, OverlayRenderer::Html, &ctx);
+            assert_eq!(cfg.overlay.renderer, OverlayRenderer::Html);
+            assert!(page.install.is_none(), "an installed runtime is not downloaded again");
+        }
+    }
+
+    /// The choice names the selected theme and its version from the list, without installing anything.
+    #[test]
+    fn the_theme_label_names_name_and_version() {
+        let mut page = ThemePage { themes: rows(), listed: true, ..Default::default() };
+        assert_eq!(page.theme_label("example"), "Example theme 1.0.0");
+        assert_eq!(page.theme_label("gone"), format!("gone ({})", tr("not installed")));
+        assert_eq!(page.theme_label(""), "");
+    }
+
     /// The settings card's page follows the height the page reports, up to the window's share, and
-    /// the five cards still fit their panes.
+    /// the two cards still fit their panes.
     #[test]
     fn the_settings_card_follows_the_height_the_page_reports() {
         use crate::htmltheme::page::Layout;
@@ -751,8 +813,8 @@ mod tests {
         let mut heights = Vec::new();
         for (report, window_h) in [(None, 900.0), (Some(300), 900.0), (Some(2000), 900.0), (Some(2000), 500.0)] {
             page.settings.set_layout(report.map(|h| Layout { h, up: false, down: true }));
-            let (out, _) = test_render::run(&ctx, 1235.0, window_h, |ui| page.show(ui, &mut cfg, &env));
-            assert_eq!(check_panes(&out, 1235.0, "theme page running"), 5);
+            let (out, _) = test_render::run(&ctx, 1235.0, window_h, |ui| page.cards(ui, &mut cfg, &env, HtmlPage::Theme));
+            assert_eq!(check_panes(&out, 1235.0, "theme page running"), 2);
             heights.push(page.settings.page_height());
         }
         // default; the page's own height; the page is taller than fits: 70 % of the window (630);

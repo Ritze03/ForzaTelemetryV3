@@ -1088,7 +1088,7 @@ in the payload) is refused or harmless line by line, see the report of the step.
 
 ## 7. The settings page in the Theme page
 
-The Overlay tab's Theme page shows the selected theme's `pages.settings` in a card **Theme
+The Overlay tab's Theme page (Renderer, HTML theme) shows the selected theme's `pages.settings` in a card **Theme
 settings**, rendered by the same Chromium helper and forwarded with mouse, scroll and typing. Code:
 `src/htmltheme/page.rs` (the runner thread and the `Input` lines), `src/ui/settings_view.rs` (the
 card and the egui-to-`Input` translator `Forwarder::translate`), `src/htmltheme/host.rs`
@@ -1284,7 +1284,7 @@ is one column with the colour row on one line, no scrollbar in the page (a first
 rule treated a report 1 px over the view as "equal" and left a 0.6 px overflow with a scrollbar;
 found in this picture, hence the exact-equality rule); a click on a swatch changes `accent` in
 `theme-settings/example.json`, typed text changes `driver`, in one input run "ab", Escape, "cd" only
-"ab" arrives. The sandbox hint of the card wraps like the Renderer card's (seen with the sandbox
+"ab" arrives. The sandbox hint of the card wraps like the Theme card's (seen with the sandbox
 forced off, at 700 px and with a long reason in the pane-fit test).
 
 ### Proof (F286: fixes after an independent check; headless)
@@ -1327,7 +1327,7 @@ above the theme's own picture**. The page-side API and what a theme author needs
   app would pay for a texture upload per frame. The theme only places a rectangle, so the map is
   drawn on the overlay surface by the app, in the same GL context as the page's picture.
 * **D10: with the HTML renderer no built-in HUD module is drawn except this minimap and the
-  notifications.** The module selector, Drive cluster and Race do not exist for a theme. **The
+  notifications.** The built-in HUD pages (Layout, Minimap, Drive cluster, Race / Drift) are not shown while a theme is in use (D112). **The
   notifications are the one exception (D111, 2026-12-02):** the app draws its own toasts
   ("Gearbox mode: Race", "Backfire: OFF") on top of the theme's picture and of the minimap, with the
   user's Notifications settings, as a last pass of the frame (`WebHub::compose`,
@@ -1651,11 +1651,11 @@ in a log. Verified here only that all of them resolve on this machine
 ### The download and install (I10, D9, D23)
 
 `src/htmltheme/runtime.rs` installs the Chromium runtime into
-`<app data>/web-runtime/` (the folder `host::find_runtime` already looks in). **The Overlay tab's
-Theme page (I12) calls it:** `status`, `install` (on its own thread, with the progress bar),
+`<app data>/web-runtime/` (the folder `host::find_runtime` already looks in). **The Overlay tab's Renderer pages (I12, D112)
+call it:** `status`, `install` (on its own thread, with the progress bar),
 `remove` and `missing_system_libs`. `FORZA_WEB_RUNTIME` (a folder) still points the helper at a
-runtime that was not installed by the app (development). The Theme page edits `overlay.renderer`,
-`overlay.theme` and `theme_network` (see "The Theme page" in `docs/features/overlay.md`), and its
+runtime that was not installed by the app (development). The Renderer choice and the Theme page edit `overlay.renderer`,
+`overlay.theme` and `theme_network` (see "The Renderer page" in `docs/features/overlay.md`), and its
 test-mode switch starts a second instance of the app with `--test-overlay <id> --scenario <name>`.
 `host::find_runtime` is unchanged; the gate that keeps the Html renderer from being used without a
 runtime lives in `app.rs` (`ThemePage::html_allowed`, checked where the overlay's renderer is
@@ -1928,8 +1928,8 @@ three places: the **`ready` line** (`"sandbox":"namespace"|"setuid"|"off"`, plus
 without it: <why>`); and the app's state: `Host::sandbox()` / `Supervisor::sandbox()` (the kind) and
 `Host::sandbox_off_reason()` (the helper's cleaned, capped reason text, `Some` only for `off`). The
 Theme page shows it: when the first picture arrives the supervisor sets
-`ThemeState::Running { no_sandbox }` with that reason, and the Renderer card prints one amber line
-under the status line when it is `Some` (nothing when the sandbox is on); see "The Theme page" in
+`ThemeState::Running { no_sandbox }` with that reason, and the Theme card prints one amber line
+under the status line (Theme card) when it is `Some` (nothing when the sandbox is on); see "The Renderer page" in
 `docs/features/overlay.md`. *Why not fall back to the built-in HUD:* the theme is what the user asked
 for and the sandbox is an extra layer; the user is told, and can fix the system.
 
@@ -2199,7 +2199,7 @@ and fails with the same kind of message when it starts the helper (exit 1). For 
 runtime folder the lookup applies the Theme page's readiness rule (`runtime::status()` = `Ready`,
 the `forza-runtime.json` marker), so a folder with only a `libcef.so` (a half unpack) is refused
 with `the Chromium runtime is not installed (no complete install in <app data>/web-runtime); install
-it on the Overlay tab's Theme page`, in both modes, exit 1; an explicit `FORZA_WEB_RUNTIME` folder
+it on the Overlay tab, Renderer, System`, in both modes, exit 1; an explicit `FORZA_WEB_RUNTIME` folder
 only needs `libcef.so`. *Why:* without the marker the CLI would start a helper on a half-unpacked
 runtime and fail with a Chromium error nobody can act on. Tested (`host::tests`, and by hand with a
 data dir whose `web-runtime/` holds only `libcef.so`): with
@@ -2413,9 +2413,9 @@ Windows helper could be linked here.
 
 **What a Windows tester should try first:**
 1. `forza-telemetry.exe --help` and `--install-theme <folder>` in a console (text, exit codes).
-2. The Overlay tab, Theme page: the "experimental" line, then *Install runtime* (about 180 MB
+2. The Overlay tab, Renderer: click HTML theme (the download starts), the "experimental" line on the Theme page, then the System page's *Download runtime* (about 180 MB
    download, 349 MB on disk) and its progress.
-3. Put a `forza-web.exe` built with MSVC next to the app, switch HTML Renderer on, `--test-overlay`:
+3. Put a `forza-web.exe` built with MSVC next to the app, choose HTML theme, `--test-overlay`:
    does a picture appear, and is it transparent and click-through?
 4. The overlay on the game (borderless): the picture, the fade on hide / show, the minimap a theme
    asks for, and what happens when `forza-web.exe` is killed (the built-in HUD must take over).

@@ -7,6 +7,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ## 2026-12-02
 
 ### Added
+- **Overlay tab**: the settings are now grouped by who draws the HUD, the built-in HUD or a theme, and only the settings in use are shown.
 - **Theme data**: a theme can ask for the roads, points of interest, race lines, navigation route and power curve.
 - **Overlay themes on Windows**: themes also work on Windows, as an untested experiment.
 - **Minimap in themes**: a theme can place the app's minimap anywhere on the screen.

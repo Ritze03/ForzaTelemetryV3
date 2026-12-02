@@ -57,7 +57,7 @@ Exit codes: 0 done, 1 the job failed, 2 wrong command line.
 | `--real-map` | the user's real game data for roads, points of interest and race lines | one of the first two, the game installed |
 | `--install-theme PATH` | install a theme and exit; see [theme folders](manifest.md#installing-a-theme) | nothing else |
 
-Both commands need the **Chromium runtime** (install it on the Overlay tab's Theme page once) and
+Both commands need the **Chromium runtime** (install it once on the Overlay tab, Renderer, System) and
 the `forza-web` helper program that sits next to the app.
 
 ## `--test-overlay`: see your theme live
@@ -355,7 +355,7 @@ logged outside the test mode.
 
 ## Your settings page in the app
 
-If `theme.json` names a `pages.settings`, the app shows that page in the Overlay tab, on the Theme
+If `theme.json` names a `pages.settings`, the app shows that page in the Overlay tab (Renderer, with the HTML theme chosen), on the Theme
 page, in the card **Theme settings** (select your theme first). It is the same Chromium that draws
 your overlay page, so what you see is what the browser does, not a mock-up. You can try it without
 the game and with either renderer; edit your files, then reload the card by switching to another
@@ -400,7 +400,7 @@ change a setting in the card: the overlay follows within about a second.
 
 **There is no way to see this page as the app shows it without a display.** `--screenshot` draws the
 overlay page only; no flag draws the settings page or the card around it. The card exists only in
-the app's window (Overlay tab, Theme page, with your theme chosen), so for the real look start the
+the app's window (Overlay tab, Renderer, Theme, with your theme chosen), so for the real look start the
 app on a desktop. For layout work without it, the settings page is an ordinary HTML page: open the
 file in a normal web browser and resize the window to see how it flows at 240 to 1300 px. Two things
 differ there. There is no `forza` object (the app adds it), so nothing can be saved, and a script
@@ -439,7 +439,7 @@ $ forza-telemetry --test-overlay=
 $ forza-telemetry --screenshot shot.png --theme=
 --theme: the theme is empty (give an installed theme's id or a theme folder)
 $ forza-telemetry --test-overlay ./my-theme        # no Chromium runtime installed
-Cannot start the test mode: the Chromium runtime is not installed (no complete install in /home/you/.local/share/ForzaTelemetryV3/web-runtime); install it on the Overlay tab's Theme page
+Cannot start the test mode: the Chromium runtime is not installed (no complete install in /home/you/.local/share/ForzaTelemetryV3/web-runtime); install it on the Overlay tab, Renderer, System
 $ forza-telemetry --scenario nonsense --test-overlay
 unknown scenario "nonsense" (one of: all, freeroam, race, drift, pause)
 $ forza-telemetry --scenario race

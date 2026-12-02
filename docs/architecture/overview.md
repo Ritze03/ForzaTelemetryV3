@@ -432,9 +432,9 @@ might produce.
 | --- | --- |
 | `mod.rs` | Declares the compiled tab modules. |
 | `dashboard.rs` | The draggable/resizable widget grid (largest UI file). See [[dashboard]]. |
-| `overlay_tab.rs` | Overlay tab: the HUD overlay's settings page (General, Monitor Detection, drag-and-drop 3×3 Layout, per-module cards). Also hosts the module selector (`page_selector_with`) and `module_card` the Map tab reuses. See [[overlay]]. |
+| `overlay_tab.rs` | Overlay tab (D112): the HUD overlay's settings page (top selector General / Notifications / Renderer; the Renderer page = the box with the Built-in HUD / HTML theme choice and the second selector, then Layout, Minimap, Drive cluster, Race / Drift cards or the HTML theme's pages; Monitor Detection, drag-and-drop 3×3 Layout, per-module cards). Also hosts the selector (`page_selector_with`) and `module_card` the Map tab reuses. See [[overlay]]. |
 | `map_tab.rs` | Map tab (D67): the full-size viewer (drag / wheel / follow) and the settings mode with the Minimap · Dashboard map & Viewer · Map data pages. See [[map-tab]]. |
-| `theme_page.rs` | The Overlay tab's **Theme** page: the renderer selector (Internal / HTML Renderer), the theme picker with its network switch, the Chromium runtime download, the test mode switch and the **Theme settings** card (`settings_view.rs` shows the theme's own settings page and forwards mouse / keys to it). See [[overlay]] ("The Theme page"), [[themes]]. |
+| `theme_page.rs` | The Overlay tab's HTML theme pages (Renderer → Theme / Test mode / System): `choose_renderer` (the Built-in HUD / HTML theme choice drawn by `overlay_tab`), the theme picker with its network switch, the Chromium runtime download, the test mode switch and the **Theme settings** card (`settings_view.rs` shows the theme's own settings page and forwards mouse / keys to it). See [[overlay]] ("The Renderer page"), [[themes]]. |
 | `nav_tab.rs` | Navigation sidebar (phase L, D108; was the Navigation tab): the cards (route status, road types, preference slider, co-op) over the controls hint, `split` (map + sidebar), the config <-> navigator bridge (`sync`, `set_destination`, `clear_destination`, `drain_requests`) and the co-op sharing rule (`room_op`). See [[navigation]]. |
 | `map_scene.rs` | The map scene the Dashboard Map widget and the viewer both draw (`draw`, `texture_or_status`), and their temporary pan / zoom state with the reset-when-driving rule (`ManualView`, `DriveGate`, D72). |
 | `map_data.rs` | The Map data page (road-type map editor card), moved from `settings.rs`. See [[map-editor]]. |
@@ -502,7 +502,7 @@ might produce.
 - **HTML themes: the script API (`forza.*`)** → `assets/theme-api/forza.js` (page side) and `crates/forza-web/src/{renderer,browser,ctl}.rs` (helper side); app-side answers in `htmltheme/host.rs:answer_call`. Bump the API version and `docs/themes/api.md` together.
 - **HTML themes: `theme.json`, install, the theme store** → `htmltheme/manifest.rs`, `htmltheme/mod.rs`.
 - **HTML themes: test mode, screenshot, the fake game** → `htmltheme/{cli,testmode,screenshot,fake}.rs`.
-- **HTML themes: the Theme page in the Overlay tab, the Chromium runtime** → `ui/theme_page.rs`, `htmltheme/runtime.rs`.
+- **HTML themes: the Renderer page in the Overlay tab (Theme, Test mode, System), the Chromium runtime** → `ui/theme_page.rs`, `htmltheme/runtime.rs`.
 - **HTML themes: what a page may and may not do (blocking, sandbox, network)** → `crates/forza-web/src/{theme,browser,proxy,sandbox}.rs`. See [[themes]] ("Blocking", "The sandbox").
 - **HTML themes: the picture on the overlay (pacing, hide / show, fallback)** → `overlay/web.rs`.
 - **Docs for theme authors** → `docs/themes/` (start at its `README.md`).
