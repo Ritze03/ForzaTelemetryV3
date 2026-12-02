@@ -1,6 +1,6 @@
 //! The Overlay tab's pages of the **HTML theme** renderer (plan step I12, D9, D10, D14-D16, D112):
 //! Renderer → **Theme** (the theme picker with its network switch and status, and the theme's own
-//! settings card), **Test mode** and **System** (the Chromium runtime download). The renderer
+//! settings card, and the **Test mode** card beside the picker) and **System** (the Chromium runtime download). The renderer
 //! choice itself ([`ThemePage::choose_renderer`]) is drawn by `overlay_tab`. Design, flows and the
 //! *why*: `docs/features/overlay.md`, "The Renderer page"; the pieces it drives:
 //! `docs/features/themes.md`.
@@ -348,8 +348,8 @@ impl ThemePage {
 
     // ── The page ──────────────────────────────────────────────────────────────────────
 
-    /// Called by [`Self::show`] on every frame the Theme or Test mode page is drawn: when the page
-    /// was just opened (no frame of one of them was drawn the frame before) the installed themes
+    /// Called by [`Self::show`] on every frame the Theme page is drawn: when the page
+    /// was just opened (it was not drawn the frame before) the installed themes
     /// are listed again, and the embedded example is installed if nothing is (so the picker is
     /// never empty on a fresh install; it is tiny and the user did not have to ask).
     fn on_open(&mut self, ctx: &egui::Context) {
@@ -366,13 +366,14 @@ impl ThemePage {
         self.last_frame = frame;
     }
 
-    /// One of the HTML theme's pages (Renderer, second selector). Two columns at any width, the
-    /// page's card in the left one. *Why not three from `THREE_COLS_MIN_W` like General:* these
-    /// pages are one short card, a third column would stay empty. The Theme page's settings card
-    /// goes full width below it, see `docs/features/overlay.md`.
+    /// One of the HTML theme's pages (Renderer, second selector). Two columns at any width: the
+    /// Theme page has the Theme card left and the Test mode card right (picking a theme and trying
+    /// it belong together, and the right half was empty), System its one card on the left. *Why
+    /// not three from `THREE_COLS_MIN_W` like General:* a third column would stay empty. The Theme
+    /// page's settings card goes full width below both, see `docs/features/overlay.md`.
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, page: HtmlPage) {
-        if page != HtmlPage::System {
-            self.on_open(ui.ctx()); // the Theme and the Test mode page both read the theme list
+        if page == HtmlPage::Theme {
+            self.on_open(ui.ctx()); // the Theme page (and its Test mode card) reads the theme list
         }
         self.cards(ui, cfg, env, page);
     }
@@ -381,15 +382,17 @@ impl ThemePage {
     /// example install into a data folder).
     fn cards(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, page: HtmlPage) {
         let ctx = ui.ctx().clone();
-        let card: fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context) = match page {
-            HtmlPage::Theme => Self::theme_card,
-            HtmlPage::Test => Self::test_card,
-            HtmlPage::System => Self::runtime_card,
-        };
         ui.spacing_mut().item_spacing.x = 8.0;
         theme::columns(ui, 2, |uis| {
             uis[0].spacing_mut().item_spacing.y = 0.0; // card() owns the 8px inter-card gap
-            card(self, &mut uis[0], cfg, env, &ctx);
+            uis[1].spacing_mut().item_spacing.y = 0.0;
+            match page {
+                HtmlPage::Theme => {
+                    self.theme_card(&mut uis[0], cfg, env, &ctx);
+                    self.test_card(&mut uis[1], cfg, env, &ctx);
+                }
+                HtmlPage::System => self.runtime_card(&mut uis[0], cfg, env, &ctx),
+            }
         });
         if page == HtmlPage::Theme {
             // Full width below the card: a settings page wants room (a half-width card would be
@@ -737,8 +740,8 @@ mod tests {
         out
     }
 
-    /// Every state, both languages, the four widths, the three pages: the Theme page is its card
-    /// and the settings card, Test mode and System one card each, nothing cut off or overlapping,
+    /// Every state, both languages, the four widths, the two pages: the Theme page is its two cards
+    /// (Theme, Test mode) and the settings card, System one card, nothing cut off or overlapping,
     /// and drawing changes no setting (only a click does).
     #[test]
     fn renderer_pages_stay_inside_their_panes_in_both_languages() {
@@ -748,7 +751,7 @@ mod tests {
                     for (name, mut page, mut cfg, state) in states() {
                         let before = (cfg.overlay.clone(), cfg.theme_network.clone());
                         let env = Env { theme_state: state };
-                        for (html, cards) in [(HtmlPage::Theme, 2), (HtmlPage::Test, 1), (HtmlPage::System, 1)] {
+                        for (html, cards) in [(HtmlPage::Theme, 3), (HtmlPage::System, 1)] {
                             let ctx = test_render::context();
                             // The Renderer box above the cards, as on the real page (D112), when the HTML theme is in use.
                             let boxed = cfg.overlay.renderer == OverlayRenderer::Html;
@@ -803,7 +806,7 @@ mod tests {
     }
 
     /// The settings card's page follows the height the page reports, up to the window's share, and
-    /// the two cards still fit their panes.
+    /// the three cards still fit their panes.
     #[test]
     fn the_settings_card_follows_the_height_the_page_reports() {
         use crate::htmltheme::page::Layout;
@@ -814,7 +817,7 @@ mod tests {
         for (report, window_h) in [(None, 900.0), (Some(300), 900.0), (Some(2000), 900.0), (Some(2000), 500.0)] {
             page.settings.set_layout(report.map(|h| Layout { h, up: false, down: true }));
             let (out, _) = test_render::run(&ctx, 1235.0, window_h, |ui| page.cards(ui, &mut cfg, &env, HtmlPage::Theme));
-            assert_eq!(check_panes(&out, 1235.0, "theme page running"), 2);
+            assert_eq!(check_panes(&out, 1235.0, "theme page running"), 3);
             heights.push(page.settings.page_height());
         }
         // default; the page's own height; the page is taller than fits: 70 % of the window (630);

@@ -4,7 +4,7 @@
 //! General, Notifications or Renderer. The Renderer page starts with one box: the two big choices
 //! (Built-in HUD / HTML theme, a click sets `overlay.renderer`) and a second selector with the
 //! pages of the renderer in use only: Layout, Minimap, Drive cluster, Race / Drift for the
-//! built-in HUD, Theme, Test mode, System for an HTML theme (`theme_page`).
+//! built-in HUD, Theme, System for an HTML theme (`theme_page`).
 //! The selection is `config.overlay_page` (`OverlayNav`: remembered, never exported). The Minimap
 //! page is the module's *frame* only (shape, size, outline, background; D75); the map layers and
 //! view options live on the Map tab (the Minimap and Dashboard map pages moved there in D67,
@@ -110,7 +110,7 @@ pub(crate) fn renderer_box(ui: &mut Ui, cfg: &mut crate::config::AppConfig, tp: 
         let html = html_in_use(cfg); // the choice may just have changed it
         let nav = &mut cfg.overlay_page;
         changed |= if html {
-            let opts = [(HtmlPage::Theme, tr("Theme")), (HtmlPage::Test, tr("Test mode")), (HtmlPage::System, tr("System"))];
+            let opts = [(HtmlPage::Theme, tr("Theme")), (HtmlPage::System, tr("System"))];
             page_selector_with(ui, &mut nav.html, &opts)
         } else {
             let opts = [
@@ -1377,7 +1377,7 @@ pub(crate) mod tests {
         let sets: [(&str, [&[&str]; 2]); 3] = [
             ("top", [&["General", "Notifications", "Renderer"], &["Allgemein", "Benachrichtigungen", "Renderer"]]),
             ("builtin", [&["Layout", "Minimap", "Drive cluster", "Race / Drift"], &["Layout", "Minikarte", "Fahranzeige", "Rennen / Drift"]]),
-            ("html", [&["Theme", "Test mode", "System"], &["Theme", "Testmodus", "System"]]),
+            ("html", [&["Theme", "System"], &["Theme", "System"]]),
         ];
         for (set, langs) in sets {
             for (lang, labels) in ["en", "de"].into_iter().zip(langs) {

@@ -489,7 +489,7 @@ Go to the **Overlay** tab and pick **Renderer** in the selector at the top. At t
 are two large choices, **Built-in HUD** and **HTML theme**; the one in use is marked *In use*, and a
 click on the other switches to it. While a theme is in use, none of the built-in HUD's modules is
 drawn, except the minimap a theme asks for, and the app shows only the pages that belong to the
-theme: **Theme**, **Test mode** and **System**. They are:
+theme: **Theme** and **System**. They are:
 
 - **Theme** page, **Theme**: a list of the installed themes with name, version and author. Pick yours. A theme whose
   `theme.json` is not valid is greyed out and its error is shown. **Refresh** reads the list again.
@@ -503,7 +503,7 @@ theme: **Theme**, **Test mode** and **System**. They are:
   use mouse and keyboard with it; Esc or a click outside gives the keys back to the app. A change is
   saved and reaches the running overlay at once. It works without the game.
 - **System** page, **Chromium runtime**: the download, its state, and **Remove runtime**.
-- **Test mode** page: a scenario list and **Start test mode**, which starts a second window of the app
+- **Test mode** (Theme page, the card right of the theme list): a scenario list and **Start test mode**, which starts a second window of the app
   with the fake game, the same as `--test-overlay <id>` (a theme chosen by id is not reloaded when
   its files change; run the folder from a terminal for that).
 

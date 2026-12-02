@@ -949,13 +949,15 @@ pub enum BuiltinPage {
     Race,
 }
 
-/// The second selector's pages while an HTML theme is the renderer in use (D112).
+/// The second selector's pages while an HTML theme is the renderer in use (D112). The Test mode
+/// page is gone (its card sits on the Theme page, see overlay.md): a saved `test` loads as
+/// `Theme`.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HtmlPage {
     #[default]
+    #[serde(alias = "test")]
     Theme,
-    Test,
     System,
 }
 
@@ -1001,6 +1003,7 @@ enum OldOverlayPage {
     Cluster,
     Race,
     Notifications,
+    #[serde(alias = "test")]
     Theme,
 }
 
@@ -2607,6 +2610,23 @@ mod tests {
         v["overlay_page"] = serde_json::json!("cluster");
         let c: AppConfig = serde_json::from_value(v).unwrap();
         assert_eq!(c.overlay_page, at(P::Renderer, B::Cluster, H::Theme));
+    }
+
+    /// The Test mode page moved onto the Theme page: a config saved with it selected (the object's
+    /// `html: "test"`, or a flat `"test"`) still loads, on Theme, and keeps the rest of the config.
+    #[test]
+    fn a_saved_test_mode_page_loads_as_the_theme_page() {
+        let nav = |s: &str| serde_json::from_str::<OverlayNav>(s).unwrap();
+        let want = OverlayNav { page: OverlayPage::Renderer, builtin: BuiltinPage::Race, html: HtmlPage::Theme };
+        assert_eq!(nav(r#"{"page":"renderer","builtin":"race","html":"test"}"#), want);
+        assert_eq!(nav("\"test\""), OverlayNav { page: OverlayPage::Renderer, builtin: BuiltinPage::Layout, html: HtmlPage::Theme });
+        let mut v = serde_json::to_value(AppConfig::default()).unwrap();
+        v["overlay_page"] = serde_json::json!({ "page": "renderer", "builtin": "race", "html": "test" });
+        v["listen_port"] = serde_json::json!(4321);
+        let c: AppConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(c.overlay_page, want);
+        assert_eq!(c.listen_port, 4321);
+        assert_eq!(serde_json::to_value(want).unwrap()["html"], "theme");
     }
 
     /// The Minimap frame (D75): the defaults are today's pill, an older `overlay` without the keys
