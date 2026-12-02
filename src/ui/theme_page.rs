@@ -361,7 +361,7 @@ impl ThemePage {
                 hint(ui, tr("HTML themes are experimental and untested on Windows."));
             }
             if cfg.overlay.renderer == OverlayRenderer::Html {
-                hint(ui, tr("The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."));
+                hint(ui, tr("The HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer. Notifications are drawn by the app with either renderer."));
                 let (col, msg) = self.renderer_status(cfg, env);
                 status_line(ui, col, &msg);
                 // D24: nothing to say while Chromium's sandbox is on; one warning when it is off.

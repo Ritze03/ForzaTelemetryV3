@@ -1514,8 +1514,8 @@ fn de(s: &str) -> Option<&'static str> {
         "by" => "von",
         "Test mode could not be started:" => "Der Testmodus konnte nicht gestartet werden:",
         "HTML themes are experimental and untested on Windows." => "HTML-Themes sind unter Windows experimentell und ungetestet.",
-        "The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."
-            => "Die HUD-Seiten (Fahranzeige, Rennen / Drift, Benachrichtigungen) gehören zum internen Renderer.",
+        "The HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer. Notifications are drawn by the app with either renderer."
+            => "Die HUD-Seiten (Fahranzeige, Rennen / Drift) gehören zum internen Renderer. Benachrichtigungen zeichnet die App mit beiden Renderern.",
         "The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."
             => "Das eingebaute HUD wird gezeichnet. Wähle den HTML-Renderer, um das HUD mit einem Theme zu zeichnen.",
         "Downloading the runtime. The built-in HUD is shown meanwhile."

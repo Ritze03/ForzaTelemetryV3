@@ -671,6 +671,25 @@ done, red off, blue info, yellow hint: `col::AMBER`, the HUD's amber) and the te
 fade-out (both restart per replacement, see above); the newest 5 are drawn; the overlay's frame timer runs while any is alive. They
 follow the HUD's global fade, so a hidden or paused HUD shows none.
 
+**With either renderer (2026-12-02).** The notifications are drawn by the app's own code
+(`hud::notify::draw`) whatever the **Renderer** is. With the **HTML Renderer** they are a last pass
+over the theme's picture and over the minimap it placed (`Renderer::frame_notifications`, called at
+the end of `WebHub::compose`, `overlay/web.rs`): same plate pill, anchor, scale, margin, plate
+opacity, `notif_on` switch and fade as in the Internal HUD, hidden by the same visibility
+(`snapshot.visible`: pause, menus, Hide HUD, focus-only). *Why:* the user said "Messages /
+Notifications should still show from the internal HUD" while testing the HTML renderer: a message
+like "Gearbox mode: Race" is about the app, not about the look of a theme, so it must appear with
+every theme and without the theme author doing anything. *Why a pass of its own and not the
+`theme_hud`:* the toast needs no eased state; `created` / `born` live in the snapshot, so the
+Internal path and the theme path draw the same toast from the same data (a pixel test,
+`overlay/notif_tests.rs`, pins that the Internal HUD and the pass give identical pixels). That is
+also why a **fallback** (theme cannot be used, built-in HUD shown instead) and the switch back never
+restart or double a running toast: only one path draws per frame, and the toast's age is not
+state of either. (Only the global fade eases anew on a switch.) The theme still gets the same
+messages as data (`hud.notifications`, `docs/themes/data.md`); a theme should not draw them again.
+The Windows backend gets this for free, `WebHub::compose` is shared (the framebuffer it draws into
+stays bound for the pass, as for the minimap).
+
 **Position** (Overlay tab, Notifications card): a 3×3 anchor picker, `notif_cell`, default
 centre; the edge margin is the Layout card's. **Stacking** (`hud::notify::stack_layout`,
 pure and unit-tested per anchor; always one vertical column, never side by side):
@@ -982,7 +1001,7 @@ without an HTML renderer (neither Linux nor Windows) the page is one card saying
 
 | Control | Writes / does |
 |---|---|
-| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer; the other pages are not touched. **With the HTML renderer no built-in HUD module is drawn**, except the minimap a theme asks for with `forza.minimap` (D10, [`themes.md`](themes.md) "The minimap for themes"). The theme's minimap choice (rectangle, shape, layers, view) is applied to an in-memory copy of the overlay config and is **never saved** to the user's settings. `render::Renderer` keeps a second `Hud` (`theme_hud`) and `CoopLayer` (`theme_layer`) for that minimap, apart from the Internal path's `hud` / `layer`, so the eased view and trails of the one never leak into the other (only the map image, icons and 3D objects are shared). |
+| **Renderer** segmented control, **Internal** / **HTML Renderer** (D10) | `overlay.renderer` (`Internal`, the default, or `Html`). Exactly two options, no combined mode. Choosing HTML Renderer starts the runtime download when the runtime is not `Ready` (below). One hint line says the HUD pages (Drive cluster, Race / Drift) belong to the Internal renderer and that notifications are drawn by the app with either; the other pages are not touched. **With the HTML renderer no built-in HUD module is drawn**, except the minimap a theme asks for with `forza.minimap` (D10, and the built-in **notifications**, drawn on top of everything, see Notifications, [`themes.md`](themes.md) "The minimap for themes"). The theme's minimap choice (rectangle, shape, layers, view) is applied to an in-memory copy of the overlay config and is **never saved** to the user's settings. `render::Renderer` keeps a second `Hud` (`theme_hud`) and `CoopLayer` (`theme_layer`) for that minimap, apart from the Internal path's `hud` / `layer`, so the eased view and trails of the one never leak into the other (only the map image, icons and 3D objects are shared). |
 | **Status line** (HTML Renderer only) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (`Off` = "The theme starts when the game sends data.", `Starting` = "The theme is starting…", running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). *Why `Off` says that:* the overlay thread follows the settings (and starts the helper) only once a telemetry packet has made a snapshot, so with the HTML renderer chosen and the runtime ready the state stays `Off` until the game sends data; "starting" would be untrue for as long as the game is not running. No new state was needed: `Starting` means a helper is wanted and (being) started. |
 | **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the three embedded themes, `example`, `example-minimap` and `example-data`, are installed on first visit of the page (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
 | **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |

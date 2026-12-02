@@ -13,7 +13,7 @@ use super::snapshot::{hud_clock, HudSnapshot};
 use crate::coop::CoopReader;
 use crate::hud::minimap::{CoopInput, CoopLayer, MapLoader};
 use crate::hud::minimap::{self, Scene3dIn};
-use crate::hud::{fonts, Hud};
+use crate::hud::{fonts, notify, Hud};
 use crate::maprender::data::MapLayers;
 use crate::maprender::gl3d::Gl3dHandle;
 use crate::maprender::icontex::IconTex;
@@ -173,6 +173,28 @@ impl Renderer {
         MapOut { busy: easing || waiting3d || self.theme_hud.scene3d_busy() }
     }
 
+    /// Draw **only the built-in notifications** (D26, `hud::notify`) over what the surface already
+    /// holds: the HTML theme's picture and its minimap. With the HTML renderer no other built-in
+    /// module is drawn, but the toasts still come from here (the user's wish, 2026-12-02), with the
+    /// same settings, anchor, scale, look and fade as in the Internal HUD. They are the last pass
+    /// of the frame. `fade` is the global HUD alpha (the theme's own fade runs on the same
+    /// visibility), `clear` = clear the surface first (`None`: paint over it). Returns true while
+    /// any notification is alive, so the caller keeps the frames coming. Nothing is touched (no
+    /// egui pass, no GL) while there is nothing to show and `clear` is `None`.
+    pub fn frame_notifications(&mut self, size: [u32; 2], snap: &HudSnapshot, now: f64, fade: f32, clear: Option<[f32; 4]>) -> bool {
+        let cfg = &*snap.cfg;
+        let alive = cfg.notif_on && !notify::live(&snap.notifications, now).is_empty();
+        if clear.is_none() && !(alive && fade > 0.0) {
+            return alive;
+        }
+        let s = size[1] as f32 / 1080.0 * cfg.scale.max(0.05);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0] as f32, size[1] as f32));
+        paint(&self.ctx, &mut self.painter, self.start, size, clear, |_, p| {
+            notify::draw(p, screen, snap, now, fade, s);
+        });
+        alive
+    }
+
     /// The theme took its minimap away (or the theme went): give the GPU its 3D objects back and
     /// forget the eased view and the trails of that minimap.
     pub fn theme_map_off(&mut self) {
@@ -180,6 +202,53 @@ impl Renderer {
         self.theme_hud = Hud::default();
         self.theme_layer = CoopLayer::default();
     }
+}
+
+/// An RGBA8 renderbuffer of `size` bound as the framebuffer, on the current (surfaceless)
+/// context: where the headless draws go. The caller frees both objects.
+#[cfg(target_os = "linux")]
+pub(super) fn offscreen_target(gl: &glow::Context, size: [u32; 2]) -> Result<(glow::Framebuffer, glow::Renderbuffer), String> {
+    use glow::HasContext;
+    // SAFETY: plain GL object setup on the current context.
+    unsafe {
+        let fbo = gl.create_framebuffer()?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        let rb = gl.create_renderbuffer()?;
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+        gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, size[0] as i32, size[1] as i32);
+        gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb));
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            return Err("the offscreen framebuffer is incomplete".into());
+        }
+        Ok((fbo, rb))
+    }
+}
+
+/// `--screenshot`: the built-in notifications of `snap` at `now` as one `size` picture of
+/// **premultiplied** RGBA (top row first, transparent where nothing is drawn), made with the same
+/// [`Renderer::frame_notifications`] the overlay uses, on a headless EGL device (no window, no
+/// display). `Ok(None)` = nothing to show (off, or none alive). `Err` = no GL on this machine (the
+/// caller says so and goes on without them).
+#[cfg(target_os = "linux")]
+pub(crate) fn notifications_picture(size: [u32; 2], snap: &HudSnapshot, now: f64) -> Result<Option<Vec<u8>>, String> {
+    use glow::HasContext;
+    if !snap.cfg.notif_on || notify::live(&snap.notifications, now).is_empty() {
+        return Ok(None);
+    }
+    let headless = super::gl::Headless::new()?;
+    let gl = headless.glow.clone();
+    let (fbo, rb) = offscreen_target(&gl, size)?;
+    // Declared after `headless`, so it drops first (the painter needs the context).
+    let mut r = Renderer::new(gl.clone(), None)?;
+    r.frame_notifications(size, snap, now, 1.0, Some([0.0; 4]));
+    let img = r.painter.read_screen_rgba(size);
+    // SAFETY: the objects were made above on this context.
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.delete_framebuffer(fbo);
+        gl.delete_renderbuffer(rb);
+    }
+    Ok(Some(img.pixels.iter().flat_map(|c| c.to_array()).collect()))
 }
 
 /// What [`Renderer::frame_theme_map`] draws: the config-carrying snapshot, the rectangle on the
@@ -380,3 +449,8 @@ fn draw_test_pattern(p: &Painter, screen: Rect, frame: u64) {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../hud/png.rs"]
 mod png;
+
+/// Tests of the built-in notifications as their own pass (what the HTML renderer lays over a theme).
+#[cfg(all(test, target_os = "linux"))]
+#[path = "notif_tests.rs"]
+pub(super) mod notif_tests;

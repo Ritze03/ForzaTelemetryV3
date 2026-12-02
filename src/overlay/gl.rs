@@ -234,7 +234,7 @@ impl Drop for Gl {
 
 
 /// Which GL the headless harness asks EGL for (the phase-K tests run the 3D renderer on each).
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))] // outside tests only `Default` is used (`--screenshot`)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavour {
     /// What the overlay and eframe do today: `ContextAttributesBuilder::new().build(None)`
@@ -248,16 +248,15 @@ pub enum Flavour {
 /// Headless EGL for the offscreen PNG harness: a GPU device display (`EGL_EXT_device_*`,
 /// no Wayland, no window) with the overlay's context setup, current surfaceless. Render into
 /// an FBO; `Drop` tears down in `Gl`'s order.
-#[cfg(test)]
 pub struct Headless {
     pub glow: Arc<glow::Context>,
     context: ManuallyDrop<PossiblyCurrentContext>,
     display: ManuallyDrop<Display>,
     /// The EGL device's name, for test logs (Mesa's software rasteriser shows up as a device).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub device: String,
 }
 
-#[cfg(test)]
 impl Headless {
     /// The overlay's own recipe on the first device that works.
     pub fn new() -> Result<Self, String> {
@@ -305,6 +304,7 @@ impl Headless {
     }
 
     /// The names of the EGL devices, in the order `new_with` indexes them.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn devices() -> Vec<String> {
         use glutin::api::egl::device::Device;
         Device::query_devices().map(|d| d.map(|d| format!("{:?}", d.name())).collect()).unwrap_or_default()
@@ -328,7 +328,6 @@ impl Headless {
     }
 }
 
-#[cfg(test)]
 impl Drop for Headless {
     fn drop(&mut self) {
         // SAFETY: as `Gl::drop`: each field taken once; the caller dropped the painter first.

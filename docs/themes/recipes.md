@@ -411,6 +411,11 @@ tyre temperature.
 The app's short messages ("Gearbox: ON", "Calibration started"), newest at the bottom, each fading
 out at the end of its life.
 
+**The app already draws these messages itself, on top of your theme.** Use this recipe only if you
+want to show them in your own look **and** the user switches the app's own off (Overlay tab,
+Notifications page, *Enabled*), or to react to a message in some other way; otherwise each message
+appears twice, once in your design and once as the app's pill.
+
 ```html
 <!doctype html>
 <html>
@@ -464,6 +469,7 @@ out at the end of its life.
 - **Uses:** `hud.notifications[]` (`id`, `text`, `kind`, `ageSeconds`), `hud.notificationTtlSeconds`.
 - **Try:** `--scenario freeroam --at 3` shows **Backfire: ON** and **Gearbox: ON** with green edges
   (`kind` `"on"`); `--scenario race --at 20` shows **Backfire: OFF** with a red edge (`"off"`).
+  The test mode and the screenshot also show the app's own pills at the same time, so you see both.
 - **Watch out:** the list holds only messages that have **not expired**, so it is empty most of the
   time. The `id` is the identity of a slot: a message that replaces an older one of the same group
   keeps its `id`, so the recipe reuses the element and only changes its text. The text is already in

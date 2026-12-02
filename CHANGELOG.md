@@ -12,6 +12,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 - **Minimap in themes**: a theme can place the app's minimap anywhere on the screen.
 - **Theme settings**: a theme can have its own settings page, shown on the Theme page.
 - **Stadium track**: the maps show the new stadium circuit and no longer the old one.
+- **Notifications with themes**: the app's notifications are shown on top of a theme too.
 
 ### Fixed
 - **Themes after installing**: the installer now also builds what overlay themes need, so themes work in an installed app.

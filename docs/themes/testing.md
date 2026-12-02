@@ -75,7 +75,7 @@ forza-telemetry --test-overlay example-minimap # the built-in theme that places 
   ships, `example`, `example-minimap` and `example-data`, can be run by their id even when they are
   not installed. A folder is run **as it is**: nothing is installed or copied into the app's themes
   folder.
-- The app opens as usual, plus the overlay with your theme, shown at once. You do not need the
+- The app opens as usual, plus the overlay with your theme, shown at once, with the app's own notifications on top of it (the fake game raises them at the times in the table below). You do not need the
   game, and the app does not listen for the game's data (the UDP port stays free): the fake game
   replaces it.
 - **Your changes show up by themselves.** The app looks at the theme folder about once a second.
@@ -238,8 +238,14 @@ forza-telemetry --screenshot big.png --size 3840x2160
   ```
   Wrote shot.png (1920x1080, theme "example", scenario race, at 20.0 s)
   ```
+- **The app's own notifications are in the picture** when one is showing at that moment (for
+  example `--scenario freeroam --at 3`), drawn on top of your page the way the app draws them over
+  every theme (see [Notifications](data.md#notifications-hudnotifications)). A screenshot shows what the game would show.
+  They need a graphics device; with none, the picture is your page alone and the command says so on
+  the terminal.
 - **The same command gives the same picture**, byte for byte, as long as your page draws the same
-  thing for the same data. This makes screenshots good for comparing before and after a change. The
+  thing for the same data (at a moment with a notification showing, the notification's edge pixels
+  can differ a little between two machines' graphics drivers). This makes screenshots good for comparing before and after a change. The
   picture is taken once your page has had the data and has stopped repainting.
 - **Animations:** a page that never stops repainting (a CSS animation that loops, for example) gets
   one warning, and the picture is a moment of the animation, so it is not reproducible. Use
@@ -252,9 +258,9 @@ forza-telemetry --screenshot big.png --size 3840x2160
   the user has saved; the real settings file is never read or written by a screenshot. *Why no saved
   settings:* the same command must give the same picture on every machine.
 - **The minimap is not in the picture.** There is no way to see the app's minimap without a
-  display: a screenshot shows your frame and the note below, nothing more, and only `--test-overlay`
-  (which needs a desktop) draws the real map. The picture is made from your page alone; the app draws
-  the minimap on the overlay, not in the page. When your page placed the minimap, the command prints
+  display: a screenshot shows your frame, the notifications and the note below, nothing more, and
+  only `--test-overlay` (which needs a desktop) draws the real map. The picture is made from your
+  page and the notifications; the app draws the minimap on the overlay, not in the page. When your page placed the minimap, the command prints
   one note, for example `note: the page placed the app's minimap at x 40, y 40, 320 x 220. The
   screenshot has no minimap: the app draws it on the overlay, not the page, so that area shows only
   what the page itself painted there.`, and **the rectangle stays as your page left it**

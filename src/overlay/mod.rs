@@ -44,6 +44,8 @@ use crate::i18n::tr;
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "linux")]
+pub(crate) use render::notifications_picture;
 #[cfg(target_os = "windows")]
 pub use win32::*;
 

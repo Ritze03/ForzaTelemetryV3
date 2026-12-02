@@ -302,6 +302,15 @@ Short messages the app shows for a moment ("Gearbox ON", "Shift at redline"). Th
 only those that have not expired, oldest first; it is empty most of the time. The text is
 already in the user's language.
 
+**The app draws these messages itself**, on top of every theme, with the user's own Notifications
+settings (on or off, where they sit, how big): a theme does not have to show them and **should not
+draw them again** unless it has a reason (a message would then be on the screen twice). The list is
+still here for a theme that wants to react to a message (a flash, an icon), or to show the text in
+its own look when the user has switched the app's own pills off.
+They are drawn over the theme's picture and over the minimap it placed, and they follow the same
+rules as the rest of the HUD: hidden in pause and menus, with the Hide HUD key and, if the user set it, when the game
+window is not in front.
+
 | Path | Type | Unit | Meaning |
 |---|---|---|---|
 | `hud.notifications` | list | | The messages, oldest first. |

@@ -115,6 +115,8 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
     let state = fake::state_at(o.scenario, t, &overlay, &AppConfig::default());
     let kinds = theme.manifest.data.clone();
     let mut map = statics::map_state(&kinds, true);
+    // The built-in notifications, drawn over the page's picture as the overlay does (see `toasts`).
+    let toasts = toasts(&state.snapshot, [o.size.0, o.size.1]);
 
     let mut el: EventLoop<Events> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let (tx, rx) = channel::channel::<(u64, HostEvent)>();
@@ -207,9 +209,12 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
             }
             // Copy the bytes first, convert after: the copy is quick enough that a page that still
             // repaints rarely tears it, and a torn one is simply tried again with the next frame.
-            let raw = host.shm.pixels(&m).to_vec();
+            let mut raw = host.shm.pixels(&m).to_vec();
             if !host.shm.still_valid(&m) {
                 continue;
+            }
+            if let Some(t) = &toasts {
+                over_premultiplied(&mut raw, t);
             }
             let rgba = to_rgba(&raw);
             write_png(&o.file, m.w, m.h, &rgba)?;
@@ -222,6 +227,43 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
                 o.scenario.name()
             ));
         }
+    }
+}
+
+/// The built-in notifications of the scenario at the script time of `snap`, as the overlay draws
+/// them over a theme (`overlay::notifications_picture`: premultiplied RGBA, same top-down rows as
+/// the page's picture, which is BGRA). `None` = none are showing, or this machine has no GL (the
+/// picture is then the theme alone and a warning says so). *Why here and not in the page:* the
+/// picture is what the game would show, and the app draws the notifications itself with either
+/// renderer.
+#[cfg(target_os = "linux")]
+fn toasts(snap: &crate::overlay::snapshot::HudSnapshot, size: [u32; 2]) -> Option<Vec<u8>> {
+    match crate::overlay::notifications_picture(size, snap, snap.built_at) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("warning: the app's own notifications are left out of the picture (no GL for them: {e})");
+            None
+        }
+    }
+}
+
+/// Windows has no `--screenshot` run with GL here: the theme's picture alone.
+#[cfg(not(target_os = "linux"))]
+fn toasts(_: &crate::overlay::snapshot::HudSnapshot, _: [u32; 2]) -> Option<Vec<u8>> {
+    None
+}
+
+/// `over` (premultiplied RGBA) laid over `page` (premultiplied BGRA, the helper's bytes), in
+/// place: `out = over + page * (1 - over alpha)` per channel, which stays premultiplied.
+fn over_premultiplied(page: &mut [u8], over: &[u8]) {
+    for (p, o) in page.chunks_exact_mut(4).zip(over.chunks_exact(4)) {
+        let a = u32::from(o[3]);
+        if a == 0 {
+            continue;
+        }
+        let mix = |page: u8, over: u8| (u32::from(over) + (u32::from(page) * (255 - a) + 127) / 255).min(255) as u8;
+        // page is B, G, R, A; over is R, G, B, A
+        (p[0], p[1], p[2], p[3]) = (mix(p[0], o[2]), mix(p[1], o[1]), mix(p[2], o[0]), mix(p[3], o[3]));
     }
 }
 
@@ -284,6 +326,19 @@ mod tests {
         assert_eq!(to_rgba(&bgra), [30, 20, 10, 255, 0, 0, 0, 0, 50, 199, 100, 128]);
         // never above 255, even for an inconsistent premultiplied value
         assert_eq!(to_rgba(&[255, 0, 0, 10]), [0, 0, 255, 10]);
+    }
+
+    #[test]
+    fn a_notification_is_laid_over_the_page_picture() {
+        // page: opaque blue, transparent, half-transparent red (BGRA, premultiplied)
+        let mut page = [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 100, 200];
+        // over: transparent, opaque green, half-transparent white (RGBA, premultiplied)
+        let over = [0, 0, 0, 0, 0, 255, 0, 255, 128, 128, 128, 128];
+        over_premultiplied(&mut page, &over);
+        assert_eq!(page[..4], [255, 0, 0, 255], "nothing over it: unchanged");
+        assert_eq!(page[4..8], [0, 255, 0, 255], "opaque: replaces the page");
+        // 128 + 0 * 0.5, 128 + 0, 128 + 100 * 127 / 255 = 178, alpha 128 + 200 * 127 / 255 = 228
+        assert_eq!(page[8..], [128, 128, 178, 228]);
     }
 
     #[test]

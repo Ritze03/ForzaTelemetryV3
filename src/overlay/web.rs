@@ -734,6 +734,30 @@ impl WebHub {
             return Draw::NotYet;
         }
         let uploaded = proto::now_ns();
+        let animating = self.compose(gl, rend, size, snap);
+        self.pace.last_draw = Some(Instant::now());
+        if self.stats.finish {
+            // SAFETY: the context is current.
+            unsafe { gl.finish() };
+        }
+        self.cleared = false;
+        self.pending = fresh.map(|(m, probe)| Pending {
+            paint: m.paint_ns,
+            copied: m.copied_ns,
+            uploaded_in_us: (uploaded.saturating_sub(draw0) / 1000) as u32,
+            drawn: proto::now_ns(),
+            probe,
+            first: std::mem::take(&mut self.first_after_show),
+        });
+        Draw::Drew { animating }
+    }
+
+    /// The frame after the picture is uploaded: the page's picture (the HUD's fade on the whole
+    /// thing), the minimap the page placed (under or over it), then **the built-in notifications on
+    /// top of everything**. Returns true while a fade, or a notification, still needs frames.
+    /// Split from [`Self::draw`] so a test can run it without a helper.
+    fn compose(&mut self, gl: &Arc<glow::Context>, rend: &mut Renderer, size: [u32; 2], snap: Option<&HudSnapshot>) -> bool {
+        let Some(parts) = self.gl.take() else { return false };
         // The HUD's fade, on the whole picture (a theme fades exactly like the built-in HUD).
         let (visible, fade_on) = snap.map_or((true, false), |s| (s.visible, s.cfg.fade));
         let now = hud_clock();
@@ -741,7 +765,7 @@ impl WebHub {
         self.last_now = Some(now);
         let target = if visible { 1.0 } else { 0.0 };
         self.fade = crate::hud::anim::fade_step(self.fade, target, dt, fade_on);
-        let animating = self.fade != target;
+        let mut animating = self.fade != target;
         if self.fade <= 0.0 && target == 0.0 {
             self.last_now = None; // fully hidden: the next show starts its fade from 0 again
         }
@@ -777,21 +801,16 @@ impl WebHub {
                 };
             }
         }
-        self.pace.last_draw = Some(Instant::now());
-        if self.stats.finish {
-            // SAFETY: the context is current.
-            unsafe { gl.finish() };
+        // The built-in notifications, last: over the picture and over the minimap, whichever layer
+        // that one is on. The theme gets them as data too (`hud.notifications`), the app draws them
+        // itself with either renderer. A running toast is not state of this renderer (it lives in
+        // the snapshot: `created` / `born`), so a switch to the built-in HUD and back neither
+        // restarts nor doubles it: only one path draws per frame.
+        if let Some(s) = snap {
+            animating |= rend.frame_notifications(size, s, now, self.fade, None);
         }
-        self.cleared = false;
-        self.pending = fresh.map(|(m, probe)| Pending {
-            paint: m.paint_ns,
-            copied: m.copied_ns,
-            uploaded_in_us: (uploaded.saturating_sub(draw0) / 1000) as u32,
-            drawn: proto::now_ns(),
-            probe,
-            first: std::mem::take(&mut self.first_after_show),
-        });
-        Draw::Drew { animating }
+        self.gl = Some(parts);
+        animating
     }
 
     /// The swap for the frame drawn by [`Self::draw`] returned: record its timings.
@@ -1065,5 +1084,66 @@ mod tests {
         let mut q = Pace { per_packet: true, last_packet: Some(t0), ..Pace::default() };
         q.observe(true, t0 + Duration::from_millis(500));
         assert!(q.per_packet);
+    }
+
+    /// The HTML renderer lays the built-in notifications over the theme's picture: `compose` (the
+    /// frame after the picture is uploaded) draws the toast, once, on top of a transparent picture,
+    /// follows the user's Notifications settings, and still wants frames while a toast is alive.
+    /// Needs an EGL device (skipped without one, like the 3D tests).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_html_renderer_draws_the_built_in_notifications_over_the_picture() {
+        use super::super::render::notif_tests::{snap_with_toast, SIZE};
+        let Ok(headless) = super::super::gl::Headless::new() else {
+            eprintln!("SKIP: no EGL device");
+            return;
+        };
+        let gl = headless.glow.clone();
+        let (fbo, rb) = super::super::render::offscreen_target(&gl, SIZE).unwrap();
+        let mut rend = Renderer::new(gl.clone(), None).unwrap();
+        let (tx, _rx) = event_channel();
+        let mut hub = WebHub::new(None, ThemeStatus::default(), tx);
+        let mut parts = GlParts::new(&gl).unwrap();
+        parts.ensure_tex(&gl, SIZE);
+        // The theme's picture: fully transparent (the toast is then all that is on the surface).
+        // SAFETY: the context is current; the slice is exactly w*h*4 bytes.
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(parts.tex));
+            let zeros = vec![0u8; SIZE[0] as usize * SIZE[1] as usize * 4];
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, SIZE[0] as i32, SIZE[1] as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&zeros)));
+        }
+        hub.gl = Some(parts);
+        hub.target = Some(fbo);
+        let lit = |gl: &glow::Context| {
+            let mut px = vec![0u8; SIZE[0] as usize * SIZE[1] as usize * 4];
+            // SAFETY: a plain readback of the bound framebuffer into a buffer of exactly w*h*4 bytes.
+            unsafe { gl.read_pixels(0, 0, SIZE[0] as i32, SIZE[1] as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px))) };
+            px.chunks_exact(4).filter(|p| p[3] != 0).count()
+        };
+
+        let now = hud_clock();
+        let snap = snap_with_toast(OverlayConfig { renderer: OverlayRenderer::Html, ..OverlayConfig::default() }, now);
+        assert!(hub.compose(&gl, &mut rend, SIZE, Some(&snap)), "a live toast keeps the frames coming");
+        let with = lit(&gl);
+        assert!(with > 500, "the toast is drawn over the theme's picture ({with} lit pixels)");
+
+        // Off in the settings: only the (transparent) picture.
+        let off = snap_with_toast(OverlayConfig { renderer: OverlayRenderer::Html, notif_on: false, ..OverlayConfig::default() }, now);
+        assert!(!hub.compose(&gl, &mut rend, SIZE, Some(&off)));
+        assert_eq!(lit(&gl), 0, "notif_on = false: no toast with a theme either");
+
+        // The HUD hidden (pause, menus, Hide HUD, focus-only: `visible = false`): no toast.
+        let mut hidden = snap.clone();
+        hidden.visible = false;
+        hub.compose(&gl, &mut rend, SIZE, Some(&hidden));
+        assert_eq!(lit(&gl), 0, "a hidden HUD shows no toast over a theme");
+
+        drop(rend);
+        // SAFETY: made on this context; the painter and the hub's GL objects are freed first.
+        unsafe {
+            hub.free_gl(&gl);
+            gl.delete_framebuffer(fbo);
+            gl.delete_renderbuffer(rb);
+        }
     }
 }

@@ -61,6 +61,15 @@ How often: a call per frame is fine (the app keeps the newest placement); a chan
 or resizes the rectangle is the cheap case, and a change of anything else is applied **at most four
 times a second**.
 
+### Notifications
+
+The app draws its own notifications (the pills for "Gearbox: ON" and so on) **on top of your
+theme**, after your picture and after the minimap you placed. You cannot move, hide or restyle them
+from the page: the user's Notifications page decides (on or off, the anchor in the 3x3 grid). They
+live 2.5 seconds, at most 5 at a time. The same messages are in `forza.data` as
+[`hud.notifications`](data.md#notifications-hudnotifications); a theme should not draw them a second
+time unless it has a reason.
+
 ### Data and timing
 
 | What | Value |

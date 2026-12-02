@@ -1326,8 +1326,17 @@ above the theme's own picture**. The page-side API and what a theme author needs
   the map as pixels would also get the raw satellite image (D11: never handed to a theme) and the
   app would pay for a texture upload per frame. The theme only places a rectangle, so the map is
   drawn on the overlay surface by the app, in the same GL context as the page's picture.
-* **D10: with the HTML renderer no built-in HUD module is drawn except this minimap.** The module
-  selector, Drive cluster, Race and notifications do not exist for a theme.
+* **D10: with the HTML renderer no built-in HUD module is drawn except this minimap and the
+  notifications.** The module selector, Drive cluster and Race do not exist for a theme. **The
+  notifications are the one exception (D111, 2026-12-02):** the app draws its own toasts
+  ("Gearbox mode: Race", "Backfire: OFF") on top of the theme's picture and of the minimap, with the
+  user's Notifications settings, as a last pass of the frame (`WebHub::compose`,
+  `Renderer::frame_notifications`). *Why:* the user's request while testing the HTML renderer,
+  "Messages/Notifications should still show from the internal HUD": a message is about the app and
+  must show with every theme without the theme's author doing anything. The data is **still** in
+  `forza.data` (`hud.notifications`, third-party themes may use it; the shipped themes do not draw
+  them, so nothing shows twice). A theme that draws them itself shows them a second time: the
+  manual says it should not unless it has a reason (`docs/themes/data.md`).
 * **D11 stays:** the page sees only `{ok: true}` (plus warnings about its own input) or an error
   about its own input. No pixels, no map data, no file paths, no co-op join codes.
 
@@ -1465,8 +1474,18 @@ the placement goes away, so a theme that stops placing it leaves nothing behind.
   about x -8540, z 6738, a fake navigation route and three fake co-op players, read-only (nothing
   is written to the user's config or the co-op state; the fake inputs are the same `nav_at` /
   `coop_at` that the data line carries, taken from `Feed::last` so the map and the page agree).
-* `--screenshot` renders **the page only**: there is no overlay and no GL there, and building a
-  second renderer for it was rejected (it would drift from the real one). When a placement was
+* `--screenshot` renders **the page** and, since D111, the **app's own notifications** over it
+  (`screenshot::toasts` -> `overlay::notifications_picture`: the same `Renderer::frame_notifications`
+  as the overlay, on a headless EGL device, composed over the page's premultiplied BGRA by
+  `over_premultiplied`; nothing is drawn when none is alive at that script time). *Why:* a
+  screenshot shows what the game shows, and the game shows the toasts over every theme. *Why not the
+  minimap too:* it is a big map pass with data loads, and building a second renderer for the
+  screenshot was rejected (it would drift from the real one); the toast is one egui pass with no
+  data. Without any EGL device the picture is the page alone and a warning says so (the command
+  stays display-free: no Wayland / X connection, no window). The picture may then differ by a few
+  anti-aliasing pixels between a GPU and a software rasteriser **at the times a toast is alive**
+  (freeroam 2 to 6 s, race about 4 to 6 s and 18 to 20 s ...: `docs/themes/testing.md`); a time without a toast
+  is byte-identical as before. When a placement was
   set, one line goes to stderr (`note: the page placed the app's minimap at ...`) and the
   rectangle stays transparent. See `docs/themes/testing.md`.
 * **No game install** (or no map data): the minimap degrades visibly but cleanly: the satellite
@@ -2211,6 +2230,11 @@ anything else starts):
   each on its own. Changing it changed the default `example` screenshot (`691ccb71…` before, gear 5 at
   6236 rpm in the race at 20 s; `0f1725a9…` now, gear 4 at 7742 rpm); `example-data --scenario freeroam
   --at 3` is unchanged (`0e2358ba…`, it shows no rpm).
+  **D111 (2026-12-02) moved both pins again:** the screenshot now also holds the app's own
+  notifications, and both moments have one showing (default `example` = race at 20 s, "Backfire: OFF";
+  `example-data --scenario freeroam --at 3`, "Gearbox: ON" and "Backfire: ON"). Page alone (still the
+  old values, proved by a build with the toast pass off): `0f1725a9…` and `0e2358ba…`; with the
+  notifications: `4b873f00…` and `e117c81f…` (sha256, software EGL device here; the toast's edge pixels can differ on another driver).
 - *Why the script is not routed through the network:* a socket would need a port, could be
   confused with a real game, and could not be driven at a chosen time for a screenshot.
 - The worker skips what has outside effects: `backfire.update` (it presses keys), `dsg.update`
