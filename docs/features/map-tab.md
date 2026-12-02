@@ -259,6 +259,11 @@ returns. A **module selector** (the Overlay tab's control: `theme::segmented` in
   background), plus (D110) a short **Minimap rendering** card of the essentials (view mode, zoom,
   north-up, image, roads, race lines, POIs, co-op teammates / trails) that edits this page's fields;
   its **Advanced settings…** button opens this Minimap page. See [overlay.md](overlay.md).
+- **HTML themes and these pages:** when an HTML theme asks for the minimap (`forza.minimap`), it is drawn
+  with the Minimap page's settings **plus what the theme sets for itself** (view mode, angle, zoom, rotation,
+  which layers are on; in memory only, nothing saved here); the frame (shape, size, position) is the theme's. A theme that lists `roads`,
+  `pois` or `raceLines` in its `theme.json` is sent the same map data the maps draw (the game files, or sample
+  data in the test mode) but never the satellite image. See [themes.md](themes.md), section 8.
 - **Remembered across restarts:** `map_tab_settings` (settings vs viewer) and `map_tab_page`
   (`config::MapPage`), both in `config::EXPORT_EXCLUDE`, like `overlay_page` (where the user
   last looked is not a setting; kept across a profile switch). An old `overlay_page` of

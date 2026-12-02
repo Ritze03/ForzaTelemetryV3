@@ -232,7 +232,7 @@ implementation means a tweak to an arrow, label or trail lands on both. The buff
 Dashboard's is `ForzaApp::minimap_trails` (UI thread), the HUD's is `CoopLayer` (overlay thread). In 3D the own car and the trails are drawn by the GL renderer instead (`trail_3d`, `gl3d::add_marker`;
 see "3D: the own car and the trails in the scene").
 
-## On an HTML theme's overlay (I13)
+## On an HTML theme's overlay
 
 An HTML theme can place this minimap on the overlay (`forza.minimap`, validated by
 `hud::placement`). It is the **same drawing code** as the HUD minimap (`hud::minimap::draw`), run
@@ -240,8 +240,8 @@ by `Hud::draw_map_only` at the theme's rectangle, with the theme's map settings 
 copy of the user's overlay config (`Style::apply`; in memory only, nothing is saved), **below or above**
 the theme's own picture. `MapAnim::set_frame_size` makes `minimap::draw` use the given size instead
 of the config's `map_width` / `map_height`; only this HTML-theme path sets it (the built-in HUD
-leaves it `None`). Design, trust boundary and draw order: [themes.md](themes.md), "The minimap for
-themes (I13, D12, D19)"; the Overlay tab's Theme page: [overlay.md](overlay.md).
+leaves it `None`). Design, trust boundary and draw order: [themes.md](themes.md), section 8, "The minimap for
+themes"; the Overlay tab's Theme page: [overlay.md](overlay.md).
 
 ## Shared renderer & layers (`src/maprender/`)
 

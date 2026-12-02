@@ -12,7 +12,7 @@ this doc and a script disagree, trust the script and fix the doc. Two sub-pages:
 Open items (things nobody has verified yet) are collected in [Open items](#10-open-items).
 
 Status: research, plus the Rust readers in `src/gamedata/` (map tiles, road graph, terrain, car names,
-and — see [Rust readers](#rust-readers-poi-and-race-lines-srcgamedata) — POIs and race lines). Written against the Steam install
+and — see [Rust readers](#rust-readers-pois-and-race-lines-srcgamedata) — POIs and race lines). Written against the Steam install
 at game build 440853 (from `PreCrashReport.xml`), Sept 2026; a game update can change file contents
 and which files are encrypted — re-run the scripts and compare counts before trusting a number here.
 
@@ -25,7 +25,7 @@ The map, road graph and POI positions are **Playground Games' IP**. Decision: th
 - *Why:* we cannot redistribute the data; reading the user's copy sidesteps that entirely.
 - *Done for the map:* the app reads the season map tiles from the install (`src/gamedata/tiles.rs`) and no
   longer bundles the ~110 MB of `assets/maps/*.jpg` (re-encodes of the same imagery — see
-  [Map imagery](#2-map-imagery); `docs/features/minimap.md`).
+  [Map imagery](#2-map-imagery--uitexturesdata_boundmap_brio_seasonzip); `docs/features/minimap.md`).
 - **Never commit extracted output** (json/png/npy) to the repo. The scripts default to `./fh6-out`;
   point `--out` outside the repo.
 - Everything is read-only on the install. Never write into the game directory.
@@ -925,7 +925,7 @@ Verified against the install (Sept 2026 build): `extract_geochunk.py` → 793 Ga
    (prefer L2 for RAM); calibration is the existing one.
 3. Roads: parse `Brio_00.nav` per [Roads](#1-roads--openworldbriofreeroambrio_00nav) (it is a flat
    binary — only needs positions, road table and list A).
-4. POIs: parse the small XML/text files (a forward `find` scan is enough, see `extract_poi.py` and [Rust readers](#rust-readers-poi-and-race-lines-srcgamedata)) **and `Ribbon_00/GameObjs.xml`** (speed traps, zones, drift zones, XP boards… — no binary needed).
+4. POIs: parse the small XML/text files (a forward `find` scan is enough, see `extract_poi.py` and [Rust readers](#rust-readers-pois-and-race-lines-srcgamedata)) **and `Ribbon_00/GameObjs.xml`** (speed traps, zones, drift zones, XP boards… — no binary needed).
 5. Race starts/grids: the `RVAN` block of `AITracks/Route<N>.nav` (flat binary; no PGZP needed). Exact names (and types) for 111 routes from the plaintext `ObjectModelGame.zip` ([how](#exact-race-names-and-types-objectmodelgamezip)). Racing line / track edges: `Route<N>.owt` ([layout](#race-lines-the-owt-racing-line-files); flat binary, mind the section count).
 6. Anything from GeoChunk (danger signs, drift posts, speed-limit signs, terrain) additionally needs the PGZP reader (u32/u64 tables, LZ4 block, deflate). Do it lazily and cache a *derived, compact* grid in the app data dir.
 7. Do it lazily on a background thread and cache nothing derived in the repo.

@@ -4,7 +4,7 @@ The first doc to read to understand and navigate ForzaTelemetryV3. It maps the
 threads, the packet-to-pixel data flow, the per-frame loop, and every source file.
 Deep dives live in sibling docs — this one links out rather than duplicating them:
 [[networking]], [[state-and-config]], [[ui-architecture]], and per-feature docs
-like [[coop]], [[minimap]], [[gearbox]], [[power-curve]], [[overlay]].
+like [[coop]], [[minimap]], [[gearbox]], [[power-curve]], [[overlay]], [[themes]].
 
 ## Big picture
 
@@ -15,11 +15,15 @@ folds it into state held on one big struct (`app.rs:ForzaApp`), lets event-drive
 listeners react (backfire, auto-gearbox, timers, power capture), and redraws a tabbed
 dashboard. `ForzaApp` *is* the application: it owns config, telemetry, listeners, and
 all derived/session state, and it implements `eframe::App`. On Linux (Wayland, or X11/XWayland) an optional
-**in-game HUD overlay** draws over the game from its own thread (see [[overlay]]).
+**in-game HUD overlay** draws over the game from its own thread (see [[overlay]]). That overlay has two
+renderers: the built-in HUD (`src/hud/`) and, as an option, an **HTML theme** (web files that draw the HUD)
+rendered by a separate helper process, `forza-web` (Chromium in offscreen mode), whose pictures the overlay
+thread lays over the game; see [[themes]] and, for people who write themes, `docs/themes/README.md`.
 
 ## Threading model
 
-Three long-lived threads (four with the HUD overlay on) plus a few short-lived helpers. Packets cross UDP → listener → UI
+Three long-lived threads (four with the HUD overlay on; an HTML theme adds a helper *process* and a few threads
+that belong to it) plus a few short-lived helpers. Packets cross UDP → listener → UI
 through two **`mpsc` channels**; the listener↔UI *state* exchange is the mailbox pair
 described below.
 
@@ -65,6 +69,19 @@ described below.
   window. Helpers: `overlay-start` (runs the blocking `OverlayHandle::spawn`, up to 5 s),
   `overlay-drop` (drop = shutdown + join, kept off the UI thread), `hud-map` (loads the
   season map for the HUD minimap, from the FH6 install's tiles). See [[overlay]].
+- **HTML theme helper process and its threads** (only while the overlay's renderer is HTML and a theme runs,
+  `htmltheme/host.rs`, `overlay/web.rs`; see [[themes]]) — the overlay thread owns a `htmltheme::host::Supervisor`
+  that starts and restarts **one `forza-web` process** (`crates/forza-web/`, Chromium offscreen, plus Chromium's
+  own child processes: renderer, GPU, utility). Per helper the app runs a `theme-read` thread (the helper's stdout:
+  frames, console, `blocked` and `call` lines, handled off the overlay thread) and a `theme-write` thread (its stdin:
+  data frames, data on request, settings, resize). Pictures do not travel over the pipe: the helper writes each
+  finished frame into a **shared-memory file** the overlay thread reads (`overlay/web.rs:WebHub`, uploaded as a GL
+  texture). The overlay thread sends one `data` line per telemetry packet (`HudSnapshot` → `htmltheme/data.rs`) and
+  presents when the helper's `frame` line wakes it. A `settings-<id>` worker saves a theme's own settings
+  (`htmltheme/settings.rs`); a `theme-page` thread runs the helper that renders the theme's **settings page** inside the
+  Overlay tab (`htmltheme/page.rs`); `fake-feed` plays the fake game in the test mode (`htmltheme/testmode.rs`).
+  *Why a separate process:* Chromium is big (about 350 MB), must not be able to take the app down, and a theme is
+  someone else's JavaScript, so it runs in Chromium's sandbox behind a blocking layer.
 - **`input-probe` thread** (`input.rs:ProbeTask`, spawned by `ui/settings.rs:refresh_input_facts` about every 2 s, and once at startup; exits after sending one `InputProbe` over an `mpsc` channel, which the UI polls each frame) — runs `input::probe`, whose `hotkeys::inventory()` `open()`s every `/dev/input/event*` node (~155 ms with 32 nodes, one RGB-controller node alone ~57 ms). **Why off the UI thread:** run inline every 2 s it froze the window for that long each time and, with it, the UI-side timing (the packets-per-second readout swung 60 <-> 80 at a true 70 Hz). At most one runs at a time. See `docs/features/hotkeys.md` ("Live status").
 - **Map editor server threads** (only after the map editor was opened, `mapedit/server.rs`, I26b; stopped by dropping `ForzaApp::map_editor`) — `mapedit-accept` (blocking `accept` on `127.0.0.1:<sticky port>`), one short-lived `mapedit-conn` thread per HTTP connection, and `mapedit-build` (builds `mapedit::data::EditorData` once, 0.5-3 s release, then exits). They never touch `ForzaApp`: events (`MapEvent::{Ready, Saved, Error}`) go over an `mpsc` channel polled once a frame by `app.rs:poll_map_editor` (which opens the browser on `Ready`), plus `ctx.request_repaint()`. **Why Save updates its state inside the server thread:** the egui frame loop stops while the window is hidden (see the listener thread above), so a Save made in the browser must not wait for a frame to take effect; the UI only learns of it later. Drop = stop flag + a self-connect to wake `accept` (like `NetworkHandle`, which polls with a read timeout instead). See `docs/game-data/fh6-map-tooling.md` ("Local server").
 - **`map-terrain` / `map-mesh` threads** (`maprender/store.rs`, K1; spawned on demand by `maprender::store::terrain()` / `road_mesh()`, which the maps call only while in 3D mode; exit when done) — build the 3D height grid (cached elevation rasters, 0.2-0.4 s warm, +2 s per raster cold) and the GPU road mesh (~15 ms). Separate from `map-layers` so a cold terrain build never delays the 2D layers.
@@ -286,6 +303,7 @@ might produce.
 | `wgl.rs` | Windows only: WGL context on a hidden helper window, offscreen FBO, BGRA readback into the DIB. |
 | `monitors.rs` | Pure Windows monitor choice (`pick`), unit-tested on Linux. |
 | `pacing.rs` | `next_wake` / `wait_ms`: the D17 animation-timer rule shared by Wayland and Windows. |
+| `web.rs` | The HTML theme on the overlay (all backends share it): `WebHub` sits in the overlay thread next to the built-in `Renderer`, replaces it while the settings ask for a theme, owns the shared-memory reader, the texture upload, the hide / show (`pause` / `resume`) rule, the minimap placement hand-over and the fallback to the built-in HUD. See [[themes]]. |
 | `render.rs` | `Renderer`: the overlay's own `egui::Context` + `egui_glow::Painter`, one frame per call, the map texture, co-op teammates; the dev test pattern. |
 | `snapshot.rs` | `HudSnapshot`, `SnapshotSlot`, `HudSink`, `hud_clock()`. Platform-neutral, since the listener compiles everywhere. |
 
@@ -300,6 +318,7 @@ might produce.
 | `race.rs` | R1′ race block; the position cap shared with the drift counter. |
 | `drift.rs` | X1′ drift counter, Position + Gain and Total styles. |
 | `houses.rs` | The 8 player-house positions for the experimental garage pause rule (D103): `HousePoller` (≤ 1 poll/s of `maprender::store::layers()`, only while the setting is on), `nearest_house`, `current()` for the Debug tab. See [[overlay]]. |
+| `placement.rs` | Where an HTML theme puts the app's minimap: the **trust boundary** for `forza.minimap.set` (every number clamped, every name checked) and the one-slot store from the helper's reader to the overlay thread. See [[themes]]. |
 | `notify.rs` | D26 notification pills: pure `stack_layout`, fade curve, `draw`. |
 | `layout.rs` | The 3×3 slot layout and stacking (`MARGIN` 44, `GAP` 12). |
 | `anim.rs` | Time-based curves: fade, pulse, place change, lap hold, chip, count-up. |
@@ -321,6 +340,39 @@ might produce.
 | `poi.rs` | I28: `Pois::load(media)` reads the exact POI sources (race / landmark / creature / story trigger zones, `route0.nt` and the other locator files, the `GameObjs.xml` pair) with a forward `str::find` scan, no XML crate (~18 ms release); `PoiKind` (38 kinds), `Poi { kind, x, z, y, name, n, gate }` (`gate` = the line across the road of traps / zones, drawn by `maprender`), `Region` outlines. `Pois::load_danger_signs(media)` (I28b, ~0.2 s, GeoChunk0, called on the `map-layers` thread and merged into the POIs), `Pois::current_treasure_chest(week)` + `week_index_now()` (the inferred weekly chest: newest four = Summer to Spring). Consumed by `maprender::data`. Docs: `docs/game-data/fh6-game-files.md`. |
 | `bc7.rs` / `icons.rs` | I28b: BC7 block decoder (modes 0-7, partial-region decode) and `PoiIcons::load(media)`: the ~45 map icons of `Horizon_Map.zip` (swatchbins + cells of `ForteMapIconSheet`) decoded, scaled to 64 px and packed into one 512 x 384 RGBA atlas with UVs per `PoiKind` / `RaceClass` / mascot region (~22 ms release). Loaded on the `map-layers` thread (`maprender::data::GameData::load`); both maps upload the atlas themselves (`maprender::icontex`). Nothing is shipped: read from the user's install. Docs: `docs/game-data/fh6-cars-names-icons.md`. |
 | `racelines.rs` | I28: `load_all(media, step_m)` reads the 170 `Route<N>.owt` race lines (+ start / finish from the `.nav` RVAN block), trims and decimates them to `RaceLine { route, circuit, pts, y, half, length_m, closed, bbox, … }` (~18 ms release); `race_pins`. Consumed by `maprender::data`. |
+
+### `src/htmltheme/` (HTML overlay themes: the app's side; no GL, no Wayland) — see [[themes]], and `docs/themes/` for theme authors
+
+| File | What it does |
+| --- | --- |
+| `mod.rs` | The theme store at `<app data>/themes/<id>/`: `Theme`, `ThemeState` / `ThemeStatus`, validation, install from a folder or a `.zip` (size 256 MiB, 10 000 entries, no symbolic links), the embedded example themes. Not `src/theme.rs` (the app's own Graphite colours). |
+| `manifest.rs` | `theme.json`: `Manifest`, `DataKind`, every refusal with its message (`ManifestError`). Format: `docs/themes/manifest.md`. |
+| `host.rs` | The helper as the app sees it: `Host` (one `forza-web` process: shared-memory file, profile folder, `theme-read` / `theme-write` threads, the page-call answers), `Supervisor` (which theme runs, restart with backoff, give up after three failures, `ThemeState` for the UI). Everything the helper says is untrusted text. |
+| `data.rs` | `ThemeFrame`: the JSON object a theme receives per packet (`forza.data`); documentation-completeness tests against `docs/themes/data.md`. |
+| `statics.rs` | Data on request (roads, POIs, race lines, route, power curves): built once, resent only on change (`Statics` rev logic). |
+| `settings.rs` / `settings_live.rs` | A theme's own settings (`<app data>/theme-settings/<id>.json`): limits, merge, coalesced writes, follow external edits; live tests against the real helper (`#[ignore]`). |
+| `page.rs` | The theme's settings page inside the app: the helper that renders it (`theme-page` thread) and the forwarded input. |
+| `runtime.rs` | The Chromium runtime: download, verify (SHA-256), unpack, strip, swap in, remove, system-library check. |
+| `cli.rs` | `--install-theme`, `--test-overlay`, `--screenshot` and the other flags, parsed by hand at the top of `main()`; exit codes 0 / 1 / 2. |
+| `testmode.rs` | The test mode: no config writes, no UDP port, reload on file change, console output to the terminal. |
+| `fake.rs` | The deterministic fake game (a 120 s loop of four scenarios) that feeds the test mode and the screenshot. |
+| `screenshot.rs` | `--screenshot`: one picture with no display (the frame rule, `--at`, `--size`). |
+| `doc_check.rs` | Helpers for the tests that tie `docs/themes/data.md` to the code. |
+
+### `crates/forza-web/` (the helper process; a separate crate, built with `cargo build --release -p forza-web`) — see [[themes]]
+
+| File | What it does |
+| --- | --- |
+| `main.rs` | Entry, CEF start, the fixed Chromium switches, settings from the command line, the `ready` line. |
+| `browser.rs` | Browser process: the control channel (stdin / stdout JSON lines), the `forza-theme://` scheme, the request handlers that refuse everything but the theme, popups / dialogs / permissions, the offscreen paint into shared memory, the input forwarding for the settings page. |
+| `renderer.rs` | Render process: injects `assets/theme-api/forza.js`, delivers data, handles the page's calls. |
+| `theme.rs` | Pure: which files a URL may reach, MIME types, which URLs a page may load (`is_local_ip`...). |
+| `ctl.rs` | Pure: command parsing, message formatting, the per-second budgets (console, blocked, calls). |
+| `proto.rs` | The shared-memory frame format (also included by the app, dependency-free). |
+| `proxy.rs` | The allow-list proxy of a theme the user gave network access. |
+| `sandbox.rs` | Is Chromium's own sandbox available here, and which kind (namespaces, setuid, none). |
+
+`assets/theme-api/forza.js` is the `forza` object injected into every theme page; `assets/themes/{example, example-minimap, example-data}/` are the three themes shipped with the app (embedded, run by id without being installed).
 
 ### `src/nav/` (navigation; pure CPU, no egui / GL, compiles everywhere) — see [[navigation]]
 
@@ -382,6 +434,7 @@ might produce.
 | `dashboard.rs` | The draggable/resizable widget grid (largest UI file). See [[dashboard]]. |
 | `overlay_tab.rs` | Overlay tab: the HUD overlay's settings page (General, Monitor Detection, drag-and-drop 3×3 Layout, per-module cards). Also hosts the module selector (`page_selector_with`) and `module_card` the Map tab reuses. See [[overlay]]. |
 | `map_tab.rs` | Map tab (D67): the full-size viewer (drag / wheel / follow) and the settings mode with the Minimap · Dashboard map & Viewer · Map data pages. See [[map-tab]]. |
+| `theme_page.rs` | The Overlay tab's **Theme** page: the renderer selector (Internal / HTML Renderer), the theme picker with its network switch, the Chromium runtime download, the test mode switch and the **Theme settings** card (`settings_view.rs` shows the theme's own settings page and forwards mouse / keys to it). See [[overlay]] ("The Theme page"), [[themes]]. |
 | `nav_tab.rs` | Navigation sidebar (phase L, D108; was the Navigation tab): the cards (route status, road types, preference slider, co-op) over the controls hint, `split` (map + sidebar), the config <-> navigator bridge (`sync`, `set_destination`, `clear_destination`, `drain_requests`) and the co-op sharing rule (`room_op`). See [[navigation]]. |
 | `map_scene.rs` | The map scene the Dashboard Map widget and the viewer both draw (`draw`, `texture_or_status`), and their temporary pan / zoom state with the reset-when-driving rule (`ManualView`, `DriveGate`, D72). |
 | `map_data.rs` | The Map data page (road-type map editor card), moved from `settings.rs`. See [[map-editor]]. |
@@ -445,5 +498,13 @@ might produce.
 - **HUD overlay: when it shows/hides** → `listeners/hud.rs:visible_target` (the target) and
   `overlay/wayland.rs:follow_snapshot` / `maybe_render` (the surface lifecycle).
 - **HUD overlay: race vs drift detection** → `listeners/hud.rs:ModeClassifier`.
+- **HTML themes: what a theme can read (a new field in `forza.data`)** → `htmltheme/data.rs` (`ThemeFrame`; the doc-completeness tests fail until `docs/themes/data.md` has a row for it); on-request data → `htmltheme/statics.rs`. See [[themes]].
+- **HTML themes: the script API (`forza.*`)** → `assets/theme-api/forza.js` (page side) and `crates/forza-web/src/{renderer,browser,ctl}.rs` (helper side); app-side answers in `htmltheme/host.rs:answer_call`. Bump the API version and `docs/themes/api.md` together.
+- **HTML themes: `theme.json`, install, the theme store** → `htmltheme/manifest.rs`, `htmltheme/mod.rs`.
+- **HTML themes: test mode, screenshot, the fake game** → `htmltheme/{cli,testmode,screenshot,fake}.rs`.
+- **HTML themes: the Theme page in the Overlay tab, the Chromium runtime** → `ui/theme_page.rs`, `htmltheme/runtime.rs`.
+- **HTML themes: what a page may and may not do (blocking, sandbox, network)** → `crates/forza-web/src/{theme,browser,proxy,sandbox}.rs`. See [[themes]] ("Blocking", "The sandbox").
+- **HTML themes: the picture on the overlay (pacing, hide / show, fallback)** → `overlay/web.rs`.
+- **Docs for theme authors** → `docs/themes/` (start at its `README.md`).
 - **HUD overlay: start/stop, status, which monitor** → `app.rs:sync_overlay` /
   `sync_overlay_thread` / `attach_overlay`; `focus.rs:monitor_tick`.

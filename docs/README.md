@@ -20,8 +20,8 @@ The navigation reference — read these to move around the source efficiently.
 
 - [Dashboard](features/dashboard.md) — the draggable widget grid, Edit Mode, and every available widget.
 - [Minimap](features/minimap.md) — seasonal map rendering, north-up/heading-up, trails, waypoints.
-- [In-game HUD Overlay](features/overlay.md) — the click-through wlr-layer-shell HUD over FH6 (Linux/Wayland): widgets, race/drift detection, visibility, monitor detection, the Overlay tab, and the overlay thread's architecture.
-- [HTML themes: engine spike and the overlay side](features/themes.md) — what the app does with an HTML theme (config fields, helper host, pacing, hide / pause, fallback, proof) plus the I1 spike record: Chromium (CEF, offscreen, transparent) in a helper process (`crates/forza-web/`) feeding the overlay surface through shared memory, measured latency / CPU / sizes, how the CEF runtime reaches a source build, the D9 / D22 verdicts and the known gaps. Also the theme test mode (`--test-overlay`, `--screenshot`, `--scenario`): how the fake game plugs in, the no-config-writes guard, reload on change, the screenshot frame rule and its proof.
+- [In-game HUD Overlay](features/overlay.md) — the click-through HUD over FH6 (Wayland layer-shell, X11 / XWayland, Windows experimental): widgets, race/drift detection, visibility, monitor detection, the Overlay tab (including its **Theme** page), and the overlay thread's architecture.
+- [HTML themes (the feature reference)](features/themes.md) — how the HTML Renderer works, for people who work on the app: the `forza-web` helper (Chromium offscreen), its control protocol and shared-memory picture, host and supervisor, overlay pacing / hide / fallback, the data frame and data on request, theme settings and the settings page, the minimap for themes, the Chromium runtime, the sandbox and request blocking, the test mode and `--screenshot`, Windows, measurements and known limits. Theme *authors* read [themes/](themes/README.md) instead.
 - [Navigation](features/navigation.md) — routing core (`src/nav/`): route graph from the nav roads + road types, road-type filters, faster-roads/more-curves cost model, snapping, A*; the runtime (listener-thread tracker, `nav-route` worker, off-route / race / arrival / shared-destination rules, `nav::view()`); the drawing on the maps; the Viewer's navigation sidebar (layout, the N key), the mouse scheme (left marker, middle route, right menu; D108), config bridge, co-op sharing UI.
 - [features/onboarding.md](features/onboarding.md) — first-run setup guide (I17/D33): steps, first-run flag and why existing users don't see it, re-open from Setup, Forza Data Out screenshot
 - [Co-Op](features/coop.md) — shared telemetry over a cloudflared tunnel; remote players on the map.
@@ -39,12 +39,19 @@ The navigation reference — read these to move around the source efficiently.
 - [Gamepad](features/gamepad.md) — controller bindings for the global actions + the right-stick vector; evdev (xpad/xone/xpadneo) and XInput backends, why the physical pad.
 - [Hotkeys — Design Spec](features/hotkeys-design.md) — the design record + rationale behind the hotkeys feature (why evdev, why not a compositor API, the focus-gate rules).
 
-## themes/ — for people who write overlay themes
+## themes/ — the manual for people who write overlay themes
 
-- [Theme folders and `theme.json`](themes/manifest.md) — the folder layout, every `theme.json` field, installing a theme and when an install is refused.
-- [The data a theme receives](themes/data.md) — every field of `forza.data`: name, type, unit, meaning, when it is `null`.
-- [The `forza` script API](themes/api.md) — everything a theme page can use: `forza.version`, `forza.data` / `onData`, `forza.call` and its limits, and the minimap (`forza.minimap.set` / `clear` / `follow`: every field, below or above the page, what a theme cannot do, reload, test mode, no game install).
-- [Testing a theme without the game](themes/testing.md) — `--test-overlay`, `--scenario`, `--screenshot`: the fake game, live reload on file changes, one picture to a PNG with no display, exit codes.
+Self-contained: a theme author needs only this folder. Start at the README, then read the pages in this order.
+
+- [README](themes/README.md) — what a theme is and cannot do, the pages below, the shortest path, the words used, conventions.
+- [Getting started](themes/getting-started.md) — builds one theme from an empty folder: overlay page, settings page, minimap, data on request, installing and using it.
+- [Theme folders and `theme.json`](themes/manifest.md) — the folder layout, every `theme.json` field, installing a theme and every reason an install is refused.
+- [The `forza` script API](themes/api.md) — everything a page can use (data, data on request, `forza.call`, settings, the settings page, the minimap), version history, errors, timing, limits, and what is blocked and why.
+- [The data a theme receives](themes/data.md) — every field of the data object and of the data on request: type, unit, meaning, when it is `null`, update rate, coordinates, a real sample. (Tied to the code by tests.)
+- [Testing a theme without the game](themes/testing.md) — `--test-overlay`, `--screenshot`, the fake game second by second, reload on save, console output, exit codes, how it differs from the game, Windows.
+- [Recipes](themes/recipes.md) — eleven small complete themes (speedometer, shift light, lap timer, drift score, pause, units, notifications, co-op list, minimap frame, settings colour, route ahead).
+- [Limits and performance](themes/limits.md) — every size, rate and time-out, what is blocked and why, what a theme costs and how to keep it cheap.
+- [Troubleshooting and questions](themes/troubleshooting.md) — symptoms and what to do about them.
 
 ## protocol/ — the wire format
 
@@ -72,3 +79,8 @@ The navigation reference — read these to move around the source efficiently.
 - [Terminology](meta/TERMINOLOGY.md) — project vocabulary. Keep it current as terms appear.
 - [Project Notes](meta/project-notes.md) — cross-cutting domain facts (shift indicator, presets rule, FPS limiter) and what's deliberately not in V3.
 - [What's New](meta/whats-new.md) — the `unattended-testing` branch feature summary. (User-facing release notes are in the repo-root `CHANGELOG.md`.)
+
+## superpowers/specs/ — design records
+
+- [Profile Manager — Design](superpowers/specs/2026-07-16-profile-manager-design.md) — the original design of the Profile Manager (see [Profile Manager](features/profiles.md) for what shipped).
+- [Profile panel redesign — Design](superpowers/specs/2026-07-16-profile-panel-redesign-design.md) — the later redesign of the Settings tab's profile panel.

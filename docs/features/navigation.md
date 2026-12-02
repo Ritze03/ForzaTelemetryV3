@@ -406,6 +406,12 @@ the race road's width:* they never show together (the route is hidden in a race,
 | HUD Minimap | overlay thread | `overlay::render::Renderer::frame_at` calls `nav_fn()` (= `nav::view()`; the PNG harness swaps in a synthetic one, like `layers_fn`) once per frame **only while the minimap shows the route** (`minimap_on && map_layers.nav_route.on`), then `Hud::set_nav` -> `MapAnim::set_nav`. **No `HudSnapshot` field** (it would have to be forwarded by the UI thread, which stops while the game covers the window). |
 | Dashboard map, Viewer | UI thread | `ui::map_scene::draw` calls `nav::view()` itself (one lock and an `Arc` clone per frame). |
 
+A third reader is an **HTML theme** (see [themes.md](themes.md), `docs/themes/data.md`): the overlay
+thread's `htmltheme/data.rs` turns `nav::view()` into the `nav` object of the data frame (status, remaining
+and total distance, ETA, destination, `routeRev`, progress), and a theme that asks for `route` in its
+`theme.json` gets the line itself once per `NavLine::rev` (`htmltheme/statics.rs`). Themes never get the
+route's drawn road, only its points.
+
 Both then filter the view the same way (`paint2d::route_line` / `route_dest`): nothing when
 `nav_route.on` is off on that map, nothing in a race (`PausedRace`, where the runtime already sends
 no line: the belt to its braces) or after `Arrived`; the **pin** also stands while there is no route

@@ -6,7 +6,24 @@ about 60 times a second. In the page it is `forza.data` (the latest one) and
 its name, type, unit and meaning, and when it is `null`.
 
 The same object, with the same names, is what the app's test mode sends, so a theme built from
-this page behaves the same with fake data and with the game.
+this page behaves the same with fake data and with the game. Besides this object a theme can ask
+for **data on request** (roads, points of interest, race lines, the navigation route, the power
+curve), which is described [further down](#data-on-request); how the page reads all of it is on
+[the script API page](api.md).
+
+## How often, and from where
+
+| What | When it changes | Where it is worked out |
+|---|---|---|
+| `packet`, `extras`, `units`, `language`, `hud`, `nav`, `race`, `coop`, `session`, `car` | in **every** object, one object per telemetry packet: about **60 a second** while the game is driving | the app, from the game's packets and the user's settings |
+| `car.name`, `car.make`, `car.model` | when the car changes (looked up once) | the user's own game files |
+| `session.*` | every packet, measured by the app for the whole session | the app |
+| `roads`, `pois`, `raceLines`, `route`, `powerCurves` | **not** in the object: sent **once** after the page loaded and again only when they change | the app, on request, see [Data on request](#data-on-request) |
+
+There are **no objects** while the game is not sending packets (menus that stop the stream, a
+closed game): `forza.data` then keeps the last one, and `hud.connected` turns `false` two seconds
+after the last packet. If a page needs a value that moves smoothly at the screen's frame rate,
+interpolate between objects yourself; the app sends the game's values, not extra ones in between.
 
 ## How to read this page
 
@@ -66,6 +83,22 @@ this page behaves the same with fake data and with the game.
   object. `hud.connected` goes `false` two seconds after the last packet.
 - The axes of the car-local fields (`acceleration*`, `velocity*`, `angularVelocity*`) are
   X right, Y up, Z forward.
+
+## Coordinates and directions
+
+One world, used by the packet, the co-op players and every list of points:
+
+- **`x` and `z` lie on the ground, `y` is the height**, all in metres. Seen from above, the way the
+  app's maps draw it, **`x` grows to the right (east) and `z` grows up the map (north)**. A height
+  is in the same metres as `y`.
+- **Yaw is measured from the `z` direction, growing toward `x`**: `0` faces along `+z` (north on
+  the map), `π/2` along `+x` (east), and so on clockwise seen from above. It is in radians and can
+  be negative (about -π to π; wrap it yourself if you need 0 to 2π). A map that should turn with
+  the car rotates by `-yaw`.
+- **The car-local fields** (`acceleration*`, `velocity*`, `angularVelocity*`) are in the car's own
+  axes: X right, Y up, Z forward.
+- **Positions in the on-request kinds are the same world.** To draw them like the app's map, use
+  the same scale for both axes and flip `z` (screen `y` grows downward).
 
 ## `packet`: the game's data, unchanged
 
@@ -528,66 +561,77 @@ saved: after the app restarts the curve is empty until the user drives. All list
 | `powerCurves.torque` | list of numbers | Nm | The highest torque seen in each step. |
 | `powerCurves.boost` | list of numbers \| null | bar or PSI | The highest boost seen in each step, in `boostUnit`. `null` for a car without forced induction. |
 
-Sizes (the sample, and the real map of the game): see the "On-request data" section of
-`docs/features/themes.md`.
+### How big it is
+
+The sample (test mode and screenshots) is tiny: a few lines, nine points of interest, one race
+line. With `--real-map`, or in the game with the user's own game files, the numbers are these
+(measured on the real map, counted in the page, sizes of the JSON text):
+
+| Kind | What the real map gives | Size |
+|---|---|---|
+| `roads` | 1 506 lines, 39 805 points | 857 KB |
+| `pois` | 5 575 items in 38 categories | 644 KB |
+| `raceLines` | 176 lines, 182 118 points | 3.68 MB |
+| `route` | at most a few hundred points | under 10 KB |
+| `powerCurves` | 72 steps (1000 to 8100 rpm) | 2 KB |
+
+Each arrives within about 50 ms of being sent (`raceLines`, the largest, 45 ms; the small kinds
+under 1 ms). The page holds them as ordinary objects, so five real kinds add roughly 15 to 35 MB to
+the page's memory. A theme that draws them should draw them **once into a canvas** (or an SVG) when
+they arrive and move that picture, not rebuild 180 000 points every frame; see the shipped
+`example-data` theme.
 
 ## Example object
 
-A car in the second lap of a race, in third place, with one notification showing and one
-teammate in the room. The car has gone 231 km/h so far and has done its 0 to 100 and 100 to 200
-times. The user chose km/h, °C and bar.
+All of these were captured from the app's own test mode (`--screenshot` with the scenarios
+described on [the testing page](testing.md#the-fake-game-second-by-second)) and are **shortened**:
+long lists are cut to their first entries and the numbers are rounded to four decimals. The values
+are made up by the test mode (a fake car, a fake track); the shape and the names are exactly the
+real ones.
+
+### The whole object: the second lap of a race (`race`, 20 s)
 
 ```json
 {
   "v": 1,
-  "time": 1042.318,
+  "time": 20,
   "packet": {
-    "isRaceOn": 1, "timestampMs": 482113,
-    "engineMaxRpm": 8200.0, "engineIdleRpm": 900.0, "currentEngineRpm": 6350.5,
-    "accelerationX": 0.8, "accelerationY": -0.2, "accelerationZ": 3.1,
-    "velocityX": 0.1, "velocityY": 0.0, "velocityZ": 41.2,
-    "angularVelocityX": 0.01, "angularVelocityY": -0.05, "angularVelocityZ": 0.0,
-    "yaw": 1.92, "pitch": 0.02, "roll": -0.01,
-    "normalizedSuspensionTravelFl": 0.46, "normalizedSuspensionTravelFr": 0.52,
-    "normalizedSuspensionTravelRl": 0.44, "normalizedSuspensionTravelRr": 0.48,
-    "tireSlipRatioFl": 0.03, "tireSlipRatioFr": 0.02, "tireSlipRatioRl": 0.08, "tireSlipRatioRr": 0.07,
-    "wheelRotationSpeedFl": 128.4, "wheelRotationSpeedFr": 128.1,
-    "wheelRotationSpeedRl": 129.0, "wheelRotationSpeedRr": 128.8,
+    "isRaceOn": 1, "timestampMs": 20000, "engineMaxRpm": 8200, "engineIdleRpm": 900, "currentEngineRpm": 6236.3174, "numCylinders": 6,
+    "accelerationX": -24.9588, "accelerationY": 0.0142, "accelerationZ": -0.0021, "velocityX": 0, "velocityY": 0.1, "velocityZ": 54.7579,
+    "angularVelocityX": 0, "angularVelocityY": -0.4558, "angularVelocityZ": 0, "yaw": -1.2554, "pitch": 0.012, "roll": 0.052,
+    "positionX": -8468.585, "positionY": 19.2239, "positionZ": 6787.434, "speed": 54.7579, "distanceTraveled": 3176.2603,
+    "normalizedSuspensionTravelFl": 0.335, "normalizedSuspensionTravelFr": 0.6763, "normalizedSuspensionTravelRl": 0.2711, "normalizedSuspensionTravelRr": 0.7311,
+    "suspensionTravelMetersFl": 0.0503, "suspensionTravelMetersFr": 0.1014, "suspensionTravelMetersRl": 0.0407, "suspensionTravelMetersRr": 0.1097,
+    "tireSlipRatioFl": 0, "tireSlipRatioFr": 0, "tireSlipRatioRl": 0, "tireSlipRatioRr": 0,
+    "tireSlipAngleFl": -0.2995, "tireSlipAngleFr": -0.2995, "tireSlipAngleRl": -0.2995, "tireSlipAngleRr": -0.2995,
+    "tireCombinedSlipFl": 0.2995, "tireCombinedSlipFr": 0.2995, "tireCombinedSlipRl": 0.2995, "tireCombinedSlipRr": 0.2995,
+    "wheelRotationSpeedFl": 161.0538, "wheelRotationSpeedFr": 161.0538, "wheelRotationSpeedRl": 161.0505, "wheelRotationSpeedRr": 161.0505,
     "wheelOnRumbleStripFl": 0, "wheelOnRumbleStripFr": 0, "wheelOnRumbleStripRl": 0, "wheelOnRumbleStripRr": 0,
     "wheelInPuddleFl": 0, "wheelInPuddleFr": 0, "wheelInPuddleRl": 0, "wheelInPuddleRr": 0,
-    "surfaceRumbleFl": 0.1, "surfaceRumbleFr": 0.1, "surfaceRumbleRl": 0.1, "surfaceRumbleRr": 0.1,
-    "tireSlipAngleFl": 0.04, "tireSlipAngleFr": 0.05, "tireSlipAngleRl": 0.06, "tireSlipAngleRr": 0.06,
-    "tireCombinedSlipFl": 0.05, "tireCombinedSlipFr": 0.05, "tireCombinedSlipRl": 0.1, "tireCombinedSlipRr": 0.09,
-    "suspensionTravelMetersFl": 0.05, "suspensionTravelMetersFr": 0.06,
-    "suspensionTravelMetersRl": 0.05, "suspensionTravelMetersRr": 0.05,
-    "carOrdinal": 3114, "carClass": 4, "carPerformanceIndex": 812, "drivetrainType": 2, "numCylinders": 6,
-    "carGroup": 12, "smashableVelDiff": 0.0, "smashableMass": 0.0,
-    "positionX": -1204.5, "positionY": 96.2, "positionZ": 2310.7,
-    "speed": 41.3, "power": 312000.0, "torque": 520.0,
-    "tireTempFl": 176.0, "tireTempFr": 179.5, "tireTempRl": 181.2, "tireTempRr": 183.0,
-    "boost": 14.5, "fuel": 0.72, "distanceTraveled": 18420.0,
-    "bestLap": 88.412, "lastLap": 89.003, "currentLap": 31.27, "currentRaceTime": 120.3,
-    "lapNumber": 1, "racePosition": 3,
-    "accel": 255, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 4,
-    "steer": -12, "normalizedDrivingLine": 5, "normalizedAiBrakeDifference": 0
+    "surfaceRumbleFl": 0.0961, "surfaceRumbleFr": 0.0997, "surfaceRumbleRl": 0.1499, "surfaceRumbleRr": 0.1082,
+    "tireTempFl": 177.3854, "tireTempFr": 222.3854, "tireTempRl": 182.7715, "tireTempRr": 227.7715,
+    "carOrdinal": 1731, "carClass": 4, "carPerformanceIndex": 812, "drivetrainType": 2, "carGroup": 1,
+    "smashableVelDiff": 0, "smashableMass": 0, "power": 114300.18, "torque": 175.021, "boost": 1.1753, "fuel": 0.9182,
+    "bestLap": 15.5495, "lastLap": 15.5495, "currentLap": 1.4505, "currentRaceTime": 17, "lapNumber": 1, "racePosition": 4,
+    "accel": 76, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 5, "steer": -13, "normalizedDrivingLine": 7, "normalizedAiBrakeDifference": 0
   },
   "extras": {
     "lap": 2,
-    "position": 3,
-    "gear": "4",
-    "maxRpm": 8200.0,
-    "speed": 148.7,
-    "tireTemp": { "fl": 80.0, "fr": 81.9, "rl": 82.9, "rr": 83.9 },
-    "power": 424.2,
-    "powerKw": 312.0,
-    "boost": 1.0,
-    "currentLapTime": 31.27,
-    "bestLapTime": 88.412,
-    "lastLapTime": 89.003,
+    "position": 4,
+    "gear": "5",
+    "maxRpm": 8200,
+    "speed": 197.1285,
+    "tireTemp": {"fl": 80.7697, "fr": 105.7697, "rl": 83.762, "rr": 108.762},
+    "power": 155.4049,
+    "powerKw": 114.3002,
+    "boost": 0.081,
+    "currentLapTime": 1.4505,
+    "bestLapTime": 15.5495,
+    "lastLapTime": 15.5495,
     "carClass": "S1",
     "drivetrain": "AWD"
   },
-  "units": { "speed": "km/h", "temperature": "°C", "boost": "bar", "power": "PS", "torque": "Nm" },
+  "units": {"speed": "km/h", "temperature": "°C", "boost": "bar", "power": "PS", "torque": "Nm"},
   "language": "en",
   "hud": {
     "mode": "race",
@@ -595,25 +639,25 @@ times. The user chose km/h, °C and bar.
     "connected": true,
     "paused": false,
     "hidden": false,
-    "redlineRpm": 7800.0,
-    "shiftRpm": 7600.0,
-    "lapDelta": -0.42,
-    "gearboxMode": "sport",
+    "redlineRpm": 6970,
+    "shiftRpm": 7626,
+    "lapDelta": -2.6987,
+    "gearboxMode": null,
     "drift": null,
     "events": {
-      "placeChange": { "gained": true, "ageSeconds": 6.8 },
-      "lapCompletedAgeSeconds": 31.3,
-      "gearChangedAgeSeconds": 0.9,
+      "placeChange": {"gained": false, "ageSeconds": 1},
+      "lapCompletedAgeSeconds": 1.45,
+      "gearChangedAgeSeconds": 1.25,
       "pausedForSeconds": null
     },
     "notifications": [
-      { "id": 12, "group": "gearboxMode", "text": "Gearbox: Sport", "kind": "info", "ageSeconds": 0.4 }
+      {"id": 2, "group": "backfire", "text": "Backfire: OFF", "kind": "off", "ageSeconds": 2}
     ],
     "notificationTtlSeconds": 2.5
   },
   "nav": {
     "active": false,
-    "status": "idle",
+    "status": "pausedRace",
     "remainingMeters": null,
     "totalMeters": null,
     "etaSeconds": null,
@@ -621,55 +665,230 @@ times. The user chose km/h, °C and bar.
     "routeRev": null,
     "progress": null
   },
-  "race": null,
+  "race": {"route": 9001, "certain": true},
   "coop": {
     "inSession": true,
     "players": [
       {
-        "name": "Mate", "hue": 200.0, "color": "#6bdafd",
-        "x": -1190.2, "y": 96.0, "z": 2290.1, "heading": 1.9, "paused": false
+        "name": "Player 2",
+        "hue": 25,
+        "color": "#fdbb6b",
+        "x": -8546.473,
+        "y": 20,
+        "z": 6660.0474,
+        "heading": 1.6129,
+        "paused": false
+      },
+      {
+        "name": "Player 3",
+        "hue": 200,
+        "color": "#6bdafd",
+        "x": -8555.828,
+        "y": 20,
+        "z": 6673.5474,
+        "heading": 1.6874,
+        "paused": false
+      },
+      {
+        "name": "Player 4",
+        "hue": 300,
+        "color": "#fd6bfd",
+        "x": -8543.36,
+        "y": 20,
+        "z": 6805.4272,
+        "heading": -1.2937,
+        "paused": false
       }
     ]
   },
   "session": {
-    "maxSpeed": 231.4,
-    "maxPower": 428.9,
-    "maxPowerKw": 315.4,
-    "maxTorque": 531.0,
-    "maxBoost": 1.1,
+    "maxSpeed": 197.1285,
+    "maxPower": 530.2517,
+    "maxPowerKw": 389.9996,
+    "maxTorque": 636.9503,
+    "maxBoost": 1.3358,
     "gForce": {
-      "current": { "lateral": 0.08, "longitudinal": 0.32, "vertical": -0.02 },
-      "peak": { "lateral": -1.21, "longitudinal": 0.35 },
-      "max": { "lateral": 1.21, "longitudinal": 0.9, "vertical": null }
+      "current": {"lateral": -2.5442, "longitudinal": -0.0002, "vertical": 0.0014},
+      "peak": {"lateral": -7.004, "longitudinal": 0.1833},
+      "max": {"lateral": 7.004, "longitudinal": 0.1917, "vertical": null}
     },
     "sprint": {
-      "zeroToHundred": 3.42,
-      "hundredToTwoHundred": 7.9,
+      "zeroToHundred": 2.25,
+      "hundredToTwoHundred": null,
       "twoHundredToThreeHundred": null,
       "threeHundredToFourHundred": null,
       "fourHundredToFiveHundred": null
     }
   },
-  "car": {
-    "ordinal": 3114,
-    "name": "Acme Roadster",
-    "make": "Acme",
-    "model": "Roadster"
-  }
+  "car": {"ordinal": 1731, "name": "Example Test Coupe", "make": "Example", "model": "Test Coupe"}
 }
 ```
 
-In a drift event `hud.mode` is `"drift"`, the three `extras` lap times are `null`, and
-`hud.drift` is filled in instead of being `null`:
+Things worth noticing in it: `packet.lapNumber` is `1` and `extras.lap` is `2` (the quirk above);
+`extras.speed` is `packet.speed` times 3.6 (the user chose km/h); `extras.tireTemp.fl` is
+`packet.tireTempFl` converted from °F to °C; `extras.boost` is `packet.boost` (1.1753 PSI) in bar;
+`hud.drift` is `null` and `hud.mode` is `"race"`; `nav.status` is `"pausedRace"` because
+navigation rests in a race; `race.route` is `9001`, the id of the one race line of the sample; the
+three `coop.players` are made-up teammates.
+
+### `hud.drift` in a drift event (`drift`, 16 s)
+
+`hud.mode` is `"drift"` then, the three `extras` lap times are `null`, and `hud.drift` is an
+object:
 
 ```json
-"drift": {
-  "score": 4210.0,
-  "best": 9800.0,
-  "windowAgeSeconds": 1.2,
-  "intervalSeconds": 3.0,
-  "chip": { "gain": 640.0, "ageSeconds": 4.5 },
-  "lastRiseAgeSeconds": 0.1
+{
+  "score": 6300,
+  "best": 6300,
+  "windowAgeSeconds": 0.8333,
+  "intervalSeconds": 5,
+  "chip": {"gain": 2714.6667, "ageSeconds": 0.8167},
+  "lastRiseAgeSeconds": 0
+}
+```
+
+### `hud.notifications` (`freeroam`, 5 s)
+
+```json
+[
+  {"id": 2, "group": "backfire", "text": "Backfire: ON", "kind": "on", "ageSeconds": 2.4}
+]
+```
+
+### `nav` while a route is followed (`freeroam`, 5 s) and after arriving (`freeroam`, 14 s)
+
+```json
+{
+  "active": true,
+  "status": "ok",
+  "remainingMeters": 717.4684,
+  "totalMeters": 1076.2026,
+  "etaSeconds": 28.6987,
+  "sharedBy": null,
+  "routeRev": 1,
+  "progress": {"segment": 7, "t": 0.6667}
+}
+```
+
+```json
+{
+  "active": false,
+  "status": "arrived",
+  "remainingMeters": null,
+  "totalMeters": null,
+  "etaSeconds": null,
+  "sharedBy": null,
+  "routeRev": null,
+  "progress": null
+}
+```
+
+### The five kinds on request
+
+Each is shown with its first entries only: `roads.lines` is cut to three lines and each line to its
+first two points (four numbers), `pois.items` to three items, and `route`, `raceLines` and
+`powerCurves` to their first points. A list of points is flat, `[x0, z0, x1, z1, ...]`, with one
+`heights` entry per point.
+
+**`roads`**
+
+```json
+{
+  "source": "sample",
+  "lines": [
+    {"type": "crosscountry", "points": [-8660, 6858, -8840, 7068], "heights": [22.2, 19.6]},
+    {"type": "other", "points": [-8640, 6648, -8710, 6588], "heights": [22.4, 22.1]},
+    {"type": "offroad", "points": [-8867.1, 7147.2, -8899.2, 7115.1], "heights": [20.6, 21.7]}
+  ]
+}
+```
+
+**`pois`**
+
+```json
+{
+  "source": "sample",
+  "items": [
+    {
+      "category": "car_meet",
+      "name": "carmeet_sample",
+      "number": null,
+      "x": -8790,
+      "y": 22.4,
+      "z": 6778,
+      "gate": null
+    },
+    {
+      "category": "fast_travel",
+      "name": "fasttravel_sample",
+      "number": null,
+      "x": -8500,
+      "y": 18.9,
+      "z": 6568,
+      "gate": null
+    },
+    {
+      "category": "barn_find",
+      "name": "barnfind_sample",
+      "number": null,
+      "x": -8230,
+      "y": 21,
+      "z": 6888,
+      "gate": null
+    }
+  ]
+}
+```
+
+**`raceLines`** (the real map has 176 of them; the sample's one line has 97 points)
+
+```json
+{
+  "source": "sample",
+  "items": [
+    {
+      "id": 9001,
+      "circuit": true,
+      "closed": true,
+      "class": "asphaltCircuit",
+      "lengthMeters": 597.6,
+      "start": {"x": -8420.9, "y": 16, "z": 6738},
+      "finish": {"x": -8420.9, "y": 16, "z": 6738},
+      "points": [-8420.9, 6738, -8421.8, 6744.2],
+      "heights": [16, 16]
+    }
+  ]
+}
+```
+
+**`route`**
+
+```json
+{
+  "source": "sample",
+  "rev": 1,
+  "destination": {"x": -7548, "z": 7111, "source": "local", "sharedBy": null},
+  "totalMeters": 1076.2,
+  "points": [-8540, 6738, -8500.2, 6763.7],
+  "heights": [20, 20],
+  "types": ["unset", "unset"]
+}
+```
+
+**`powerCurves`** (the sample car has a turbo, so `boost` is a list)
+
+```json
+{
+  "source": "sample",
+  "carOrdinal": 1731,
+  "stepRpm": 100,
+  "forcedInduction": true,
+  "boostUnit": "bar",
+  "rpm": [1000, 1100, 1200],
+  "power": [48.2, 56, 64.2],
+  "powerKw": [35.5, 41.2, 47.2],
+  "torque": [338.7, 357.6, 375.6],
+  "boost": [0.06, 0.07, 0.08]
 }
 ```
 

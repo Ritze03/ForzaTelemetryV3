@@ -52,6 +52,17 @@ Power Graph widget reads — one control set, rendered by `power_curve::options_
   been detected for the current car, keeps boost visible even after "Clear live"
   wipes the data — so clearing between pulls doesn't hide the chart again.
 
+### Also read by HTML themes
+
+A theme that lists `powerCurves` in its `theme.json` gets the curve of the current car once, and again when it
+changed, as `forza.powerCurves` (`docs/themes/data.md`). It is **not** this tab's capture: the overlay thread
+records its own `PowerCapture` (`overlay/web.rs:Feed::observe`) with the same rules (moving, full throttle,
+highest value per bucket, a new car starts a new curve) at a fixed 100 RPM step, because the UI loop stops
+while the game covers the window and the tab's `power_curve_step` is a user setting a theme should not depend
+on. It is only recorded while a theme that asked for it runs, and resent at most every 2 seconds while a pull
+adds points. Boost is converted to bar or PSI by the same unit choice as the Dashboard. In the test mode the
+theme gets a fixed sample curve.
+
 ### Forced-induction detection internals
 
 One rule, `boost_visible()` in `src/listeners/power_capture.rs`, used by all three

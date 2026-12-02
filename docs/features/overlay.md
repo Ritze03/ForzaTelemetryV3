@@ -8,7 +8,11 @@ Windows Subsystem for Linux.
 
 Code: `src/overlay/` (runtime: Wayland, EGL, frame pacing, the snapshot type), `src/hud/`
 (pure draw code), `src/listeners/hud.rs` + `lap_trace.rs` (the data), `src/ui/overlay_tab.rs`
-(settings), `src/minimap.rs` (shared map maths), `OverlayConfig` in `src/config.rs`. The
+(settings), `src/minimap.rs` (shared map maths), `OverlayConfig` in `src/config.rs`. The **HTML
+Renderer** (a theme draws the HUD instead of `src/hud/`) is `src/overlay/web.rs` (the overlay side),
+`src/htmltheme/` (the app's side: theme store, helper host, data, settings, test mode),
+`crates/forza-web/` (the Chromium helper) and `src/ui/theme_page.rs` (its page in the Overlay tab);
+see [`themes.md`](themes.md), and `docs/themes/` for the people who write themes. The
 original plan with every decision (D1–D28) is in `.claude/teamlead/plan/wsl-overlay.md`.
 
 ## Platform support
@@ -102,10 +106,10 @@ pipeline, focus-only, pause hiding and the Hide HUD hotkey are the same code as 
 Windows module is just another surface backend with the same `OverlayHandle` API (`app.rs`'s
 `#[cfg(any(linux, windows))]` code drives either).
 
-**HTML themes on Windows (I19, experimental, untested).** `win32.rs` drives the same `WebHub` as the
+**HTML themes on Windows (experimental, untested).** `win32.rs` drives the same `WebHub` as the
 Linux backends (`overlay/web.rs`), drawing the theme's picture into the offscreen FBO before the
 readback, under the same fade; the minimap a theme asks for and the fallback to the built-in HUD
-work as on Linux. What is different, and why, is in `docs/features/themes.md` "Windows (I19)". The
+work as on Linux. What is different, and why, is in `docs/features/themes.md`, section 12 (Windows). The
 Theme page says "experimental" on Windows.
 
 **Render path.** `Renderer` (egui + `egui_glow`) draws into an **offscreen FBO** on a private
@@ -965,14 +969,14 @@ module's on/off is the frame card's; the card is greyed with the overlay or the 
 - **Rebinding:** the Hide HUD button arms the shared `ForzaApp::capture_rebind` (Esc cancels,
   Backspace clears to "Not set"); see [[hotkeys]].
 
-### The Theme page (`src/ui/theme_page.rs`, plan step I12)
+### The Theme page (`src/ui/theme_page.rs`)
 
 The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`). Five cards:
 **Renderer**, **Theme** (left column), **Chromium runtime**, **Test mode** (right column): always
 two columns, at every width (it used to get a third column from 1100 px), and **Theme settings**
-full width below them (I16, below).
+full width below them (below).
 *Why two:* the runtime and test cards are short, and the user wants the runtime on the right. On a system
-without an HTML renderer (not Linux yet) the page is one card saying so. `ThemePage` (a field of
+without an HTML renderer (neither Linux nor Windows) the page is one card saying so. `ThemePage` (a field of
 `ForzaApp`) holds UI state only; what the controls write is `overlay.renderer`, `overlay.theme` and
 `theme_network`, which the running overlay follows like any other setting (no Apply button).
 
@@ -982,7 +986,7 @@ without an HTML renderer (not Linux yet) the page is one card saying so. `ThemeP
 | **Status line** (HTML Renderer only) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (`Off` = "The theme starts when the game sends data.", `Starting` = "The theme is starting…", running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). *Why `Off` says that:* the overlay thread follows the settings (and starts the helper) only once a telemetry packet has made a snapshot, so with the HTML renderer chosen and the runtime ready the state stays `Off` until the game sends data; "starting" would be untrue for as long as the game is not running. No new state was needed: `Starting` means a helper is wanted and (being) started. |
 | **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the three embedded themes, `example`, `example-minimap` and `example-data`, are installed on first visit of the page (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
 | **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |
-| **Theme settings** card (I16, D5, D13), full width below the columns | The selected theme's own settings page (`pages.settings`), drawn by the Chromium helper and shown as a picture with mouse, scroll and typing forwarded to it (`ui/settings_view.rs`, design in [`themes.md`](themes.md) "The settings page in the Theme page (I16)"). A change is saved by the theme's settings store and reaches the running overlay at once. It works with either renderer and without the game. The helper starts when the card is first drawn and stops 1.5 s after it is not drawn any more (other tab or page, other theme). States: no settings page / helper missing / runtime missing / downloading / starting / running / failed with **Retry** / the page tried to reach the internet. Under the picture one hint line: "Click the page to use it with mouse and keyboard." or, while it has the keys, "Typing goes to the page. Press Esc or click outside it to use the app's keys again." *Why full width and not in the left column below the Theme card:* a settings page wants room (the left column is 330 px at the window minimum, and the right column would stay empty below a tall card); the page's own layout adapts to its width (the example has two columns of settings from 900 px and one below, its labels go above the controls under 340 px). The page is the width of the card and **as high as its own content** (the page reports its height; 120 px at least, 70 % of the window and at least 240 px at most, beyond which it scrolls inside the card), so a short page leaves no empty area and the whole card fits the window; it starts at 360 px and settles within about a tenth of a second. *Why:* a fixed share of the window left part of the card empty for a short page and pushed its lower end below the window. **The wheel** over the page scrolls the page while it can scroll that way and the tab otherwise (page not scrollable, or at its top / bottom), so the full-width card is never a dead zone for the tab's scrolling. Details and rules: [`themes.md`](themes.md) "Height and wheel (row 288)". |
+| **Theme settings** card (D5, D13), full width below the columns | The selected theme's own settings page (`pages.settings`), drawn by the Chromium helper and shown as a picture with mouse, scroll and typing forwarded to it (`ui/settings_view.rs`, design in [`themes.md`](themes.md) section 7, "The settings page in the Theme page"). A change is saved by the theme's settings store and reaches the running overlay at once. It works with either renderer and without the game. The helper starts when the card is first drawn and stops 1.5 s after it is not drawn any more (other tab or page, other theme). States: no settings page / helper missing / runtime missing / downloading / starting / running / failed with **Retry** / the page tried to reach the internet. Under the picture one hint line: "Click the page to use it with mouse and keyboard." or, while it has the keys, "Typing goes to the page. Press Esc or click outside it to use the app's keys again." *Why full width and not in the left column below the Theme card:* a settings page wants room (the left column is 330 px at the window minimum, and the right column would stay empty below a tall card); the page's own layout adapts to its width (the example has two columns of settings from 900 px and one below, its labels go above the controls under 340 px). The page is the width of the card and **as high as its own content** (the page reports its height; 120 px at least, 70 % of the window and at least 240 px at most, beyond which it scrolls inside the card), so a short page leaves no empty area and the whole card fits the window; it starts at 360 px and settles within about a tenth of a second. *Why:* a fixed share of the window left part of the card empty for a short page and pushed its lower end below the window. **The wheel** over the page scrolls the page while it can scroll that way and the tab otherwise (page not scrollable, or at its top / bottom), so the full-width card is never a dead zone for the tab's scrolling. Details and rules: [`themes.md`](themes.md) "Height and wheel (row 288)". |
 | **Open themes folder** | `htmltheme::themes_dir()` in the system file manager (`map_data::open_folder`, created if missing). One line says how to install: copy the folder there, or `--install-theme <folder or .zip>`. No file dialog (D14). |
 | **Chromium runtime** card | The runtime and the helper, see below. |
 | **Test mode** card | Scenario drop-down (All, Free roam, Race, Drift, Pause) and **Start test mode** / **Stop test mode**, see below. |
@@ -1005,7 +1009,7 @@ only while the renderer is Internal and no test window runs, behind the app's in
 that variable and offers no download; when `host::find_helper` fails it says the helper `forza-web`
 was not found and that it ships next to the app (there is nothing to download for it).
 
-**Reasons are in the UI's language (F286).** Every reason the app itself builds for the Theme page and
+**Reasons are in the UI's language.** Every reason the app itself builds for the Theme page and
 the settings card goes through `tr()` with a German value, the variable parts inserted with
 `.replace("{name}", ...)` as the install errors do: `host::find_helper` / `find_runtime` and their
 reasons, the fallback reasons (`give_up`: page missing, page did not load, "N starts in a row

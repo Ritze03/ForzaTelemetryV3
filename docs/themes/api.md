@@ -1,7 +1,13 @@
 # The `forza` script API
 
-Every overlay page gets one global object, **`forza`**, before any of its own scripts run. This
-page lists all of it. API version: **1.3** (`forza.version`).
+This page covers everything a theme page can call: the global object **`forza`**, with its data,
+the data on request, calls to the app, the theme's settings and settings page, and the minimap,
+and then the errors you can get, the timing, the limits, and what a page cannot do and why. The
+data's fields are on [the data page](data.md); how to run a theme is on [the testing page](testing.md).
+
+Every page of a theme gets one global object, **`forza`**, before any of its own scripts run.
+API version: **1.3** (`forza.version`). A **Promise** below is the browser's ordinary Promise:
+use `.then` or `await`, and `.catch` for a refused call.
 
 ```
 forza.version                         "1.3"
@@ -21,10 +27,25 @@ forza.settings.reset()                delete all of them; a Promise
 forza.settings.onChange(callback)     called after every change; returns unsubscribe()
 ```
 
-`forza` is frozen: it cannot be replaced or extended, and nothing else the app uses is reachable
-from the page. Version 1.1 **added** `forza.minimap`, version 1.2 **added** `forza.settings` and
-version 1.3 **added** the data on request (`forza.roads` and the others, `forza.onRequested`); a
-theme written for an older version works unchanged.
+`forza` is frozen: it cannot be replaced or extended (`window.forza = …` does nothing), and
+nothing else the app uses is reachable from the page.
+
+## Version history
+
+The version only grows by **adding**; a theme written for an older version works unchanged on a
+newer app. To use a member that is newer than the oldest app you want to support, check
+`forza.version` (a text such as `"1.3"`) or the member itself (`forza.settings` is `undefined`
+before 1.2).
+
+| Version | Added |
+|---|---|
+| 1.0 | `forza.version`, `forza.data`, `forza.onData`, `forza.call`. |
+| 1.1 | `forza.minimap` (`set`, `clear`, `follow`): the app draws its minimap where the page says. |
+| 1.2 | `forza.settings` (`values`, `set`, `remove`, `reset`, `onChange`) and the theme's settings page (`pages.settings`). |
+| 1.3 | Data on request: `theme.json` `"data"`, `forza.roads`, `forza.pois`, `forza.raceLines`, `forza.route`, `forza.powerCurves` and `forza.onRequested`; and the data object's fields `race`, `nav.routeRev` and `nav.progress`. |
+
+The data object has its own version, `v` (currently `1`), which changes only when something that
+exists changes in a way that could break a theme; new fields do not change it.
 
 ## `forza.data` and `forza.onData`
 
@@ -566,3 +587,120 @@ Without `follow`, the same with `set`:
 forza.minimap.set({ x: 40, y: 40, width: 320, height: 220, radius: 28, layer: "below" })
   .catch((e) => console.error(e.message));
 ```
+
+
+## Errors
+
+What can go wrong in a call, and what you see. Nothing a page does can crash the app: every
+refusal is an `Error` in your page or a line in the console.
+
+| Where | When | You get |
+|---|---|---|
+| `forza.onData(cb)` | `cb` is not a function | throws `TypeError: forza.onData: callback must be a function` |
+| `forza.onRequested(kind, cb)` | `kind` is not one of the five names | throws `TypeError: forza.onRequested: the kind must be one of roads, pois, raceLines, route, powerCurves` |
+| | `cb` is not a function | throws `TypeError: forza.onRequested: callback must be a function` |
+| a callback you gave to `onData`, `onRequested` or `settings.onChange` | it throws | the error is printed with `console.error`; the other callbacks still run |
+| `forza.call(name, payload)` | `name` is not a non-empty text | the Promise rejects with `TypeError: forza.call: name must be a non-empty string` |
+| | the payload cannot be turned into JSON (a cycle, a `BigInt`) | rejects with the error `JSON.stringify` threw |
+| | the message is over 256 KiB | rejects with `RangeError: forza.call: message too big (limit 256 KiB)` |
+| | nested over 126 levels | rejects with `the message could not be read: nested too deep (at most 126 levels)` |
+| | more than 500 calls in a second | rejects at once with `rate limited: too many forza.call messages` |
+| | no answer within 30 s | rejects with `Error: forza.call: no answer from the app` |
+| | a `name` the app does not know | rejects with `unknown call` |
+| `forza.minimap.set(placement)` | the placement is wrong | rejects with an `Error` that says what is wrong (see [Clamping, refusing and warnings](#clamping-refusing-and-warnings)); the map stays as it was |
+| `forza.minimap.follow(el, opts)` | `el` is not an element | throws `TypeError: forza.minimap.follow: the first argument must be a DOM element` |
+| | the placement is refused later | printed with `console.error`; following goes on |
+| `forza.settings.set(…)` | no value, or a value JSON cannot hold (`undefined`, a function, a symbol) | rejects with a `TypeError` (`forza.settings.set(name, value): the value is missing`, `forza.settings.set: the value of "x" is undefined, which JSON cannot hold (use remove() to delete a setting)`) |
+| | not a name and a value, nor an object | rejects with `TypeError: forza.settings.set: pass (name, value) or an object of name: value pairs` |
+| | over a limit | rejects with an `Error` that names the limit, see [Limits and errors](#limits-and-errors) |
+| `forza.settings.remove(x)` | `x` is not a text or a list of texts | rejects with `TypeError: forza.settings.remove: pass a name or a list of names (strings)` |
+| `forza.settings.onChange(cb)` | `cb` is not a function | throws `TypeError: forza.settings.onChange: callback must be a function` |
+
+A rejected Promise that nobody handles is printed in the console as an uncaught error. Add
+`.catch(() => {})` to a call whose answer you do not use, or `.catch(console.error)` while you
+are working on it.
+
+## Timing and order
+
+- **Data object rate.** One per telemetry packet, about **60 a second** while the game is driving.
+  There are none in menus, while the game is paused or loading, and none when the HUD is hidden.
+  The last object stays in `forza.data`; `hud.connected` becomes `false` two seconds after the
+  last packet.
+- **The page may see fewer than the app sends.** The app sends every packet; the helper keeps
+  **only the newest** one it has not yet delivered, and delivers the next one only after the page
+  has taken the previous one (it waits at most one second). A page whose callback is slow therefore
+  skips objects, never queues them: when you see time jump, that is why. Measured: a burst of
+  3000 frames delivered 29, in order, the last one included.
+- **Callbacks run on the page's main thread**, once per delivered object, in the order they were
+  registered, before the browser draws the next frame.
+- **First data.** `forza.data` is `null` until the first object arrives; a page that is reloaded
+  after data had arrived starts with the latest one. `forza.settings.values` is already filled when
+  your first script runs.
+- **Data on request** arrives once after the page has loaded (in the test mode, within a fraction of
+  a second), in no fixed order, and not necessarily after the first data object; draw again when a
+  kind arrives. See [Data on request](#data-on-request).
+- **Latency.** From the packet to the picture on screen: **5 to 14 ms** in the middle (1080p, a
+  small theme, a debug build of the app), set by where the packet falls in the helper's own 60 Hz
+  frame. The picture is made at most once per packet, never per monitor refresh: a page that
+  ignores the data and does not animate produces no new picture.
+- **While the overlay is hidden** (the Hide HUD key, a paused game, a game that is not in front if
+  the user chose that) the page is **paused**: `requestAnimationFrame` stops, nothing is drawn and
+  data objects are discarded, not kept. After it is shown again the first picture is held back for
+  about 50 ms until the first new data object has been handled, so the page never shows values that
+  are seconds old. Do not run work that must keep going while hidden; recompute from the data.
+- **Fading.** The app fades the whole picture in and out itself (about 160 ms in), so a theme does
+  not need its own fade for the overlay to appear and disappear.
+- **Page size.** Your page is laid out at the size of the screen the overlay is on (for example
+  1920 x 1080 CSS pixels; `devicePixelRatio` is 1). The page is resized when the screen's size
+  changes. Pictures up to 7680 x 4320 are supported.
+- **Clocks.** `forza.data.time` is the app's clock and only differences mean something; ages
+  (`…AgeSeconds`) are "seconds ago". `performance.now()` and `Date` are the browser's.
+
+## Limits
+
+The numbers in one place; the reasons and the rest of the limits are in [Limits and
+performance](limits.md).
+
+| What | Limit |
+|---|---|
+| One `forza.call` message | 256 KiB, nested at most 126 levels, 500 calls a second, 30 s to answer |
+| The settings object (as JSON) | 256 KiB, 512 names, a name at most 128 bytes, a value nested at most 32 levels |
+| Minimap placement | `x` and `y` within ±32768, `width` and `height` 20 to 2000, `zoom` 50 to 6000, `angle` 5 to 80, `poiCategories` at most 64 names; out of range numbers are clamped and reported |
+| Console lines that reach the terminal | 200 a second; the rest are dropped without a message |
+| One theme | 256 MiB, 10000 files and folders; one served file at most 64 MiB |
+
+## What the page cannot do, and why
+
+A theme is JavaScript that someone else wrote, running on the user's computer next to a game. The
+app therefore gives the page a **web browser with the doors locked**, and the user decides which
+doors open. These are fixed by the app; a theme cannot ask for more.
+
+| The page cannot | What happens | Why |
+|---|---|---|
+| Load anything from the network (`http:`, `https:`, `ws:`, `wss:`), unless the user allows it for this theme | The request fails (`Failed to fetch`, or a broken image) and the console says it violates the Content Security Policy. With the permission, only addresses outside this computer and the local network work; a refused one is printed as a `blocked` line. | The data object holds the user's driving and co-op player names. |
+| Reach this computer or the local network (`127.0.0.1`, `localhost`, `192.168.x.x`, names such as `router`) | Refused, also with the network allowed. | A page must not probe the user's network. |
+| Read files (`file:`) or anything outside the theme folder | Refused. | The only files that exist for the page are the theme's. |
+| Leave its own address (a link, `location = …`, a form post, a redirect) | The navigation is refused. | An overlay that shows a web page, or a form that posts to a server, is never wanted. |
+| Open windows or tabs (`window.open`, `target=_blank`) | Cancelled; `window.open` returns `null`. | Nothing may appear over the user's game. |
+| Close itself (`window.close()`) | Does nothing. | The helper owns the page's life. |
+| Show dialogs (`alert`, `confirm`, `prompt`) | Suppressed: `alert` returns `undefined`, `confirm` `false`, `prompt` `null`. | There is nobody to click them. |
+| Download files, show a file chooser, print | Refused. | No window to show them in. |
+| Ask for the camera, microphone, location or notifications | Denied. | A HUD needs none of them. |
+| Use WebRTC or WebTransport | `RTCPeerConnection`, `RTCDataChannel`, `WebTransport` do not exist (`undefined`). | They send data to any address without the request checks seeing it. |
+| Go full screen or lock the pointer | `requestFullscreen` and `requestPointerLock` do not exist. | The overlay is the screen. |
+| Take clicks or keys on the overlay | Nothing arrives. | The overlay lets mouse and keyboard through to the game. (The settings page in the app does get them.) |
+| Use WebGL, WebGPU | `getContext("webgl")` returns `null`. | The helper runs Chromium without the graphics card so it does not compete with the game. Use Canvas 2D, SVG and CSS. |
+| Get the minimap's picture, the satellite image, terrain, icons, game file paths, room or join codes | Never sent. | They belong to the user's install and the co-op room. |
+
+Everything that is refused leaves a trace in the page's console, which the test mode prints in your
+terminal. A request to the network while the network is off ends with `Refused to connect because it
+violates the document's Content Security Policy`; an attempt to leave the page's address prints
+`theme blocked <address> (the page may not navigate away from the theme)`; a missing file prints
+`helper reports not-found: forza-theme://theme/<path>: no such file`.
+
+**The sandbox.** Besides the locked doors, the page runs in Chromium's own **sandbox** wherever the
+system allows it (on Linux through user namespaces): even a flaw in the browser would find itself in
+an empty room without network and without files. The app's Theme page shows an amber line when a
+system cannot provide the sandbox and the theme runs without it (on Windows it does not provide it
+yet, so the line is always there; the blocking rules above still hold). The sandbox and the blocking are
+the app's job and need nothing from your theme.

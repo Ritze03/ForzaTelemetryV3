@@ -29,6 +29,7 @@ Reference docs — plain links, read the one relevant to your task on demand:
   module map, "where to look for X"). **Start here to navigate the code.**
 - Packet / protocol wire format — `docs/protocol/forza-fh6-packet-format.md`
 - Per-tab feature behaviour — `docs/features/`
+- HTML overlay themes — how the app side works: `docs/features/themes.md`; the manual for theme authors (manifest, script API, data, testing): `docs/themes/` (start at its `README.md`)
 - Domain notes & project scope — `docs/meta/project-notes.md`
 
 ## Always in context (force-loaded, mandatory)

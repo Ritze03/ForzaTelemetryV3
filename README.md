@@ -65,6 +65,17 @@ and it learns each car so the shifts land right where you want them.
 
 ---
 
+## In-game overlay and themes
+
+A small, click-through **HUD drawn over the game**: RPM, gear and speed, a minimap, race position
+and lap (or a drift counter). It works on Linux (Wayland and X11) and, experimentally, on Windows.
+Want a different look? An overlay can also be drawn by a **theme**: a folder of ordinary web files
+(HTML, CSS, JavaScript) that gets the live game data. Themes run in a locked-down browser, cannot
+reach the internet unless you allow it for that theme, and can be tried without the game through a
+built-in test mode. Writing one: [docs/themes/](docs/themes/README.md).
+
+---
+
 ## 🔎 Engine Swaps
 
 ![Engine Swaps](docs/screenshots/engine-swaps.png)
