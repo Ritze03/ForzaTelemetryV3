@@ -35,7 +35,19 @@ thread_local! {
     static CTXS: RefCell<Vec<Ctx>> = const { RefCell::new(Vec::new()) };
     /// The newest data text this process has seen, for pages created afterwards.
     static LAST_DATA: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The newest `settings` text (`{"rev":N,"s":{...}}`): from the browser's creation (`extra_info`,
+    /// before the first page exists) and from every `settings` message since. A page is created
+    /// with it delivered before any of its scripts run.
+    static LAST_SETTINGS: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+
+/// The revision at the start of a settings text (`{"rev":N,...`), 0 when there is none.
+fn settings_rev(text: &str) -> u64 {
+    text.strip_prefix("{\"rev\":").map_or(0, |r| r.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0))
+}
+
+/// The key of the settings text in the browser's `extra_info` (`main.rs` sets it, `on_browser_created` reads it).
+pub const EXTRA_SETTINGS: &str = "forza.settings";
 
 fn text(s: &CefStringUserfree) -> String {
     CefString::from(s).to_string()
@@ -106,6 +118,11 @@ fn install(browser: i32, frame: &Frame, context: &mut V8Context) {
         eprintln!("forza-web: forza.js threw while starting");
         return;
     };
+    // Settings first: a page reads `forza.settings.values` at its first paint, and must not see
+    // an empty object for a moment.
+    if let Some(json) = LAST_SETTINGS.with_borrow(|l| l.clone()) {
+        deliver(context, &d, "settings", &json);
+    }
     if let Some(json) = LAST_DATA.with_borrow(|l| l.clone()) {
         deliver(context, &d, "data", &json);
     }
@@ -146,6 +163,24 @@ wrap_render_process_handler! {
             Some(HardenOnLoad::new())
         }
 
+        // The browser exists in this process, before its first page: take the settings the helper
+        // passed along when it created it.
+        fn on_browser_created(&self, _browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
+            if let Some(extra) = extra_info {
+                let key = CefString::from(EXTRA_SETTINGS);
+                if extra.has_key(Some(&key)) == 1 {
+                    let json = text(&extra.string(Some(&key)));
+                    // CEF calls this again after a reload, with the same (by now old) creation
+                    // info: only take it when it is newer than what the messages have delivered.
+                    LAST_SETTINGS.with_borrow_mut(|l| {
+                        if l.as_deref().map_or(true, |have| settings_rev(&json) > settings_rev(have)) {
+                            *l = Some(json);
+                        }
+                    });
+                }
+            }
+        }
+
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let (Some(browser), Some(frame), Some(context)) = (browser, frame, context) else { return };
             let (mut ret, mut exc) = (None, None);
@@ -178,6 +213,8 @@ wrap_render_process_handler! {
             let (kind, payload) = (text(&args.string(0)), text(&args.string(1)));
             if kind == "data" {
                 LAST_DATA.with_borrow_mut(|l| *l = Some(payload.clone()));
+            } else if kind == "settings" {
+                LAST_SETTINGS.with_borrow_mut(|l| *l = Some(payload.clone()));
             }
             // Clone the targets out first: the page's callbacks may create contexts (iframes).
             let id = browser.identifier();
@@ -193,5 +230,18 @@ wrap_render_process_handler! {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settings_rev;
+
+    #[test]
+    fn the_revision_is_read_from_the_front_of_a_settings_text() {
+        assert_eq!(settings_rev(r#"{"rev":17,"s":{"rev":99}}"#), 17);
+        assert_eq!(settings_rev(r#"{"rev":1,"s":{}}"#), 1);
+        assert_eq!(settings_rev(r#"{"s":{}}"#), 0);
+        assert_eq!(settings_rev(""), 0);
     }
 }

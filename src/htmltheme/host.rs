@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use super::settings::{self, Settings};
 use super::testmode::{self, Watcher};
 use super::{Theme, ThemeState, ThemeStatus};
 use crate::hud::placement::{self, MapSlot, Placement};
@@ -272,10 +273,32 @@ struct Outbox {
 struct OutQ {
     cmds: VecDeque<String>,
     data: Option<String>,
+    /// The newest settings not yet sent (latest wins, like `data`), and the revision of the newest
+    /// one ever put here: an older one that arrives late (two threads changed the settings at
+    /// once) is dropped.
+    settings: Option<settings::Snapshot>,
+    settings_rev: u64,
+    /// The earliest the next `settings` line may go out ([`SETTINGS_EVERY`]).
+    settings_not_before: Option<Instant>,
     closed: bool,
 }
 
+/// At most one `settings` line per this long, whatever the pages do: each one is parsed by the
+/// helper and by the page's script, and can be up to 256 KiB. The first after a pause goes at once.
+const SETTINGS_EVERY: Duration = Duration::from_millis(33);
+
 impl Outbox {
+    /// Newest-wins slot for the settings; never blocks.
+    fn settings(&self, snap: &settings::Snapshot) {
+        if let Ok(mut q) = self.q.lock() {
+            if snap.rev > q.settings_rev {
+                q.settings_rev = snap.rev;
+                q.settings = Some(snap.clone());
+            }
+        }
+        self.cv.notify_one();
+    }
+
     fn cmd(&self, line: String) {
         if let Ok(mut q) = self.q.lock() {
             if q.cmds.len() < MAX_QUEUED_CMDS {
@@ -306,21 +329,45 @@ impl Outbox {
 /// the pipe and ends the thread.
 fn writer(mut stdin: ChildStdin, out: Arc<Outbox>) {
     loop {
-        let (cmds, data, closed) = {
+        let (settings, cmds, data, closed) = {
             let Ok(mut q) = out.q.lock() else { return };
-            while q.cmds.is_empty() && q.data.is_none() && !q.closed {
-                q = match out.cv.wait(q) {
-                    Ok(q) => q,
-                    Err(_) => return,
+            loop {
+                let now = Instant::now();
+                let wait = match (&q.settings, q.settings_not_before) {
+                    (Some(_), Some(t)) if t > now => Some(t - now),
+                    _ => None,
+                };
+                let settings_due = q.settings.is_some() && wait.is_none();
+                if settings_due || !q.cmds.is_empty() || q.data.is_some() || q.closed {
+                    break;
+                }
+                q = match wait {
+                    Some(w) => match out.cv.wait_timeout(q, w) {
+                        Ok((q, _)) => q,
+                        Err(_) => return,
+                    },
+                    None => match out.cv.wait(q) {
+                        Ok(q) => q,
+                        Err(_) => return,
+                    },
                 };
             }
-            (std::mem::take(&mut q.cmds), q.data.take(), q.closed)
+            let due = q.settings.is_some() && q.settings_not_before.is_none_or(|t| t <= Instant::now());
+            let settings = if due {
+                q.settings_not_before = Some(Instant::now() + SETTINGS_EVERY);
+                q.settings.take()
+            } else {
+                None
+            };
+            (settings, std::mem::take(&mut q.cmds), q.data.take(), q.closed)
         };
-        // Commands before data: a `resume` queued before a frame reaches the helper before it,
-        // and a `pause` queued after a frame is not undone by that frame (the helper drops data
-        // while paused anyway).
+        // The settings first (a reply queued with them then finds the page already up to date),
+        // then commands before data: a `resume` queued before a frame reaches the helper before
+        // it, and a `pause` queued after a frame is not undone by that frame (the helper drops
+        // data while paused anyway).
         let mut ok = true;
-        for line in cmds.iter().map(String::as_str).chain(data.as_deref()) {
+        let settings_line = settings.map(|s| s.line());
+        for line in settings_line.iter().map(String::as_str).chain(cmds.iter().map(String::as_str)).chain(data.as_deref()) {
             ok &= stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).is_ok();
         }
         if !ok || stdin.flush().is_err() || closed {
@@ -343,6 +390,11 @@ struct Shared {
     map: MapSlot,
     /// A `Placement` event is queued and the overlay has not looked at it yet (coalescing).
     place_queued: AtomicBool,
+    /// The settings of THE theme this helper shows, and nothing else: the page's `settings.*`
+    /// calls act on exactly this, the page cannot name another theme.
+    settings: Arc<Settings>,
+    /// Which page the helper shows (only the overlay page may place the minimap).
+    page: Page,
 }
 
 /// One running `forza-web`. See the module doc.
@@ -354,6 +406,8 @@ pub struct Host {
     pub shm: proto::Shm,
     out: Arc<Outbox>,
     shared: Arc<Shared>,
+    /// Keeps this host's page told about every change of the theme's settings; dropped with it.
+    _settings_sub: settings::Subscription,
     started: Instant,
     /// The size the helper was last told (the surface's).
     size: [u32; 2],
@@ -361,9 +415,29 @@ pub struct Host {
     exited: bool,
 }
 
+/// Which of a theme's two pages a [`Host`] shows (`pages.overlay` / `pages.settings` of `theme.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overlay,
+    /// Started by the Theme page (I16); tested here with a second host.
+    #[allow(dead_code)]
+    Settings,
+}
+
+impl Page {
+    /// The page's file inside the theme folder; `Err` when the theme has no such page.
+    fn rel(self, theme: &Theme) -> Result<&str, String> {
+        match self {
+            Page::Overlay => Ok(&theme.manifest.pages.overlay),
+            Page::Settings => theme.manifest.pages.settings.as_deref().ok_or_else(|| format!("the theme \"{}\" has no settings page (no pages.settings in theme.json)", theme.manifest.id)),
+        }
+    }
+}
+
 impl Host {
-    /// Start the helper for `theme` with a view of `size` px. Fast (a spawn); the helper's own start
-    /// is announced later by [`HostEvent::Ready`] on `tx`.
+    /// Start the helper for `theme`'s overlay page with a view of `size` px, on the theme's shared
+    /// settings. Fast (a spawn); the helper's own start is announced later by [`HostEvent::Ready`]
+    /// on `tx`.
     pub fn start(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx) -> Result<Self, String> {
         Self::start_with(gen, theme, allow_network, size, tx, false)
     }
@@ -371,6 +445,22 @@ impl Host {
     /// [`Self::start`]; `screenshot` = the helper reports [`HostEvent::Delivered`] (it is headless
     /// in every mode, see [`chromium_flags`]).
     pub fn start_with(gen: u64, theme: &Theme, allow_network: bool, size: [u32; 2], tx: EventTx, screenshot: bool) -> Result<Self, String> {
+        let settings = Settings::shared(&theme.manifest.id)?;
+        Self::start_page(gen, theme, Page::Overlay, settings, allow_network, size, tx, screenshot)
+    }
+
+    /// The general start: `page` of `theme`, on `settings`. **The settings page of a theme (the
+    /// Theme page of the Overlay tab, plan step I16) is a second `Host` started with
+    /// [`Page::Settings`] and the same `Arc<Settings>` (`Settings::shared(id)`) as the overlay's:
+    /// a change made in either page then reaches the other at once.** `settings` must be the
+    /// settings of `theme` (the page may only ever reach those); [`Settings::in_memory`] makes a
+    /// private set for a screenshot or a test.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_page(gen: u64, theme: &Theme, page: Page, settings: Arc<Settings>, allow_network: bool, size: [u32; 2], tx: EventTx, screenshot: bool) -> Result<Self, String> {
+        if settings.id() != theme.manifest.id {
+            return Err(format!("the settings of \"{}\" cannot serve the theme \"{}\"", settings.id(), theme.manifest.id));
+        }
+        let page_rel = page.rel(theme)?.to_owned();
         let helper = find_helper()?;
         let runtime = find_runtime()?;
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -409,7 +499,10 @@ impl Host {
             .arg(format!("--forza-runtime={}", runtime.display()))
             .arg(format!("--forza-chromium-flags={}", chromium_flags()))
             .arg(format!("--forza-theme-dir={}", theme.dir.display()))
-            .arg(format!("--forza-page={}", theme.manifest.pages.overlay))
+            .arg(format!("--forza-page={page_rel}"))
+            // The app sends the current settings as the first line; the helper waits for it
+            // before it creates the page, so the page has them before its own scripts run.
+            .arg("--forza-wait-settings")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if allow_network {
@@ -441,7 +534,11 @@ impl Host {
             runtime.display()
         );
         let out = Arc::new(Outbox::default());
-        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false) });
+        // The first line of the helper's stdin is the current settings (the subscription calls
+        // back at once), and every later change replaces it until the writer has sent it.
+        let sink = out.clone();
+        let sub = settings.subscribe(Arc::new(move |snap| sink.settings(snap)));
+        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page });
         let (o, s) = (out.clone(), shared.clone());
         // Detached on purpose: both end by themselves once the helper is gone (EOF / broken pipe /
         // the closed flag), and a joined reader could wait on a pipe some Chromium child still holds.
@@ -465,6 +562,7 @@ impl Host {
             shm,
             out,
             shared,
+            _settings_sub: sub,
             started: Instant::now(),
             size,
             paused: false,
@@ -588,10 +686,12 @@ fn short_src(src: &str) -> &str {
     src.strip_prefix("forza-theme://theme/").unwrap_or(src)
 }
 
-/// Answer one page call. Today the only calls are the minimap's (`minimap.set`, `minimap.clear`);
-/// anything else is refused. **The page gets back `{"ok":true}` (plus warnings about its own
-/// input), or an error text about its own input, and nothing else** (D11): no pixels, no map
-/// data, no paths. Returns the `reply` line for the helper; `noted` = the screenshot note about
+/// Answer one page call. The calls are the minimap's (`minimap.set`, `minimap.clear`, overlay page
+/// only) and the settings' (`settings.set`, `settings.remove`, `settings.reset`, on the settings of
+/// the page's own theme); anything else is refused. **The page gets back `{"ok":true}` (plus
+/// warnings about its own input, or the new revision and the names that changed), or an error
+/// text about its own input, and nothing else** (D11): no pixels, no map data, no paths, no other
+/// theme's settings. Returns the `reply` line for the helper; `noted` = the screenshot note about
 /// the minimap was already printed.
 #[allow(clippy::too_many_arguments)]
 fn answer_call(id: u64, name: &str, payload: &serde_json::Value, shared: &Shared, gen: u64, tx: &EventTx, screenshot: bool, noted: &mut bool) -> String {
@@ -600,8 +700,10 @@ fn answer_call(id: u64, name: &str, payload: &serde_json::Value, shared: &Shared
             let _ = tx.send((gen, HostEvent::Placement));
         }
     };
+    let ok = |warnings: Vec<String>| if warnings.is_empty() { serde_json::json!({"ok": true}) } else { serde_json::json!({"ok": true, "warnings": warnings}) };
+    let overlay_only = || if shared.page == Page::Overlay { Ok(()) } else { Err("forza.minimap works on the overlay page only".to_string()) };
     let result = match name {
-        "minimap.set" => placement::parse(payload).map(|p| {
+        "minimap.set" => overlay_only().and_then(|()| placement::parse(payload)).map(|p| {
             if screenshot && !std::mem::replace(noted, true) {
                 eprintln!(
                     "note: the page placed the app's minimap at x {}, y {}, {} x {}. The screenshot has no minimap: the app draws it on the overlay, not the page, so that area shows only what the page itself painted there.",
@@ -609,17 +711,19 @@ fn answer_call(id: u64, name: &str, payload: &serde_json::Value, shared: &Shared
                 );
             }
             wake(shared.map.set(p.rect, p.style, Instant::now()));
-            p.warnings
+            ok(p.warnings)
         }),
-        "minimap.clear" => {
+        "minimap.clear" => overlay_only().map(|()| {
             wake(shared.map.clear());
-            Ok(Vec::new())
-        }
-        _ => Err("unknown call".to_string()),
+            ok(Vec::new())
+        }),
+        _ => match settings::parse_call(name, payload) {
+            Some(op) => op.and_then(|op| shared.settings.apply(op)).map(|a| serde_json::json!({"ok": true, "rev": a.rev, "changed": a.changed})),
+            None => Err("unknown call".to_string()),
+        },
     };
     match result {
-        Ok(warnings) if warnings.is_empty() => serde_json::json!({"t": "reply", "id": id, "ok": true, "result": {"ok": true}}),
-        Ok(warnings) => serde_json::json!({"t": "reply", "id": id, "ok": true, "result": {"ok": true, "warnings": warnings}}),
+        Ok(result) => serde_json::json!({"t": "reply", "id": id, "ok": true, "result": result}),
         Err(e) => serde_json::json!({"t": "reply", "id": id, "ok": false, "error": e}),
     }
     .to_string()
@@ -1103,7 +1207,64 @@ mod tests {
     }
 
     fn shared() -> Shared {
-        Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false) }
+        shared_for(Page::Overlay, Settings::in_memory("mine", settings::Values::new()))
+    }
+
+    fn shared_for(page: Page, settings: Arc<Settings>) -> Shared {
+        Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page }
+    }
+
+    #[test]
+    fn settings_calls_act_on_the_pages_own_theme_and_answer_with_rev_and_changes() {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let mine = Settings::in_memory("mine", settings::Values::new());
+        let theirs = Settings::in_memory("theirs", serde_json::json!({"secret": 1}).as_object().unwrap().clone());
+        let sh = shared_for(Page::Overlay, mine.clone());
+        let r = call(&sh, "settings.set", serde_json::json!({"values": {"accent": "#f00", "n": 1}}), &tx);
+        assert_eq!(r, serde_json::json!({"t": "reply", "id": 7, "ok": true, "result": {"ok": true, "rev": 2, "changed": ["accent", "n"]}}));
+        assert_eq!(mine.snapshot().values["accent"], "#f00");
+        // a page cannot name another theme: an id in the payload is an error, and the other theme is untouched
+        let r = call(&sh, "settings.set", serde_json::json!({"theme": "theirs", "values": {"secret": 2}}), &tx);
+        assert!(r["error"].as_str().unwrap().contains("unknown member \"theme\""), "{r}");
+        let r = call(&sh, "settings.set", serde_json::json!({"values": {"theme": "theirs", "id": "theirs"}}), &tx);
+        assert_eq!(r["ok"], true);
+        assert_eq!(theirs.snapshot().values["secret"], 1, "the other theme's settings were never reachable");
+        assert_eq!(theirs.snapshot().rev, 1);
+        // a no-op change keeps the revision and reports nothing changed
+        let r = call(&sh, "settings.set", serde_json::json!({"values": {"n": 1}}), &tx);
+        assert_eq!((r["result"]["rev"].clone(), r["result"]["changed"].clone()), (serde_json::json!(3), serde_json::json!([])));
+        let r = call(&sh, "settings.remove", serde_json::json!({"keys": ["n"]}), &tx);
+        assert_eq!(r["result"]["changed"], serde_json::json!(["n"]));
+        let r = call(&sh, "settings.reset", serde_json::json!(null), &tx);
+        assert_eq!(r["ok"], true);
+        assert!(mine.snapshot().values.is_empty());
+        // refused: an error text, nothing changed
+        let r = call(&sh, "settings.set", serde_json::json!({"values": {"": 1}}), &tx);
+        assert_eq!((r["ok"].clone(), r.get("result")), (serde_json::json!(false), None));
+        assert!(r["error"].as_str().unwrap().contains("must not be empty"));
+        let r = call(&sh, "settings.get", serde_json::json!(null), &tx);
+        assert_eq!(r["error"], "unknown call");
+    }
+
+    #[test]
+    fn only_the_overlay_page_places_the_minimap() {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let sh = shared_for(Page::Settings, Settings::in_memory("mine", settings::Values::new()));
+        let r = call(&sh, "minimap.set", serde_json::json!({"x": 1, "y": 2, "width": 300, "height": 200}), &tx);
+        assert_eq!(r["error"], "forza.minimap works on the overlay page only");
+        assert!(sh.map.get(Instant::now()).is_none());
+        assert_eq!(call(&sh, "minimap.clear", serde_json::json!(null), &tx)["ok"], false);
+    }
+
+    #[test]
+    fn the_settings_slot_is_newest_wins_by_revision_and_throttled() {
+        let o = Outbox::default();
+        let snap = |rev| settings::Snapshot { rev, values: Arc::new(settings::Values::new()) };
+        o.settings(&snap(3));
+        o.settings(&snap(5));
+        o.settings(&snap(4)); // arrives late (another thread): dropped
+        assert_eq!(o.q.lock().unwrap().settings.as_ref().unwrap().rev, 5);
+        assert!(snap(5).line().starts_with(r#"{"t":"settings","rev":5,"s":{}"#));
     }
 
     fn call(sh: &Shared, name: &str, payload: serde_json::Value, tx: &EventTx) -> serde_json::Value {

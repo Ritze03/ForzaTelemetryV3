@@ -5,7 +5,8 @@ fields, host, pacing, hide / pause, fallback), then "Test mode (I8)" (`--test-ov
 `--screenshot`), "The runtime download (I10)" (how the Chromium runtime gets onto the machine)
 "The sandbox (I23)" (Chromium's sandbox, on by default, and what it does not cover) and "The
 minimap for themes (I13)" (a theme places the app's minimap; the page-side API is
-`docs/themes/api.md`).
+`docs/themes/api.md`) and "Theme settings (I15)" (a theme's own saved settings, live in every
+page; the handle the settings page of I16 builds on).
 Everything from "What was built" down to "Verdict
 on D22" is the **record of the phase A spike** (I1): it answers one question for the planned
 "HTML overlay renderer" (people supply HTML/JS themes that draw the HUD): *can Chromium render a
@@ -102,8 +103,8 @@ packet's time, see `docs/themes/data.md` `time`).
 2. **Events** come from a reader thread (JSON lines, each line capped at 512 KiB and texts at 300
    characters, control characters removed: the page is untrusted) through a calloop channel that
    wakes the overlay. Every event carries the host's generation, so a late event of a dead helper is
-   ignored. A `call` from the page is answered at once with `{"ok":false,"error":"unknown call"}`
-   (the app has no calls yet).
+   ignored. A `call` from the page is answered at once: `minimap.*` and `settings.*` as in "The
+   minimap for themes" and "Theme settings", any other name with `{"ok":false,"error":"unknown call"}`.
 3. **Supervision.** No `ready` within 15 s, the helper exiting, or `renderer-terminated`: restart
    after 1 s, then 2 s; the third failure in a row gives up (a run of 60 s of frames resets the
    count). A `load` error or a 404 for the page gives up at once (restarting cannot help).
@@ -1288,7 +1289,7 @@ overlay  WebHub (overlay/web.rs) reads the slot at each draw: Supervisor::placem
 
 The helper does not know the call: it forwards any `forza.call` and the app answers. The only
 helper changes are additive: `{"t":"loading"}` (a main frame starts loading: see "State
-lifetime") and `ready.api` `"1.1"`. An app that predates the `loading` line would only keep a
+lifetime") and `ready.api` `"1.1"` (`"1.2"` since I15). An app that predates the `loading` line would only keep a
 placement of the page before a reload until the next `minimap.set`.
 
 ### The trust boundary: `hud/placement.rs`
@@ -1418,6 +1419,148 @@ the placement goes away, so a theme that stops placing it leaves nothing behind.
   map shows what is ready (the satellite image, the route, the players), as the built-in minimap
   does.
 
+## Theme settings (I15, D5, D6, D14)
+
+Status 2026-12-02. A theme keeps its own settings: **one JSON object per theme**, saved by the app
+in `<app data>/theme-settings/<id>.json`, the same object for every page of the theme, live in
+every running page. The page-side API and the limits are `docs/themes/api.md` ("Settings"); this
+section is the app side. Code: `src/htmltheme/settings.rs` (the store), `host.rs` (delivery),
+`crates/forza-web` (the `settings` line and the first-paint hand-over), `assets/theme-api/forza.js`
+(the page's mirror). The example theme (`assets/themes/example/`) uses it with four settings and a
+settings page.
+
+**Decisions and why.**
+
+* **A file of its own, per theme id (D5).** Not in `config.json`, a profile or a preset: those are
+  the user's app settings, travel between machines and are merged, and a theme's choices belong to
+  the theme (a profile import must not have to know a theme's keys). Not inside the theme folder
+  either: installing, updating or reinstalling replaces that folder (`install_*_in` renames the old
+  one away) and would take the user's choices with it. A test installs the example three times and
+  compares the file byte for byte; another serialises a full `AppConfig` and a profile export and
+  looks for a marker.
+* **The theme id names the file, nothing else does.** `settings_path_in` validates the id with
+  `manifest::check_id` (`a-z 0-9 - _`) before it builds the path. A setting's *name* is data and
+  never reaches the file system; `__proto__` is refused as a name and nothing is assigned with
+  `obj[name] =` on either side (the page side uses `defineProperty` and parsed JSON).
+* **The app owns the truth, the page holds a mirror (D6).** A page does not "write the file".
+  `forza.settings.set` is a `forza.call`; `answer_call` (`host.rs`) parses it
+  (`settings::parse_call`, strict: an unknown member, such as `theme`, is an error), calls
+  `Settings::apply` (validates the **result** against the caps, merges, bumps the revision, marks it
+  dirty, notifies) and answers `{"ok":true,"rev":N,"changed":[...]}`. The page cannot name another
+  theme because there is nothing to name: the `Settings` handle is the one of the page's own
+  `Host` (`Shared.settings`, checked against the theme id in `start_page`).
+* **Caps** (`settings.rs` constants): 256 KiB as JSON (equal to one call), 512 keys, 128 bytes
+  per key, depth 32. *Why these:* the page is someone else's JavaScript; the caps keep the
+  file small enough to read at every poll and to push to every page at every change, and 256 KiB is
+  already far more than any settings page needs. A `set` is checked as the merged result, so many
+  small calls cannot add up past the cap.
+* **Pages never wait for the disk; the overlay thread does no disk I/O.** `apply` only changes
+  memory. A thread of the store's own writes the file: the first change after a quiet time at
+  once, then **at most one write per 250 ms** (`WRITE_EVERY`) with the newest value, and **once
+  more when the last handle is dropped** (`Drop for Settings`), so the last value is on disk after
+  a normal quit. *Why coalesce:* a slider dragged at 60 Hz would otherwise be 60 fsyncs a second.
+  Measured: a page issuing 1000 `set` a second for 10 s: the helper's budget of 500 calls a second
+  lets about half through (the rest reject with `rate limited`), 2.4 writes a second, final value on disk.
+* **Atomic saves.** Temp file in the same folder, `fsync`, `rename`: a crash leaves the old file or
+  the new one, never half of one. Pretty-printed with a trailing newline, so a person can read and
+  edit it.
+* **A broken file is not thrown away.** A file that is not a JSON object, is not valid, or is over
+  the caps (4x of `MAX_BYTES` is not even read) is read as `{}`, one log line says so, and **before the
+  first save over it** it is renamed to `<id>.json.broken-<seconds>`. A hand edit that is invalid
+  while the overlay runs is ignored (the running values stay) and kept aside on the next save.
+* **Test mode never writes (`config::read_only`).** The file is read and followed; sets live in
+  memory for the run. `--screenshot` uses no file at all (`Settings::in_memory`, starting empty).
+  `--settings FILE.json` (`cli.rs`, `settings::set_cli_file`) replaces the file for either, read-only.
+  *Why:* a theme author trying values must not change what a user saved, and a screenshot must give
+  the same picture on every machine.
+
+### Message flow
+
+```
+page A:  forza.settings.set("accent", "#f80")
+  -> forza.call "settings.set" {values:{accent:"#f80"}}                  (helper stdout: call line)
+  -> host reader thread: answer_call -> settings::parse_call -> Settings::apply
+       -> validate + merge + rev+1 + dirty + notify subscribers           (memory only)
+       -> {"ok":true,"rev":7,"changed":["accent"]}                         (helper stdin: reply line)
+  -> every subscriber (one per Host of the theme, incl. page A's own):
+       Outbox::settings(snapshot)   newest wins by rev, at most one line per 33 ms
+       -> {"t":"settings","rev":7,"s":{...}}                              (helper stdin)
+  -> helper (browser.rs): keeps the newest text, schedules ONE UI task -> forza.msg ["settings", text]
+  -> renderer (renderer.rs): LAST_SETTINGS = text; deliver("settings", text) to every context
+  -> forza.js: applySettings(rev, obj): freezes the object, diffs per name, resolves the waiting
+       Promise of page A's own call (whenApplied), calls onChange(values, changed)
+the store's thread (later): write <id>.json atomically (at most every 250 ms, and on the last drop)
+```
+
+* **`rev`** is the store's revision, bumped by every change that alters a value. The page ignores a
+  line whose `rev` is not newer than the one it has, so an old line can never undo a newer one, and
+  a `set` that changed nothing does not bump it (it resolves with `changed: []`).
+* **The Promise of a `set` resolves after the page has applied its own change** (`whenApplied`,
+  with a 3 s fallback so a lost line cannot hang a page): `await set(...)` followed by
+  `forza.settings.values` reads the new value.
+* **Newest wins, with a gap of 33 ms.** The outbox holds one settings line per host (a slot, not a
+  queue) and the helper holds one text; a page busy for a while skips the steps in between and `changed`
+  lists everything that differs from what it had.
+* **Pages get the settings before their scripts run** (no flash of the default): the helper waits
+  for the first `settings` line (at most 5 s, `SETTINGS_WAIT`; the app sends it before anything else,
+  `--forza-wait-settings` tells the helper to wait) and passes the text as `extra_info` of
+  `browser_host_create_browser_sync`; the render process reads it in `on_browser_created`
+  (`renderer.rs`) and `install()` delivers `settings` **before** `data`. After a reload the page
+  gets `LAST_SETTINGS` again. *Why a rev check there:* CEF calls `on_browser_created` again after a
+  reload with the **creation-time** `extra_info`, which is older than what the messages have
+  delivered; without the check a reloaded page started with the old values (found by the live test,
+  `settings_live.rs`). The helper also resends the text when a main frame finishes loading.
+* **Cross-process and by hand (about 1 s).** Every store polls its file (`stat`: mtime and size,
+  `POLL` = 1 s; one stat a second per theme in use, in the store's own thread) and reads it when it
+  changed. The reader merges **by name** against what it last saw: names changed in memory and not
+  yet saved (`pending`) keep their in-memory value, every other name takes the file's value, and the result
+  goes through the same notify path as a page's change (so `onChange` fires with the right
+  `changed`). Measured: a hand edit reached a running overlay page 0.6 to 0.8 s later, with no restart; an
+  atomic replace (`mv`) is found the same way (the poll compares the file, not an inode). *Limit:*
+  two processes changing the **same name** within a second: the later write wins.
+
+### The handle for the settings page (I16)
+
+I16 shows the theme's `pages.settings` as a second offscreen page inside the Theme page. Everything
+the settings side needs is there; I16 adds the Theme page's drawing and the input forwarding.
+
+* **`Settings::shared(id)`** returns the process's one handle of a theme (a registry of `Weak`s: the
+  same `Arc` for as long as any `Host` holds it). The overlay's host and the settings page's host
+  of the same theme **must** be started with the same `Arc`, which is what makes a slider in the
+  settings page move the overlay: `Host::start` (the overlay, used by `WebHub`) already calls it;
+  for the settings page call
+  `Host::start_page(gen, &theme, Page::Settings, Settings::shared(&theme.manifest.id)?, allow_network, size, tx, false)`.
+  `start_page` checks that the handle's id is the theme's id, passes `--forza-page=<pages.settings>`
+  and `--forza-wait-settings`, and subscribes the host's outbox before the threads start.
+* **On the settings page** `forza.minimap.*` is refused with `forza.minimap works on the overlay
+  page only` (a settings page would otherwise move the in-game map); `forza.data` is **not fed** by
+  the host (a settings page of a theme that wants a live preview gets no game data unless I16 sends
+  it: decide there). Every other call works as on the overlay page.
+* **Test mode** (`config::read_only`) applies to both pages the same way, because both share the
+  handle. Dropping all hosts and handles flushes the file (the store's `Drop`).
+* **Not built, left to I16:** drawing the page's picture in the Theme page, forwarding mouse, scroll
+  and typing to the helper (the helper has no input commands yet), the page's size, and the helper's
+  lifetime while the tab is not open.
+* `settings::flush_all()` writes everything pending at once: nothing calls it yet. Calling it where
+  the app exits (next to `htmltheme::testmode::cleanup()` in `main.rs`) would close the 250 ms
+  window of a hard exit; `Drop` already covers a normal one.
+
+### Proof (I15; headless, own data folder)
+
+Unit tests: `settings.rs` (path from the id, round trip, caps, strict call parsing, broken files,
+read-only writes nothing, coalescing and last value on drop, an outside edit reaches subscribers,
+same-id handles are shared, no leak into `AppConfig` / a profile export), `host.rs` (calls act on the
+page's own theme, a `theme` member is an error, a no-op keeps the rev, the settings slot is newest
+wins), `cli.rs`, `forza-web` (`ctl.rs` `settings_command`, `renderer.rs` revision parsing, API
+version equal in `forza.js` and `ctl::API_VERSION`). Live tests (`settings_live.rs`, `#[ignore]`,
+need the helper and a runtime; command in the file's header): two pages of one theme (saved colour
+at the first frame of both, never the default colour first; a change from the settings page reaches the
+overlay page, `onChange` gets one changed name; a hand edit reaches both in 0.75 s; a page reload keeps
+the values; the file has the last value after the drop) and the flood (10 s, 1000 `set`/s attempted,
+about 500/s accepted: 2.4 writes/s, the event loop's slowest turn 39 microseconds, final value on disk). A hostile page
+(`1 MiB`, 100 000 keys, depth 33 and 200, `__proto__` three ways, path-like names, another theme's id
+in the payload) is refused or harmless line by line, see the report of the step.
+
 ## Helper protocol (I4)
 
 Status 2026-12-01. The helper (`crates/forza-web`) has a second mode, **theme mode**, in which it
@@ -1436,7 +1579,7 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
           [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]
           [--forza-url=URL]                                   (phase A only)
           [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network]
-                                 [--forza-report-delivery]]
+                                 [--forza-report-delivery] [--forza-wait-settings]]
 ```
 
 | Argument | Meaning |
@@ -1445,6 +1588,7 @@ forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR
 | `--forza-theme-dir=DIR` | Turns on theme mode. DIR is the theme folder; it must be an existing folder (else exit code 2). It is canonicalized once at start (symlinks resolved). |
 | `--forza-page=REL` | The page to open, relative to DIR. Default `index.html`. An absolute path, `..`, a backslash or NUL is refused at start (exit code 2). A page that does not exist is not an error at start: the helper shows an empty transparent frame, sends `loaded` with status 404 and an `error` of kind `not-found`. |
 | `--forza-report-delivery` | A flag without value (I8). The helper sends a `delivered` line after the page has handled a data frame. Used by `--screenshot`; the overlay does not pass it. |
+| `--forza-wait-settings` | A flag without value (I15). Before the browser is created, wait up to 5 s for the first `settings` line and hand its text to the render process, so the page has `forza.settings.values` at its first script. Without the line the page starts with `{}` and a warning is printed. The app always passes it. |
 | `--forza-allow-network` | A flag without value. Lets the page use http, https, ws and wss **to addresses outside this machine and the local network**, through the helper's own allow-list proxy; everything else stays blocked ("Blocking"). The app passes it only for a theme that asked for network access and that the user allowed. |
 
 Exit codes: 0 after `quit`, EOF on stdin or a closed control channel; 2 usage error (bad
@@ -1484,6 +1628,7 @@ those two plain words are accepted in both modes.
 |---|---|
 | `{"t":"data","d":<any JSON>}` | A data frame. `d` is opaque to the helper (normally an object; any JSON value is passed on verbatim) and becomes `forza.data` in the page. See "Ordering". |
 | `{"t":"resize","w":W,"h":H}` | Resize the view to W x H px (1..=7680 x 1..=4320, else an `error` of kind `command`). The plain line `size W H` still works. |
+| `{"t":"settings","rev":N,"s":{...}}` | The theme's settings (I15): `rev` a number, `s` an object, both required. The helper keeps the newest text, delivers it to every page of the browser (`forza.settings`) and again after every page load, and uses it for a page created later. Sent first, before any other command, and again after every change; the app skips steps (newest wins), so a rev may jump. |
 | `{"t":"pause"}` | The overlay is hidden: stop painting, stop delivering data. |
 | `{"t":"resume"}` | The overlay is shown again: paint a fresh frame at once. |
 | `{"t":"reload"}` | Reload the page (the theme's files changed). The newest data is in `forza.data` when the new page starts. |
@@ -1494,7 +1639,7 @@ those two plain words are accepted in both modes.
 
 | Line | When, and fields |
 |---|---|
-| `{"t":"ready","protocol":1,"api":"1.1","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
+| `{"t":"ready","protocol":1,"api":"1.2","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
 | `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
 | `{"t":"loading"}` | A main frame starts loading a document (first load, `reload`, a navigation). Added in I13 (additive): what the previous page asked of the app (the minimap's place) is gone. |
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
@@ -1776,7 +1921,7 @@ helper's processes; local TCP and UDP listeners standing in for "the outside"):
 | Granted page that tries the local listener every way (`fetch`, WebSocket, beacon, image, stylesheet, favicon link, prefetch, preconnect, iframes made three ways, a form into an iframe, `localhost`, `[::1]`, `192.168.1.1`, workers from a file, a `blob:` and a `data:` URL with `fetch`, WebSocket and `WebTransport`, `WebTransport` and WebSocket from the page, WebRTC) and navigates the top frame six ways | listener: **0 TCP connections, 0 UDP datagrams**; every top-frame navigation refused (`blocked`, `navigation: true`); the page still at its own URL; `RTCPeerConnection`, `RTCDataChannel` and `WebTransport` are `undefined` |
 | The same page, network off | listener: 0 connections, 0 datagrams; the workers' `WebTransport` refused by the CSP |
 
-### The `forza` script API, version 1.1
+### The `forza` script API, version 1.2
 
 `assets/theme-api/forza.js`, embedded in the helper with `include_str!` (rebuild the helper after
 changing it). It is **one function expression** `(function (send) { ... })`.
@@ -1791,7 +1936,7 @@ only `window.forza`: `send` and `deliver` are an argument and a closure variable
 (verified: no `send`, `deliver` or `__forza` on `window`). Other frames (`about:blank`) get no API.
 
 ```
-forza.version          "1.1"
+forza.version          "1.2"
 forza.data             latest data object (the "d" of the app's data line), null before the first
 forza.onData(cb)       cb(data) for each data object that arrives from now on; returns unsubscribe()
 forza.call(name, p)    send {name, payload} to the app; Promise of the app's reply (its result),
@@ -1800,9 +1945,16 @@ forza.minimap.set(o)   place the app's minimap (1.1, see "The minimap for themes
                        {ok:true[,warnings]}, rejected with the reason
 forza.minimap.clear()  take it away
 forza.minimap.follow(element[, o])   keep it on a DOM element; returns stop()
+forza.settings.values  the theme's saved settings (1.2, see "Theme settings"): a frozen object
+forza.settings.set(name, value) | set({...})   Promise of {changed:[names]}
+forza.settings.remove(name | [names]) / reset()   same Promise
+forza.settings.onChange(cb)   cb(values, changedNames) after every change; returns unsubscribe()
 ```
 
-Version 1.1 (I13) only **added** `forza.minimap`; it is built on `forza.call` (`minimap.set`,
+Version 1.2 (I15) only **added** `forza.settings` (calls `settings.set`, `settings.remove`,
+`settings.reset`; the app's push is the `settings` line / `forza.msg ["settings", text]`; the helper's
+only changes are that line and the `extra_info` hand-over, both additive). Version 1.1 (I13)
+**added** `forza.minimap`; it is built on `forza.call` (`minimap.set`,
 `minimap.clear`) and keeps `forza` frozen, `send` and `deliver` private. `follow` reads the
 element's rectangle and CSS corner radius with `requestAnimationFrame` and sends only when
 they changed. The API also captures `console.warn`, `requestAnimationFrame`,
@@ -1816,10 +1968,10 @@ they changed. The API also captures `console.warn`, `requestAnimationFrame`,
 * The API captures `JSON.parse`, `JSON.stringify`, `setTimeout`, `clearTimeout` and
   `console.error` before the page runs, so a page that replaces them cannot break the API.
 * Since I13 the app answers every `forza.call`: `minimap.set` and `minimap.clear` as described
-  in "The minimap for themes", anything else with the error `unknown call` (so a call with another
+  in "The minimap for themes", `settings.*` as in "Theme settings" (I15), anything else with the error `unknown call` (so a call with another
   name rejects at once instead of after 30 s). Add `.catch(() => {})` when the promise is not
   used, or its rejection is reported in the console.
-* **Adding to the API later** (settings ...): add a member to `forza`; for
+* **Adding to the API later** (`settings` is the model, I15): add a member to `forza`; for
   something the app pushes into the page, a handler `handlers.<kind>` in `forza.js` and a new
   command type in `ctl.rs` that `browser.rs` forwards as the process message `forza.msg
   [kind, json]` (`reply` is the model). Page to app needs only a new `name` for `forza.call`; the
@@ -1853,8 +2005,7 @@ they changed. The API also captures `console.warn`, `requestAnimationFrame`,
 - **Helper death: done in I7** (restart with backoff, three tries, then the built-in HUD; see
   "Host lifecycle").
 - **No input**: the surface is click-through, the helper gets no mouse or keys. The app answers
-  every page `call` with "unknown call"; there are no calls yet (settings, minimap placement and
-  similar come with later steps).
+  every page `call` that is not a `minimap.*` or `settings.*` one with "unknown call".
 - **Resize**: done in I7 (`resize` on a surface size change); tested with a theme running by
   switching the headless output 1920x1080 to 1280x720 and back (the panel is at the bottom centre
   of each size, no leftover of the other).

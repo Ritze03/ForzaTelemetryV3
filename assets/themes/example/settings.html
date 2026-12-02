@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Example theme settings</title>
+  <style>
+    /* The app shows this page in its own dark window, so it paints its own background. */
+    html, body { margin: 0; background: #1b1e26; color: #e8ebf2; font: 14px sans-serif; }
+    main { max-width: 420px; padding: 16px; }
+    h1 { font-size: 16px; margin: 0 0 12px; }
+    .row { display: grid; grid-template-columns: 130px 1fr 48px; align-items: center; gap: 10px; margin: 10px 0; }
+    .row output { color: #a0a8b8; text-align: right; font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; }
+    button { margin-top: 12px; padding: 6px 14px; color: inherit; background: #2c313c; border: 1px solid #4a5160; border-radius: 6px; }
+    #note { color: #a0a8b8; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Example theme settings</h1>
+    <div class="row"><label for="accent">Number colour</label><input id="accent" type="color"><output></output></div>
+    <div class="row"><label for="showGear">Show the gear</label><input id="showGear" type="checkbox"><output></output></div>
+    <div class="row"><label for="labelSize">Label size</label><input id="labelSize" type="range" min="9" max="24" step="1"><output></output></div>
+    <div class="row"><label for="panelOpacity">Panel opacity</label><input id="panelOpacity" type="range" min="0" max="1" step="0.05"><output></output></div>
+    <button id="reset" type="button">Reset to defaults</button>
+    <p id="note"></p>
+  </main>
+  <script src="defaults.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

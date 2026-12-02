@@ -54,6 +54,15 @@ forza-telemetry --test-overlay example-minimap # the built-in theme that places 
   show.
 - **Nothing you do in the app is saved** while it runs in test mode: the settings, the profiles
   and the overlay choice stay as they were. The overlay shows your theme for this run only.
+- **Your theme's own settings work here, read-only** (see [the `forza` API](api.md#settings)).
+  The saved settings file of the theme is read, and followed: edit
+  `<app data>/theme-settings/<id>.json` by hand and the page changes within about a second.
+  What your page sets with `forza.settings.set` takes effect (on every page of the run) but is
+  **kept in memory only**, so trying a theme never changes what a user saved. To try values of
+  your own without touching the saved file, **`--settings <FILE.json>`** replaces it for the run:
+  `forza-telemetry --test-overlay ./my-theme --settings try.json`. The file must exist and hold a
+  JSON object; it is read and followed, and never written. Edit it while the overlay runs to
+  watch the page follow.
 - **Nothing reaches the game or other players**: the fake data does not press keys (no
   backfire, no automatic gearbox) and is not sent to a co-op room.
 - Stop it by closing the app window or pressing Ctrl+C in the terminal.
@@ -114,6 +123,12 @@ forza-telemetry --screenshot big.png --size 3840x2160
   gets one warning, and the picture is a moment of the animation, so it is not reproducible. Use
   `animation-play-state: paused` or let your theme's animation depend only on the data if you want
   identical pictures.
+- **`--settings <FILE.json>`** starts the page with the settings in that file (a JSON object, as
+  saved in `theme-settings/<id>.json`) instead of none, so you can make one picture per state of
+  your settings: `forza-telemetry --screenshot a.png --theme ./my-theme --settings accent-red.json`.
+  Without it the page starts with **no settings** (your defaults, what a new user sees), whatever
+  the user has saved; the real settings file is never read or written by a screenshot.
+  *Why no saved settings:* the same command must give the same picture on every machine.
 - **The minimap is not in the picture.** The picture is made from your page alone; the app draws
   the minimap on the overlay, not in the page. When your page placed the minimap, the command
   prints one note, for example `note: the page placed the app's minimap at x 40, y 40, 320 x 220.
@@ -155,7 +170,8 @@ the screenshot file must end in .png (got "shot.txt")
 ```
 
 Things that do not go together: `--test-overlay` with `--screenshot`; `--at` or `--size` without
-`--screenshot`; `--install-theme` with anything else.
+`--screenshot`; `--settings` without `--test-overlay` or `--screenshot`; `--install-theme` with
+anything else.
 
 ## Good to know
 

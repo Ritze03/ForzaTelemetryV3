@@ -39,7 +39,24 @@ render({
   hud: { mode: "drift", drift: { score: 4200 } },
 });
 
+// The theme's settings (see settings.html): applied as CSS variables and a class, so a change
+// needs no redraw of the data. `setting()` is in defaults.js and gives the default for a setting
+// that was never changed.
+function applySettings(values) {
+  const root = document.documentElement.style;
+  root.setProperty("--accent", setting(values, "accent"));
+  root.setProperty("--label-size", setting(values, "labelSize") + "px");
+  root.setProperty("--panel-alpha", setting(values, "panelOpacity"));
+  document.getElementById("gear-cell").classList.toggle("hidden", !setting(values, "showGear"));
+}
+
 if (typeof forza !== "undefined") {
+  // The settings are there before this script runs, so the first paint is already right; onChange
+  // is called whenever they change, from the settings page, from another page or by editing the file.
+  applySettings(forza.settings.values);
+  forza.settings.onChange(applySettings);
   render(forza.data);
   forza.onData(render);
+} else {
+  applySettings({});
 }

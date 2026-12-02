@@ -21,6 +21,9 @@ pub mod manifest;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod screenshot;
+pub mod settings;
+#[cfg(all(test, target_os = "linux"))]
+mod settings_live;
 pub mod testmode;
 
 use std::fmt;
@@ -98,6 +101,9 @@ const EXAMPLE_FILES: &[(&str, &[u8])] = &[
     ("index.html", include_bytes!("../../assets/themes/example/index.html")),
     ("style.css", include_bytes!("../../assets/themes/example/style.css")),
     ("example.js", include_bytes!("../../assets/themes/example/example.js")),
+    ("defaults.js", include_bytes!("../../assets/themes/example/defaults.js")),
+    ("settings.html", include_bytes!("../../assets/themes/example/settings.html")),
+    ("settings.js", include_bytes!("../../assets/themes/example/settings.js")),
 ];
 
 // ---- store ---------------------------------------------------------------------------------
@@ -818,8 +824,15 @@ mod tests {
         assert_eq!(r.id, EXAMPLE_ID);
         let th = load_in(&base, EXAMPLE_ID).unwrap();
         assert!(th.overlay_path().is_file());
-        // Refreshing is fine and repeatable.
+        // Refreshing is fine and repeatable, and leaves the theme's settings alone (they are a
+        // separate file, `settings::settings_path_in`).
+        let saved = settings::settings_path_in(&base, EXAMPLE_ID).unwrap();
+        assert_eq!(saved, base.join("theme-settings/example.json"));
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(&saved, "{\"accent\": \"#ff0000\"}\n").unwrap();
         assert!(install_example_in(&base).unwrap().replaced);
+        assert_eq!(fs::read(&saved).unwrap(), b"{\"accent\": \"#ff0000\"}\n");
+        assert!(th.settings_path().is_some_and(|p| p.is_file()), "the example has a settings page");
         // The example folder in the repo is what is embedded and also installs as a folder.
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes/example");
         assert!(install_in(&t.join("base2"), &src).is_ok());
@@ -834,7 +847,13 @@ mod tests {
         for id in [EXAMPLE_ID, EXAMPLE_MINIMAP_ID] {
             let th = load_in(&base, id).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert!(th.overlay_path().is_file(), "{id}");
-            assert_eq!(embedded_files(id).map(|f| f.len()), Some(4));
+            // Every file of the repo folder is embedded, with the same bytes (and nothing else is).
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes").join(id);
+            let embedded = embedded_files(id).unwrap();
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), embedded.len(), "{id}: the repo folder and the embedded list differ in length");
+            for (name, bytes) in embedded {
+                assert_eq!(&fs::read(folder.join(name)).unwrap(), bytes, "{id}/{name}");
+            }
         }
         assert!(embedded_files("nope").is_none());
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes/example-minimap");

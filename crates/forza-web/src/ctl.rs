@@ -11,7 +11,7 @@ use serde_json::json;
 
 /// The theme API version the helper reports in `ready`; `forza.js` carries the same text as
 /// `forza.version` (a test keeps the two equal).
-pub const API_VERSION: &str = "1.1";
+pub const API_VERSION: &str = "1.2";
 
 /// Largest `forza.call` message the helper accepts from a page (the whole JSON text).
 pub const MAX_CALL: usize = 256 * 1024;
@@ -26,6 +26,9 @@ pub enum Cmd {
     Resume,
     Reload,
     Quit,
+    /// The theme's settings, as the text `{"rev":N,"s":{...}}` the page's script reads. Latest
+    /// wins, like data; delivered to every page even while paused.
+    Settings(String),
     /// The app's answer to a page call. `line` is the whole original JSON line (the page's script
     /// parses it), `id` is checked to be present.
     Reply { id: u64, line: String },
@@ -40,6 +43,9 @@ struct Raw<'a> {
     h: Option<i64>,
     id: Option<u64>,
     ok: Option<bool>,
+    rev: Option<u64>,
+    #[serde(borrow, default)]
+    s: Option<&'a RawValue>,
 }
 
 fn size(w: i64, h: i64) -> Result<Cmd, String> {
@@ -78,6 +84,10 @@ pub fn parse_line(line: &str) -> Result<Option<Cmd>, String> {
         "resize" => match (raw.w, raw.h) {
             (Some(w), Some(h)) => size(w, h).map(Some),
             _ => Err("resize needs \"w\" and \"h\"".into()),
+        },
+        "settings" => match (raw.rev, raw.s) {
+            (Some(rev), Some(s)) if s.get().starts_with('{') => Ok(Some(Cmd::Settings(format!("{{\"rev\":{rev},\"s\":{}}}", s.get())))),
+            _ => Err("settings needs a number \"rev\" and an object \"s\"".into()),
         },
         "pause" => Ok(Some(Cmd::Pause)),
         "resume" => Ok(Some(Cmd::Resume)),
@@ -268,6 +278,21 @@ mod tests {
         assert_eq!(r, Some(Cmd::Reply { id: 7, line: r#"{"t":"reply","id":7,"ok":true,"result":{"a":1}}"#.into() }));
         assert_eq!(parse_line("").unwrap(), None);
         assert_eq!(parse_line("   ").unwrap(), None);
+    }
+
+    #[test]
+    fn settings_command() {
+        let c = parse_line(r#"{"t":"settings","rev":4,"s":{"a": 1, "b":{"c":[true]}}}"#).unwrap();
+        assert_eq!(c, Some(Cmd::Settings(r#"{"rev":4,"s":{"a": 1, "b":{"c":[true]}}}"#.into())));
+        // the text handed on is valid JSON with exactly the two members
+        if let Some(Cmd::Settings(t)) = c {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!((v["rev"].as_u64(), v["s"]["b"]["c"][0].as_bool()), (Some(4), Some(true)));
+        }
+        assert!(parse_line(r#"{"t":"settings","s":{}}"#).is_err(), "no rev");
+        assert!(parse_line(r#"{"t":"settings","rev":1}"#).is_err(), "no s");
+        assert!(parse_line(r#"{"t":"settings","rev":1,"s":[1]}"#).is_err(), "s must be an object");
+        assert!(parse_line(r#"{"t":"settings","rev":-1,"s":{}}"#).is_err());
     }
 
     #[test]

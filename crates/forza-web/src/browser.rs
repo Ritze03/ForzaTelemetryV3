@@ -12,7 +12,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cef::*;
@@ -120,6 +120,11 @@ pub struct State {
     /// The newest data text not yet handed to the renderer (latest wins).
     pending: Mutex<Option<String>>,
     pump_scheduled: AtomicBool,
+    /// The newest `settings` text the app sent (`{"rev":N,"s":{...}}`), kept for good: the first
+    /// page is created with it (`wait_for_settings`), a page that reloads gets it again.
+    settings: Mutex<Option<String>>,
+    settings_cv: Condvar,
+    settings_scheduled: AtomicBool,
     console: Mutex<Budget>,
     blocked: Mutex<Budget>,
     calls: Mutex<Budget>,
@@ -137,10 +142,30 @@ impl State {
             report_delivery,
             pending: Mutex::new(None),
             pump_scheduled: AtomicBool::new(false),
+            settings: Mutex::new(None),
+            settings_cv: Condvar::new(),
+            settings_scheduled: AtomicBool::new(false),
             console: Mutex::new(Budget::new(200, now)),
             blocked: Mutex::new(Budget::new(50, now)),
             calls: Mutex::new(Budget::new(500, now)),
         }
+    }
+
+    /// Wait (at most `max`) for the app's first `settings` line and return its text, or `None` when
+    /// none came. Called before the first page is created (`--forza-wait-settings`): the app sends
+    /// it as its first line, so the wait is a pipe read, and the page then starts with the
+    /// settings in `forza.settings.values` before any of its own scripts run.
+    pub fn wait_for_settings(&self, max: Duration) -> Option<String> {
+        let end = Instant::now() + max;
+        let mut g = self.settings.lock().unwrap();
+        while g.is_none() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            g = self.settings_cv.wait_timeout(g, left).unwrap().0;
+        }
+        g.clone()
     }
 
     /// Send a message line, unless the budget for its kind is used up (then it is counted and
@@ -252,6 +277,15 @@ fn send_to_renderer(kind: &str, payload: &str) -> bool {
     true
 }
 
+/// Hand the newest settings text to the renderer (kind `settings`). UI thread. Not tied to the
+/// pause: a hidden page still keeps its settings current (it is a few bytes, and shown again it
+/// must be right at once).
+fn send_settings(state: &State) {
+    if let Some(text) = state.settings.lock().unwrap().clone() {
+        send_to_renderer("settings", &text);
+    }
+}
+
 /// How long a data frame may stay unacknowledged before the next one is sent anyway (a renderer
 /// that never answers, for example one that was reloaded in between, must not stall the data).
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -285,6 +319,19 @@ pub fn handle(state: &Arc<State>, cmd: Cmd) {
                 post_ui(move || {
                     s.pump_scheduled.store(false, Ordering::Release);
                     pump(&s);
+                });
+            }
+        }
+        Cmd::Settings(text) => {
+            *state.settings.lock().unwrap() = Some(text);
+            state.settings_cv.notify_all();
+            // One UI task at a time, and it sends whatever is newest by then: a burst of settings
+            // lines costs the page one message, not one each (the app throttles them as well).
+            if !state.settings_scheduled.swap(true, Ordering::AcqRel) {
+                let s = state.clone();
+                post_ui(move || {
+                    s.settings_scheduled.store(false, Ordering::Release);
+                    send_settings(&s);
                 });
             }
         }
@@ -574,6 +621,10 @@ wrap_load_handler! {
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, http_status_code: c_int) {
             if let Some(f) = frame.filter(|f| f.is_main() == 1) {
                 self.state.out.line(ctl::loaded_line(&CefString::from(&f.url()).to_string(), http_status_code));
+                // Belt and braces: the renderer already has the newest settings (it keeps every
+                // one it is sent, and the first page is created with them); a page that loaded in
+                // the instant a push was in flight still ends up with the right ones.
+                send_settings(&self.state);
             }
         }
 

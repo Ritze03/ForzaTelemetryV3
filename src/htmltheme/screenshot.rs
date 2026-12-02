@@ -32,8 +32,8 @@ use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
 
 use super::data::{ThemeFrame, UserSettings};
 use super::fake::{self, Scenario};
-use super::host::{Host, HostEvent, READY_TIMEOUT};
-use super::testmode;
+use super::host::{Host, HostEvent, Page, READY_TIMEOUT};
+use super::{settings, testmode};
 use crate::config::{AppConfig, OverlayConfig};
 
 /// No frame for this long after the data = the page is done painting.
@@ -103,7 +103,14 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
     let size = [o.size.0, o.size.1];
     // `host` is dropped on every way out of this function: the helper gets `quit`, is reaped, and
     // its shared memory and profile folder are removed.
-    let host = Host::start_with(1, &theme, false, size, tx, true)?;
+    // The theme's settings for the picture: none (its own defaults) or exactly `--settings FILE`,
+    // in memory only, so the picture never depends on the machine's saved settings (like the data).
+    let initial = match settings::cli_file() {
+        Some(p) => settings::read_file(p).map_err(|e| format!("--settings {}: {e}", p.display()))?.unwrap_or_default(),
+        None => settings::Values::new(),
+    };
+    let theme_settings = settings::Settings::in_memory(&theme.manifest.id, initial);
+    let host = Host::start_page(1, &theme, Page::Overlay, theme_settings, false, size, tx, true)?;
 
     let t0 = Instant::now();
     let mut st = Events::default();

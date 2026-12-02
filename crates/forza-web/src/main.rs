@@ -38,6 +38,9 @@ use browser::{State, ThemeCfg, ThemeHandlers, WebClient, WebLifeSpan, WebRenderH
 
 const TEST_PAGE: &str = include_str!("testpage.html");
 
+/// The longest the helper waits for the app's first `settings` line before it creates the page.
+const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the app asked for on the command line (browser process only).
 struct Opts {
     shm: PathBuf,
@@ -58,6 +61,8 @@ struct Opts {
     allow_network: bool,
     /// Send a `delivered` line when a data frame reached the page (the app's screenshot mode).
     report_delivery: bool,
+    /// The app sends a `settings` line first: wait for it before creating the page (theme mode).
+    wait_settings: bool,
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -84,6 +89,7 @@ fn parse_opts() -> Option<Opts> {
         page: arg("forza-page").unwrap_or_else(|| "index.html".to_owned()),
         allow_network: flag("forza-allow-network"),
         report_delivery: flag("forza-report-delivery"),
+        wait_settings: flag("forza-wait-settings"),
     })
 }
 
@@ -261,7 +267,7 @@ fn main() -> std::process::ExitCode {
     let Some(opts) = opts else {
         eprintln!(
             "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
-             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery]]"
+             dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery] [--forza-wait-settings]]"
         );
         return std::process::ExitCode::from(2);
     };
@@ -395,12 +401,28 @@ fn main() -> std::process::ExitCode {
     } else {
         opts.url.clone().unwrap_or_else(|| data_url(TEST_PAGE))
     };
+    // The theme's settings travel with the browser's creation (`extra_info`), so the renderer has
+    // them before the first page's scripts run. The app sends them as its first stdin line; waiting
+    // for it is a pipe read (CEF's own start took far longer already), with a limit so a caller that
+    // never sends one costs a delay, not a hang.
+    let mut extra_info = None;
+    if theme_mode && opts.wait_settings {
+        match state.wait_for_settings(SETTINGS_WAIT) {
+            Some(text) => {
+                extra_info = dictionary_value_create();
+                if let Some(d) = extra_info.as_mut() {
+                    d.set_string(Some(&CefString::from(renderer::EXTRA_SETTINGS)), Some(&CefString::from(text.as_str())));
+                }
+            }
+            None => eprintln!("forza-web: no settings line from the app within {} s; the page starts without them", SETTINGS_WAIT.as_secs()),
+        }
+    }
     let browser = browser_host_create_browser_sync(
         Some(&window_info),
         Some(&mut client),
         Some(&CefString::from(url.as_str())),
         Some(&browser_settings),
-        None,
+        extra_info.as_mut(),
         None,
     );
     let Some(browser) = browser else {

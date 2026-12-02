@@ -1,21 +1,26 @@
 # The `forza` script API
 
 Every overlay page gets one global object, **`forza`**, before any of its own scripts run. This
-page lists all of it. API version: **1.1** (`forza.version`).
+page lists all of it. API version: **1.2** (`forza.version`).
 
 ```
-forza.version                         "1.1"
+forza.version                         "1.2"
 forza.data                            the latest data object (null before the first)
 forza.onData(callback)                called for each new data object; returns unsubscribe()
 forza.call(name, payload)             send a message to the app; a Promise of the answer
 forza.minimap.set(placement)          put the app's minimap on your page; a Promise
 forza.minimap.clear()                 take it away; a Promise
 forza.minimap.follow(element, opts)   keep it on a page element; returns stop()
+forza.settings.values                 the theme's saved settings (a frozen object)
+forza.settings.set(name, value)       save a setting (or an object of them); a Promise
+forza.settings.remove(name)           delete a setting (or a list of them); a Promise
+forza.settings.reset()                delete all of them; a Promise
+forza.settings.onChange(callback)     called after every change; returns unsubscribe()
 ```
 
 `forza` is frozen: it cannot be replaced or extended, and nothing else the app uses is reachable
-from the page. Version 1.1 only **added** `forza.minimap`; a theme written for 1.0 works
-unchanged.
+from the page. Version 1.1 **added** `forza.minimap` and version 1.2 **added** `forza.settings`;
+a theme written for 1.0 or 1.1 works unchanged.
 
 ## `forza.data` and `forza.onData`
 
@@ -39,9 +44,206 @@ the message is over 256 KiB, when the payload is nested more than **126 levels**
 at once with `the message could not be read: nested too deep (at most 126 levels)`), or when
 `name` is not a non-empty text. At most **500 calls a
 second** get through; the rest are rejected at once with `rate limited: too many forza.call
-messages`. Calls with the names `minimap.set` and `minimap.clear` are the minimap's (below);
+messages`. Calls with the names `minimap.set` and `minimap.clear` are the minimap's, and
+`settings.set`, `settings.remove` and `settings.reset` are the settings' (both below; use the
+`forza.minimap` and `forza.settings` functions, which check what you pass before it is sent);
 **any other name is answered with the error `unknown call`**. Add `.catch(() => {})` to a call
 whose answer you do not use, or its rejection is printed in the console.
+
+## Settings
+
+A theme can keep **its own settings**: one JSON object the user's choices live in (an accent
+colour, a switch, a size). The app saves it for you, per theme, in its own file; it is **the same
+object for every page of the theme** (the overlay page and the theme's settings page, see
+[manifest](manifest.md) `pages.settings`), and the app keeps every page current, live.
+
+```js
+forza.settings.values                 // { accent: "#ff8800", showGear: false }; {} when nothing is saved
+forza.settings.values.accent ?? "#ffffff"   // your own default for a setting that is not there
+```
+
+- **`forza.settings.values`** is the current object, **frozen**, and replaced as a whole on every
+  change (do not keep a reference and expect it to change; read `forza.settings.values` again).
+  It holds what the user saved and **nothing else**: **defaults belong in your page** (`?? 13`),
+  so a theme update that adds a setting needs no migration, and `reset()` simply deletes the
+  names. It is already filled when your first script runs, so the first paint can use it (a page
+  that sets its colour in a script at the top of `<body>` never shows the default for a frame).
+- **`forza.settings.set(name, value)`** saves one setting; **`set({ a: 1, b: 2 })`** saves
+  several in one step. `value` is anything JSON can hold (text, number, `true` / `false`, `null`,
+  an array, an object). It is **merged** into the saved object (other names stay). The Promise
+  resolves with **`{ changed: [names] }`** (names whose value really changed; setting what is
+  already there changes nothing and resolves with `{ changed: [] }`), **after `forza.settings.values`
+  has been updated** in your page, so `await forza.settings.set("n", 5)` followed by
+  `forza.settings.values.n` reads 5. It is rejected with an `Error` when the app refuses the value
+  (the limits below), and with a `TypeError` when the arguments are wrong (not a name and a
+  value, an array, `undefined`, a function: JSON cannot hold those; use `remove` to delete).
+- **`forza.settings.remove(name)`** / **`remove(["a", "b"])`** deletes settings; the same
+  Promise. **`forza.settings.reset()`** deletes all of them (your defaults apply again).
+- **`forza.settings.onChange(callback)`** calls `callback(values, changed)` after every change,
+  whoever made it: this page, another page of the theme, or the file edited by hand, with
+  `values` the new object and `changed` the list of names that changed (set, changed or
+  removed). It is **not** called for the values the page started with (read `forza.settings.values`
+  once for those) and **not** when an update changes nothing. It returns a function that stops
+  it. A callback that throws is reported in the console and does not stop the others.
+
+```js
+function apply(values) {
+  document.documentElement.style.setProperty("--accent", values.accent ?? "#ffffff");
+}
+apply(forza.settings.values);          // the first paint
+forza.settings.onChange(apply);        // and every change after
+```
+
+**Setting a slider or a colour many times is fine**: calls are cheap, the app keeps only the
+newest value and writes the file a few times a second at most (see [Limits](#limits-and-errors)).
+Do not call `set` for something that is not the user's choice (a counter that changes with the
+game: that is what `forza.data` is for).
+
+### Where the settings live
+
+`<app data>/theme-settings/<theme id>.json`, **one file per theme, written by the app and
+readable by anyone**. The user can edit it by hand or copy it between machines; **a running
+overlay follows the edit within about a second**, with no restart. The file is **not** part of
+the theme, so installing, updating or reinstalling a theme never touches it, and it is **not**
+part of the app's `config.json`, a profile or a preset. The page reaches **only its own
+theme's** settings: nothing in the API takes a theme name, and a `theme` member in a call is an
+error. Uninstalling a theme does not delete its file (the user may install it again).
+
+### Limits and errors
+
+The app checks every call; the page is someone else's JavaScript. Nothing is changed when a call
+is refused, and the Promise rejects with the message.
+
+| Limit | Value |
+|---|---|
+| the whole object, as JSON without spaces | 256 KiB (also the size of one `forza.call`, so a single `set` can use it all) |
+| names (top-level keys) | 512 |
+| one name | 128 bytes, not empty, no control characters, and not `__proto__` |
+| nesting inside one value | 32 levels of arrays and objects |
+| a call, as sent | 256 KiB and 126 levels (`forza.call`'s own limits, checked first) |
+
+A name is only a name: `../x`, `a/b` or `C:\x` are stored as that text and **never become a
+path**. `constructor`, `toString` and the like are ordinary names, and a setting can never change
+what `Object.prototype` or `forza.settings.values` inherit. The messages say what is wrong, for
+example `too many settings: 602 (at most 512)`, `the value of "deep" is nested deeper than 32
+levels`, `"__proto__" is not allowed as a setting's name`, `settings.set: unknown member "theme"
+(allowed: values)`.
+
+### Several changes at once, and the order
+
+Changes from one page arrive in order, and the app's answer to a `set` comes after every earlier
+one. A change from two places in the same second (two pages, or a page and a hand edit) is
+merged **by name**: a name changed in one place and not the other keeps both changes; the same
+name changed in both ends with the later write. Updates are delivered newest-wins: a page that
+is busy sees the newest object, not every step in between (`changed` of that one call lists
+everything that differs from what the page had before).
+
+### In the test mode
+
+`forza-telemetry --test-overlay ./my-theme` shows your theme with a **real settings store that is
+read-only**: the saved file of that theme is read and followed (edit it, the page follows within
+a second), and `set` / `remove` / `reset` from your page work **in memory for that run** and
+reach every page of the run, but **nothing is written to the file**, so trying a theme never
+changes what the user saved. Start it with a settings file of your own to try values without
+touching the saved ones:
+
+```
+forza-telemetry --test-overlay ./my-theme --settings try.json
+```
+
+`--settings FILE.json` replaces the saved file for the run (it must exist and be a JSON object);
+it is read and followed like the saved one and never written. See [testing](testing.md).
+
+### In a screenshot
+
+`--screenshot` starts from **no settings** (your defaults, as a new user sees them) unless you
+pass `--settings FILE.json`; changes your page makes live in memory and the file is never
+written. `--settings` is the way to draw a picture of each state of your settings.
+
+### A complete small example
+
+`theme.json`:
+
+```json
+{ "id": "my-settings", "name": "My settings", "version": "1.0",
+  "pages": { "overlay": "index.html", "settings": "settings.html" }, "data": [] }
+```
+
+`index.html` (the overlay: a speed read-out in the user's accent colour):
+
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    html, body { margin: 0; background: transparent; }
+    #speed { position: absolute; left: 40px; bottom: 40px; font: bold 64px sans-serif;
+             color: var(--accent, #ffffff); }
+  </style>
+</head>
+<body>
+  <div id="speed">0</div>
+  <script>
+    // Your defaults live here, not in the saved object.
+    const DEFAULTS = { accent: "#ffffff", size: 64 };
+    const speed = document.getElementById("speed");
+
+    function apply(values) {
+      const accent = values.accent ?? DEFAULTS.accent;
+      const size = values.size ?? DEFAULTS.size;
+      speed.style.setProperty("--accent", accent);
+      speed.style.fontSize = size + "px";
+    }
+    apply(forza.settings.values);            // first paint, already with the saved values
+    forza.settings.onChange(apply);          // live, from the settings page or a hand edit
+
+    forza.onData((d) => { speed.textContent = Math.round(d?.extras?.speed ?? 0); });
+  </script>
+</body>
+</html>
+```
+
+`settings.html` (what the user sees on the Overlay tab's Theme page; a normal page):
+
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 16px; font: 14px sans-serif; color: #eee; background: #222; }
+    label { display: block; margin: 12px 0; }
+  </style>
+</head>
+<body>
+  <label>Accent colour <input id="accent" type="color"></label>
+  <label>Size <input id="size" type="range" min="24" max="120"></label>
+  <button id="reset">Reset</button>
+  <script>
+    const DEFAULTS = { accent: "#ffffff", size: 64 };
+    const accent = document.getElementById("accent");
+    const size = document.getElementById("size");
+
+    function show(values) {
+      accent.value = values.accent ?? DEFAULTS.accent;
+      size.value = values.size ?? DEFAULTS.size;
+    }
+    show(forza.settings.values);
+    forza.settings.onChange(show);           // the overlay or a hand edit changed something
+
+    accent.addEventListener("input", () => forza.settings.set("accent", accent.value));
+    size.addEventListener("input", () => forza.settings.set("size", Number(size.value)));
+    document.getElementById("reset").addEventListener("click", () => forza.settings.reset());
+  </script>
+</body>
+</html>
+```
+
+Dragging the slider calls `set` for every step; the overlay follows each one, and the app writes
+the file only a few times a second. (The repository's `assets/themes/example/` does the same
+with four settings, and puts the defaults in a `defaults.js` that both pages load, so they cannot
+drift apart.)
 
 ## The minimap
 

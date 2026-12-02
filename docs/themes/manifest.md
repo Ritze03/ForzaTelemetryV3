@@ -41,7 +41,7 @@ Rules for what is inside:
 {
   "id": "example",
   "name": "Example theme",
-  "version": "1.0",
+  "version": "1.1",
   "author": "Your name",
   "pages": {
     "overlay": "index.html",
@@ -59,7 +59,7 @@ Rules for what is inside:
 | `author` | no | Text. May be empty or left out. |
 | `pages` | yes | An object with the pages below. |
 | `pages.overlay` | yes | Path of the overlay page (an HTML file) inside the theme. |
-| `pages.settings` | no | Path of the theme's own settings page (an HTML file) inside the theme. |
+| `pages.settings` | no | Path of the theme's own settings page (an HTML file) inside the theme: a normal page that reads and changes the theme's [settings](api.md#settings) through `forza.settings`, and is meant to be shown in the app's Overlay tab. It gets the same `forza` object as the overlay page (without the minimap calls), and **the same settings object**: a change made on it reaches the running overlay at once. Leave it out when the theme has no settings, or when the user is meant to edit the file by hand. |
 | `data` | no | A list of extra data the theme asks for. Allowed values: `roads`, `pois`, `race_lines`, `route_shape`, `power_curves`. Any other value is an error. Each is sent only to themes that list it. |
 
 Paths in `pages` must be **relative to the theme folder**, must **not** start with `/`, must
@@ -99,8 +99,10 @@ Run `forza-telemetry --help` to list all flags.
 with the environment variable `FORZA_DATA_DIR`.
 
 Settings are kept **apart** from the theme on purpose: installing a newer version of a theme
-replaces the theme folder but never touches its settings. Do not store settings inside your
-theme folder.
+replaces the theme folder but never touches its settings (nor does reinstalling the same
+version). Do not store settings inside your theme folder: the app's `forza.settings` is the way
+(see [the API](api.md#settings)). The file is one JSON object, `{ "accent": "#ff8800", ... }`; the
+user may edit it by hand while the overlay runs.
 
 ## When an install is refused
 

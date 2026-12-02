@@ -1,10 +1,11 @@
 {
   "id": "example",
   "name": "Example theme",
-  "version": "1.0",
+  "version": "1.1",
   "author": "Forza Telemetry V3",
   "pages": {
-    "overlay": "index.html"
+    "overlay": "index.html",
+    "settings": "settings.html"
   },
   "data": []
 }

@@ -1,4 +1,4 @@
-// The `forza` script API of an overlay theme page (API version 1.1).
+// The `forza` script API of an overlay theme page (API version 1.2).
 //
 // The helper (`crates/forza-web`) evaluates this file in every theme page's JavaScript context
 // as soon as the context exists, before any script of the page runs. The file is ONE function
@@ -6,9 +6,9 @@
 // a text to the app, and keeps the function it returns, `deliver(kind, json)`, in Rust: the page
 // only ever gets `window.forza`, never `send` or `deliver`.
 //
-// Adding to the API later (settings ...) means: add a member to `forza` below and, if the app
-// pushes something new into the page, a handler under `handlers` (the helper delivers a message
-// of kind K by calling `handlers[K](json)`).
+// Adding to the API later means: add a member to `forza` below and, if the app pushes something
+// new into the page, a handler under `handlers` (the helper delivers a message of kind K by
+// calling `handlers[K](json)`).
 (function (send) {
   "use strict";
 
@@ -121,9 +121,150 @@
     };
   }
 
+  // ---- settings ---------------------------------------------------------------------------
+
+  // The theme's own settings: one object, saved by the app per theme, the same for every page of
+  // the theme (the overlay and the settings page). The app owns it; this is a mirror that the app
+  // keeps current. Everything is checked by the app (names, sizes), nothing here.
+  //
+  // Objects are never built with `obj[name] = ...` from a name that came from outside: a name
+  // like "__proto__" would then change the prototype instead of adding a setting. Parsed JSON
+  // defines own properties, and `defineProperty` below does the same.
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const keysOf = Object.keys;
+  const freeze = Object.freeze;
+  const defineProp = Object.defineProperty;
+  const SETTINGS_WAIT_MS = 3000;
+
+  let settings = freeze(parse("{}")); // current values; replaced (never changed) on every update
+  let settingsRev = 0; // the app's revision of `settings`; 0 = nothing received yet
+  const settingsListeners = [];
+  const settingsWaiters = []; // { rev, resolve, timer }: calls waiting for their own change to arrive
+
+  // An update from the app: `next` replaces `settings`; listeners hear which names changed.
+  function applySettings(rev, next) {
+    if (rev <= settingsRev) return; // the one we have, or an older one
+    const prev = settings;
+    const changed = [];
+    const nextKeys = keysOf(next);
+    for (let i = 0; i < nextKeys.length; i++) {
+      const k = nextKeys[i];
+      if (!hasOwn.call(prev, k) || stringify(prev[k]) !== stringify(next[k])) changed.push(k);
+    }
+    const prevKeys = keysOf(prev);
+    for (let i = 0; i < prevKeys.length; i++) {
+      if (!hasOwn.call(next, prevKeys[i])) changed.push(prevKeys[i]);
+    }
+    settings = freeze(next);
+    settingsRev = rev;
+    for (let i = settingsWaiters.length - 1; i >= 0; i--) {
+      const w = settingsWaiters[i];
+      if (w.rev <= rev) {
+        settingsWaiters.splice(i, 1);
+        clearTimer(w.timer);
+        w.resolve();
+      }
+    }
+    if (changed.length === 0) return;
+    const snapshot = settingsListeners.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      try {
+        snapshot[i](settings, changed.slice());
+      } catch (e) {
+        logError(e);
+      }
+    }
+  }
+
+  // Resolves once this page has received revision `rev` (or after 3 s, so a lost update cannot
+  // hang a page): after `await forza.settings.set(...)`, `forza.settings.values` is up to date.
+  function whenApplied(rev) {
+    if (settingsRev >= rev) return Promise.resolve();
+    return new Promise(function (resolve) {
+      const w = { rev: rev, resolve: resolve, timer: 0 };
+      w.timer = setTimer(function () {
+        const i = settingsWaiters.indexOf(w);
+        if (i >= 0) settingsWaiters.splice(i, 1);
+        resolve();
+      }, SETTINGS_WAIT_MS);
+      settingsWaiters.push(w);
+    });
+  }
+
+  function settingsCall(name, payload) {
+    return call(name, payload).then(function (r) {
+      const rev = r && typeof r.rev === "number" ? r.rev : 0;
+      const changed = r && Array.isArray(r.changed) ? r.changed : [];
+      return whenApplied(rev).then(function () {
+        return { changed: changed };
+      });
+    });
+  }
+
+  function checkSettingValue(name, v) {
+    const t = typeof v;
+    if (t === "undefined" || t === "function" || t === "symbol") {
+      throw new TypeError('forza.settings.set: the value of "' + name + '" is ' + t + ", which JSON cannot hold (use remove() to delete a setting)");
+    }
+  }
+
+  // set(name, value) or set({name: value, ...}) -> Promise<{changed: [names]}>. Resolves when the
+  // app has stored the change AND this page has received it (so `values` is current).
+  function setSetting(a, b) {
+    let values;
+    try {
+      if (typeof a === "string") {
+        if (arguments.length < 2) throw new TypeError("forza.settings.set(name, value): the value is missing");
+        checkSettingValue(a, b);
+        values = {};
+        defineProp(values, a, { value: b, enumerable: true, configurable: true, writable: true });
+      } else if (a !== null && typeof a === "object" && !Array.isArray(a)) {
+        const ks = keysOf(a);
+        for (let i = 0; i < ks.length; i++) checkSettingValue(ks[i], a[ks[i]]);
+        values = a;
+      } else {
+        throw new TypeError("forza.settings.set: pass (name, value) or an object of name: value pairs");
+      }
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return settingsCall("settings.set", { values: values });
+  }
+
+  // remove(name) or remove([names]) -> Promise<{changed: [names]}>
+  function removeSetting(a) {
+    const keys = Array.isArray(a) ? a : [a];
+    for (let i = 0; i < keys.length; i++) {
+      if (typeof keys[i] !== "string") return Promise.reject(new TypeError("forza.settings.remove: pass a name or a list of names (strings)"));
+    }
+    return settingsCall("settings.remove", { keys: keys });
+  }
+
+  // reset() -> Promise<{changed: [names]}>: removes every setting (the page's own defaults apply).
+  function resetSettings() {
+    return settingsCall("settings.reset", null);
+  }
+
+  // onChange(cb): cb(values, changedNames) after every change, from this page, any other page of
+  // the theme, or an edit of the file. Not called for the values the page starts with. Returns a
+  // function that unsubscribes.
+  function onSettingsChange(cb) {
+    if (typeof cb !== "function") throw new TypeError("forza.settings.onChange: callback must be a function");
+    settingsListeners.push(cb);
+    return function unsubscribe() {
+      const i = settingsListeners.indexOf(cb);
+      if (i >= 0) settingsListeners.splice(i, 1);
+    };
+  }
+
   // ---- app -> page ------------------------------------------------------------------------
 
   const handlers = {
+    // The theme's settings: {"rev":N,"s":{...}}.
+    settings: function (json) {
+      const m = parse(json);
+      if (m && typeof m.rev === "number" && m.s && typeof m.s === "object") applySettings(m.rev, m.s);
+    },
     // A data frame: the JSON text of the data object.
     data: function (json) {
       data = parse(json);
@@ -151,7 +292,7 @@
   // ---- the API ----------------------------------------------------------------------------
 
   const forza = {
-    version: "1.1",
+    version: "1.2",
     // The latest data object, or null before the first one arrived.
     get data() {
       return data;
@@ -168,6 +309,17 @@
     },
     call: call,
     minimap: Object.freeze({ set: setMinimap, clear: clearMinimap, follow: followMinimap }),
+    settings: freeze({
+      // The current settings object (frozen, replaced on every change); {} when nothing is saved.
+      // Already filled when the page's first script runs.
+      get values() {
+        return settings;
+      },
+      set: setSetting,
+      remove: removeSetting,
+      reset: resetSettings,
+      onChange: onSettingsChange,
+    }),
   };
   Object.freeze(forza);
   // Not writable, not configurable: a theme cannot replace the API by accident.
