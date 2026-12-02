@@ -55,6 +55,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(ForzaApp::new(cc)))),
     );
+    htmltheme::settings::flush_all(); // theme settings changed in the last moments
     htmltheme::testmode::cleanup(); // the example theme unpacked for a test run, if any
     result
 }

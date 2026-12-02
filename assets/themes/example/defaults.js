@@ -6,6 +6,7 @@ const DEFAULTS = {
   showGear: true, // show the gear cell
   labelSize: 13, // size of the small labels, in px
   panelOpacity: 0.75, // how opaque the dark panel is, 0 to 1
+  driver: "", // a name shown in the panel; nothing is shown while it is empty
 };
 
 // The value of setting `name` in `values` (forza.settings.values), or its default when it is

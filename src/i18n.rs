@@ -1553,6 +1553,22 @@ fn de(s: &str) -> Option<&'static str> {
         "Needs an installed theme and the Chromium runtime." => "Braucht ein installiertes Theme und die Chromium-Laufzeit.",
         "Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."
             => "Zeigt das gewählte Theme mit erfundenen Spieldaten, ohne das Spiel, in einem zweiten Fenster. Es wird nichts gespeichert.",
+        "Theme settings" => "Theme-Einstellungen",
+        "This theme has no settings page." => "Dieses Theme hat keine Einstellungsseite.",
+        "The settings page needs the theme helper (forza-web), which was not found."
+            => "Die Einstellungsseite braucht den Theme-Helfer (forza-web), der nicht gefunden wurde.",
+        "The settings page needs the Chromium runtime. Install it with the Chromium runtime card."
+            => "Die Einstellungsseite braucht die Chromium-Laufzeit. Installiere sie im Kasten Chromium-Laufzeit.",
+        "The Chromium runtime is being downloaded. The settings page appears when it is installed."
+            => "Die Chromium-Laufzeit wird heruntergeladen. Die Einstellungsseite erscheint, sobald sie installiert ist.",
+        "The settings page could not be started." => "Die Einstellungsseite konnte nicht gestartet werden.",
+        "The settings page can't be shown:" => "Die Einstellungsseite kann nicht angezeigt werden:",
+        "The settings page is starting…" => "Die Einstellungsseite startet…",
+        "The page tried to reach the internet. Turn on Allow network access above if it needs it."
+            => "Die Seite wollte das Internet erreichen. Schalte oben Netzwerkzugriff erlauben ein, falls sie es braucht.",
+        "Typing goes to the page. Press Esc or click outside it to use the app's keys again."
+            => "Tastatureingaben gehen an die Seite. Drücke Esc oder klicke außerhalb, um wieder die Tasten der App zu nutzen.",
+        "Click the page to use it with mouse and keyboard." => "Klicke auf die Seite, um sie mit Maus und Tastatur zu bedienen.",
 
         _ => return None,
     })

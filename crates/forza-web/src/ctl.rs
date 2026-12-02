@@ -21,7 +21,9 @@ pub const MAX_CALL: usize = 256 * 1024;
 pub enum Cmd {
     /// A data frame: the raw JSON text of its `d` member.
     Data(String),
-    Resize(i32, i32),
+    /// New view size in CSS px and the device scale (1.0 when the line has none): the picture is
+    /// `ceil(w * scale)` x `ceil(h * scale)` px.
+    Resize(i32, i32, f32),
     Pause,
     Resume,
     Reload,
@@ -32,7 +34,46 @@ pub enum Cmd {
     /// The app's answer to a page call. `line` is the whole original JSON line (the page's script
     /// parses it), `id` is checked to be present.
     Reply { id: u64, line: String },
+    /// Mouse, wheel, keyboard and focus from the app's Theme page (I16), already validated.
+    Input(Input),
+    /// The app wants the page's selected text (answered with a `selection` line).
+    Copy,
 }
+
+/// The mouse buttons a page sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// One input event for the page. Coordinates are in the page's CSS px (CEF's view coordinates;
+/// the picture is `scale` times bigger), `mods` are CEF's `cef_event_flags_t` bits, masked to the
+/// ones that exist.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Input {
+    MouseMove { x: i32, y: i32, mods: u32 },
+    MouseButton { x: i32, y: i32, button: Button, down: bool, clicks: i32, mods: u32 },
+    MouseLeave { mods: u32 },
+    /// Scroll by `dx`, `dy` CSS px (positive `dy` = the content moves down, as a wheel turned away from the user).
+    Wheel { x: i32, y: i32, dx: i32, dy: i32, mods: u32 },
+    /// A key goes down or up. `vk` is a Windows virtual-key code, `native` the platform scancode
+    /// (0 when the app has none).
+    Key { down: bool, vk: i32, native: i32, mods: u32 },
+    /// A typed character (a Unicode scalar), after the keys that made it.
+    Char { ch: char, mods: u32 },
+    /// The page has (or lost) keyboard focus.
+    Focus(bool),
+}
+
+/// All `cef_event_flags_t` bits that exist (caps lock .. is-repeat); the rest is dropped.
+pub const MOD_MASK: u32 = (1 << 14) - 1;
+/// The coordinates and deltas the helper accepts (CSS px); anything bigger is refused.
+const COORD_MAX: f64 = 1_000_000.0;
+/// The scale factors the helper accepts.
+pub const SCALE_MIN: f32 = 0.5;
+pub const SCALE_MAX: f32 = 4.0;
 
 #[derive(Deserialize)]
 struct Raw<'a> {
@@ -46,14 +87,93 @@ struct Raw<'a> {
     rev: Option<u64>,
     #[serde(borrow, default)]
     s: Option<&'a RawValue>,
+    // the view's device scale, and the input commands (I16)
+    scale: Option<f64>,
+    x: Option<f64>,
+    y: Option<f64>,
+    dx: Option<f64>,
+    dy: Option<f64>,
+    b: Option<&'a str>,
+    down: Option<bool>,
+    n: Option<i64>,
+    m: Option<u64>,
+    vk: Option<i64>,
+    nat: Option<i64>,
+    ch: Option<u32>,
+    on: Option<bool>,
 }
 
-fn size(w: i64, h: i64) -> Result<Cmd, String> {
-    let ok = |v: i64, max: usize| v >= 1 && v as usize <= max;
+/// The picture's size in px for a view of `w` x `h` CSS px at `scale` (what CEF paints).
+pub fn picture_size(w: i32, h: i32, scale: f32) -> (i32, i32) {
+    ((w as f32 * scale).ceil() as i32, (h as f32 * scale).ceil() as i32)
+}
+
+fn size(w: i64, h: i64, scale: f64) -> Result<Cmd, String> {
+    if !(scale.is_finite() && (f64::from(SCALE_MIN)..=f64::from(SCALE_MAX)).contains(&scale)) {
+        return Err(format!("scale {scale} out of range ({SCALE_MIN}..={SCALE_MAX})"));
+    }
+    let ok = |v: i64, max: usize| v >= 1 && v <= max as i64;
     if ok(w, crate::proto::MAX_W) && ok(h, crate::proto::MAX_H) {
-        Ok(Cmd::Resize(w as i32, h as i32))
+        let scale = scale as f32;
+        let (pw, ph) = picture_size(w as i32, h as i32, scale);
+        // The picture must fit the shared memory slot.
+        if pw as usize > crate::proto::MAX_W || ph as usize > crate::proto::MAX_H {
+            return Err(format!("size {w}x{h} at scale {scale} is a picture of {pw}x{ph}, over the limit {}x{}", crate::proto::MAX_W, crate::proto::MAX_H));
+        }
+        Ok(Cmd::Resize(w as i32, h as i32, scale))
     } else {
         Err(format!("size {w}x{h} out of range (1..={}x{})", crate::proto::MAX_W, crate::proto::MAX_H))
+    }
+}
+
+/// A coordinate or delta as a whole number of CSS px: finite and within [`COORD_MAX`].
+fn coord(v: Option<f64>, what: &str) -> Result<i32, String> {
+    match v {
+        Some(v) if v.is_finite() && v.abs() <= COORD_MAX => Ok(v.round() as i32),
+        Some(_) => Err(format!("{what} out of range")),
+        None => Err(format!("missing \"{what}\"")),
+    }
+}
+
+/// Validate one input command (`mouse_move`, `mouse_button`, `mouse_leave`, `wheel`, `key`, `char`, `focus`).
+fn input(raw: &Raw) -> Result<Input, String> {
+    let mods = (raw.m.unwrap_or(0) & u64::from(MOD_MASK)) as u32;
+    match raw.t {
+        "mouse_move" => Ok(Input::MouseMove { x: coord(raw.x, "x")?, y: coord(raw.y, "y")?, mods }),
+        "mouse_button" => {
+            let button = match raw.b {
+                Some("left") => Button::Left,
+                Some("middle") => Button::Middle,
+                Some("right") => Button::Right,
+                _ => return Err("mouse_button needs \"b\": left, middle or right".into()),
+            };
+            let clicks = raw.n.unwrap_or(1);
+            if !(1..=3).contains(&clicks) {
+                return Err("\"n\" (click count) must be 1 to 3".into());
+            }
+            let down = raw.down.ok_or("mouse_button needs \"down\"")?;
+            Ok(Input::MouseButton { x: coord(raw.x, "x")?, y: coord(raw.y, "y")?, button, down, clicks: clicks as i32, mods })
+        }
+        "mouse_leave" => Ok(Input::MouseLeave { mods }),
+        "wheel" => Ok(Input::Wheel { x: coord(raw.x, "x")?, y: coord(raw.y, "y")?, dx: coord(raw.dx.or(Some(0.0)), "dx")?, dy: coord(raw.dy.or(Some(0.0)), "dy")?, mods }),
+        "key" => {
+            let vk = raw.vk.ok_or("key needs \"vk\"")?;
+            let native = raw.nat.unwrap_or(0);
+            if !(1..=255).contains(&vk) || !(0..=0xFFFF).contains(&native) {
+                return Err("key code out of range".into());
+            }
+            Ok(Input::Key { down: raw.down.ok_or("key needs \"down\"")?, vk: vk as i32, native: native as i32, mods })
+        }
+        "char" => {
+            let ch = raw.ch.and_then(char::from_u32).ok_or("char needs \"ch\": a Unicode scalar value")?;
+            // Printable text, plus the two a key produces (Enter, Tab).
+            if ch.is_control() && !matches!(ch, '\r' | '\t') {
+                return Err("char is a control character".into());
+            }
+            Ok(Input::Char { ch, mods })
+        }
+        "focus" => Ok(Input::Focus(raw.on.ok_or("focus needs \"on\"")?)),
+        _ => Err("not an input command".into()),
     }
 }
 
@@ -69,7 +189,7 @@ pub fn parse_line(line: &str) -> Result<Option<Cmd>, String> {
         return match it.next() {
             Some("quit") => Ok(Some(Cmd::Quit)),
             Some("size") => match (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok())) {
-                (Some(w), Some(h)) => size(w, h).map(Some),
+                (Some(w), Some(h)) => size(w, h, 1.0).map(Some),
                 _ => Err("size needs two numbers".into()),
             },
             other => Err(format!("unknown command {:?}", other.unwrap_or(""))),
@@ -82,7 +202,7 @@ pub fn parse_line(line: &str) -> Result<Option<Cmd>, String> {
             None => Err("data command without \"d\"".into()),
         },
         "resize" => match (raw.w, raw.h) {
-            (Some(w), Some(h)) => size(w, h).map(Some),
+            (Some(w), Some(h)) => size(w, h, raw.scale.unwrap_or(1.0)).map(Some),
             _ => Err("resize needs \"w\" and \"h\"".into()),
         },
         "settings" => match (raw.rev, raw.s) {
@@ -93,6 +213,8 @@ pub fn parse_line(line: &str) -> Result<Option<Cmd>, String> {
         "resume" => Ok(Some(Cmd::Resume)),
         "reload" => Ok(Some(Cmd::Reload)),
         "quit" => Ok(Some(Cmd::Quit)),
+        "copy" => Ok(Some(Cmd::Copy)),
+        "mouse_move" | "mouse_button" | "mouse_leave" | "wheel" | "key" | "char" | "focus" => input(&raw).map(|i| Some(Cmd::Input(i))),
         "reply" => match (raw.id, raw.ok) {
             (Some(id), Some(_)) => Ok(Some(Cmd::Reply { id, line: line.to_owned() })),
             _ => Err("reply needs \"id\" and \"ok\"".into()),
@@ -221,6 +343,25 @@ pub fn state_line(paused: bool) -> String {
     json!({"t": if paused { "paused" } else { "resumed" }}).to_string()
 }
 
+/// The cursor the page wants (`on_cursor_change`), one of [`CURSORS`] (`default`, `pointer`,
+/// `text`, ...). Sent when it changes only.
+pub fn cursor_line(name: &str) -> String {
+    json!({"t": "cursor", "c": name}).to_string()
+}
+
+/// The page's selected text, the answer to `copy` (at most [`MAX_SELECTION`] characters).
+pub fn selection_line(text: &str) -> String {
+    json!({"t": "selection", "text": text.chars().take(MAX_SELECTION).collect::<String>()}).to_string()
+}
+
+/// The longest selection handed to the app (characters).
+pub const MAX_SELECTION: usize = 16 * 1024;
+
+/// The cursor names of a `cursor` line (the CSS names, what the page asked for in `cursor:`).
+/// Every cursor CEF knows maps to one of these, so the app needs no more than this small set.
+pub const CURSORS: &[&str] =
+    &["default", "pointer", "text", "grab", "grabbing", "not-allowed", "wait", "progress", "help", "crosshair", "move", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "none"];
+
 pub fn suppressed_line(what: &str, n: u32) -> String {
     json!({"t": "suppressed", "what": what, "n": n}).to_string()
 }
@@ -268,7 +409,8 @@ mod tests {
         assert_eq!(parse_line(r#"{"t":"data","d":{"rpm":7000,"s":"x y"}}"#).unwrap(), Some(Cmd::Data(r#"{"rpm":7000,"s":"x y"}"#.into())));
         // whitespace inside is kept verbatim (RawValue), a number is accepted as opaque JSON too
         assert_eq!(parse_line(r#"{"t":"data","d": [1, 2] }"#).unwrap(), Some(Cmd::Data("[1, 2]".into())));
-        assert_eq!(parse_line(r#"{"t":"resize","w":1280,"h":720}"#).unwrap(), Some(Cmd::Resize(1280, 720)));
+        assert_eq!(parse_line(r#"{"t":"resize","w":1280,"h":720}"#).unwrap(), Some(Cmd::Resize(1280, 720, 1.0)));
+        assert_eq!(parse_line(r#"{"t":"resize","w":400,"h":300,"scale":1.5}"#).unwrap(), Some(Cmd::Resize(400, 300, 1.5)));
         assert_eq!(parse_line(r#"{"t":"pause"}"#).unwrap(), Some(Cmd::Pause));
         assert_eq!(parse_line(r#"{"t":"resume"}"#).unwrap(), Some(Cmd::Resume));
         assert_eq!(parse_line(r#"{"t":"reload"}"#).unwrap(), Some(Cmd::Reload));
@@ -295,9 +437,72 @@ mod tests {
         assert!(parse_line(r#"{"t":"settings","rev":-1,"s":{}}"#).is_err());
     }
 
+    fn input_of(line: &str) -> Result<Input, String> {
+        match parse_line(line)? {
+            Some(Cmd::Input(i)) => Ok(i),
+            other => Err(format!("not an input: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn input_commands() {
+        assert_eq!(input_of(r#"{"t":"mouse_move","x":10.4,"y":20.6,"m":16}"#).unwrap(), Input::MouseMove { x: 10, y: 21, mods: 16 });
+        assert_eq!(
+            input_of(r#"{"t":"mouse_button","x":1,"y":2,"b":"left","down":true,"n":2}"#).unwrap(),
+            Input::MouseButton { x: 1, y: 2, button: Button::Left, down: true, clicks: 2, mods: 0 }
+        );
+        assert_eq!(input_of(r#"{"t":"mouse_button","x":1,"y":2,"b":"right","down":false}"#).unwrap(), Input::MouseButton { x: 1, y: 2, button: Button::Right, down: false, clicks: 1, mods: 0 });
+        assert_eq!(input_of(r#"{"t":"mouse_leave"}"#).unwrap(), Input::MouseLeave { mods: 0 });
+        assert_eq!(input_of(r#"{"t":"wheel","x":5,"y":6,"dy":-120}"#).unwrap(), Input::Wheel { x: 5, y: 6, dx: 0, dy: -120, mods: 0 });
+        assert_eq!(input_of(r#"{"t":"key","down":true,"vk":65,"nat":38,"m":4}"#).unwrap(), Input::Key { down: true, vk: 65, native: 38, mods: 4 });
+        assert_eq!(input_of(r#"{"t":"char","ch":252}"#).unwrap(), Input::Char { ch: 'ü', mods: 0 });
+        assert_eq!(input_of(r#"{"t":"char","ch":128512}"#).unwrap(), Input::Char { ch: '\u{1F600}', mods: 0 });
+        assert_eq!(input_of(r#"{"t":"focus","on":true}"#).unwrap(), Input::Focus(true));
+        // modifier bits that do not exist are dropped
+        assert_eq!(input_of(r#"{"t":"mouse_leave","m":4294967295}"#).unwrap(), Input::MouseLeave { mods: MOD_MASK });
+        assert_eq!(parse_line(r#"{"t":"copy"}"#).unwrap(), Some(Cmd::Copy));
+    }
+
+    #[test]
+    fn input_is_validated() {
+        for bad in [
+            r#"{"t":"mouse_move","x":1}"#,                                 // no y
+            r#"{"t":"mouse_move","x":1e300,"y":0}"#,                       // out of range
+            r#"{"t":"mouse_move","x":-2000000,"y":0}"#,
+            r#"{"t":"mouse_button","x":1,"y":2,"b":"side","down":true}"#, // unknown button
+            r#"{"t":"mouse_button","x":1,"y":2,"b":"left"}"#,              // no down
+            r#"{"t":"mouse_button","x":1,"y":2,"b":"left","down":true,"n":9}"#,
+            r#"{"t":"key","down":true,"vk":0}"#,
+            r#"{"t":"key","down":true,"vk":300}"#,
+            r#"{"t":"key","vk":65}"#,
+            r#"{"t":"key","down":true,"vk":65,"nat":-1}"#,
+            r#"{"t":"char","ch":55357}"#,                                  // a lone surrogate
+            r#"{"t":"char","ch":1114112}"#,                                // past U+10FFFF
+            r#"{"t":"char","ch":7}"#,                                      // a control character
+            r#"{"t":"char","ch":127}"#,
+            r#"{"t":"char"}"#,
+            r#"{"t":"focus"}"#,
+            r#"{"t":"wheel","x":0,"y":0,"dy":1e12}"#,
+            r#"{"t":"resize","w":100,"h":100,"scale":0.1}"#,
+            r#"{"t":"resize","w":100,"h":100,"scale":9}"#,
+            r#"{"t":"resize","w":7680,"h":100,"scale":2}"#,               // the picture would not fit
+        ] {
+            assert!(parse_line(bad).is_err(), "{bad} must be refused");
+        }
+        // Enter and Tab are fine as characters
+        assert!(input_of(r#"{"t":"char","ch":13}"#).is_ok() && input_of(r#"{"t":"char","ch":9}"#).is_ok());
+    }
+
+    #[test]
+    fn picture_size_rounds_up() {
+        assert_eq!(picture_size(400, 300, 1.0), (400, 300));
+        assert_eq!(picture_size(401, 301, 1.25), (502, 377));
+        assert_eq!(picture_size(333, 333, 1.5), (500, 500));
+    }
+
     #[test]
     fn phase_a_words_still_work() {
-        assert_eq!(parse_line("size 1920 1080").unwrap(), Some(Cmd::Resize(1920, 1080)));
+        assert_eq!(parse_line("size 1920 1080").unwrap(), Some(Cmd::Resize(1920, 1080, 1.0)));
         assert_eq!(parse_line("quit").unwrap(), Some(Cmd::Quit));
         assert!(parse_line("size 1920").is_err());
         assert!(parse_line("size a b").is_err());
@@ -387,6 +592,8 @@ mod tests {
             state_line(true),
             state_line(false),
             suppressed_line("console", 5),
+            cursor_line("pointer"),
+            selection_line("a\nb \"c\""),
         ] {
             assert!(!l.contains('\n'), "{l}");
             let v: serde_json::Value = serde_json::from_str(&l).unwrap();

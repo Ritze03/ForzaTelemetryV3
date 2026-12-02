@@ -44,7 +44,10 @@ const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// What the app asked for on the command line (browser process only).
 struct Opts {
     shm: PathBuf,
+    /// The view's size in CSS px.
     size: (i32, i32),
+    /// The device scale (`--forza-scale`, default 1): the pictures are `size` times this.
+    scale: f32,
     /// This instance's own profile folder. Never shared between two helpers: CEF's singleton lock
     /// lives in it.
     profile: PathBuf,
@@ -78,9 +81,19 @@ fn flag(name: &str) -> bool {
 fn parse_opts() -> Option<Opts> {
     let shm = PathBuf::from(arg("forza-shm")?);
     let (w, h) = arg("forza-size")?.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))?;
+    let scale = match arg("forza-scale") {
+        None => 1.0,
+        Some(s) => s.parse::<f32>().ok().filter(|v| (ctl::SCALE_MIN..=ctl::SCALE_MAX).contains(v))?,
+    };
+    // The first picture must fit the shared memory, like every later one.
+    let (pw, ph) = ctl::picture_size(w, h, scale);
+    if w < 1 || h < 1 || pw as usize > proto::MAX_W || ph as usize > proto::MAX_H {
+        return None;
+    }
     Some(Opts {
         shm,
         size: (w, h),
+        scale,
         profile: PathBuf::from(arg("forza-profile")?),
         url: arg("forza-url"),
         runtime: arg("forza-runtime").map(PathBuf::from),
@@ -266,7 +279,7 @@ fn main() -> std::process::ExitCode {
     }
     let Some(opts) = opts else {
         eprintln!(
-            "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
+            "forza-web: usage: forza-web --forza-shm=PATH --forza-size=WxH [--forza-scale=F] --forza-profile=DIR [--forza-runtime=DIR] [--forza-chromium-flags=a,b=c]\n  \
              dev:   [--forza-url=URL]\n  theme: [--forza-theme-dir=DIR [--forza-page=REL] [--forza-allow-network] [--forza-report-delivery] [--forza-wait-settings]]"
         );
         return std::process::ExitCode::from(2);
@@ -331,7 +344,7 @@ fn main() -> std::process::ExitCode {
     // SAFETY: the mapping lives until the end of main, after CEF has shut down.
     let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
     shm.init(std::process::id());
-    let state = Arc::new(State::new(shm, opts.size, out, theme_cfg, opts.report_delivery));
+    let state = Arc::new(State::new(shm, opts.size, opts.scale, out, theme_cfg, opts.report_delivery));
 
     let path = |p: &Option<PathBuf>| p.as_ref().map(|p| CefString::from(p.to_string_lossy().as_ref())).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(&opts.profile) {

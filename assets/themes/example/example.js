@@ -48,6 +48,10 @@ function applySettings(values) {
   root.setProperty("--label-size", setting(values, "labelSize") + "px");
   root.setProperty("--panel-alpha", setting(values, "panelOpacity"));
   document.getElementById("gear-cell").classList.toggle("hidden", !setting(values, "showGear"));
+  // The driver name is a cell of its own, shown only while the setting is not empty.
+  const driver = setting(values, "driver");
+  setText("driver", driver);
+  document.getElementById("driver-cell").classList.toggle("hidden", driver === "");
 }
 
 if (typeof forza !== "undefined") {

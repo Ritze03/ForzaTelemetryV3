@@ -13,6 +13,10 @@ pub mod onboarding;
 pub mod overlay_tab;
 pub mod power_curve;
 pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod settings_view;
+#[cfg(all(test, target_os = "linux"))]
+mod settings_live;
 pub mod theme_page;
 #[cfg(test)]
 pub mod test_render;

@@ -137,7 +137,12 @@ fn install(browser: i32, frame: &Frame, context: &mut V8Context) {
 /// and `disable-blink-features` for `WebTransport` changed nothing either), so the constructors
 /// are removed. *Not reached:* web workers (CEF has no hook for their contexts). `RTCPeerConnection`
 /// is not exposed in workers; `WebTransport` is, and there only the page's CSP (network off) stops it.
-const HARDEN_JS: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport']) { try { delete window[n]; } catch (e) {} }";
+/// The second line (I16): a settings page is shown inside the app's window and takes the user's
+/// mouse and keyboard, so it gets no way to grab the pointer or to cover more than its own box
+/// (`requestPointerLock`, `requestFullscreen`). The helper does not give it either (no pointer
+/// lock handler, the view never changes size by itself), this is the belt behind the braces.
+const HARDEN_JS: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport']) { try { delete window[n]; } catch (e) {} } \
+for (const n of ['requestPointerLock', 'requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) { try { delete Element.prototype[n]; } catch (e) {} }";
 
 // Second run of `HARDEN_JS`, when a frame's load starts. Chromium adds `RTCDataChannel` and
 // `WebTransport` to the global object *after* `on_context_created` (measured: not there at context

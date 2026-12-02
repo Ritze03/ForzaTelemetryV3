@@ -71,6 +71,38 @@ The overlay is shown like the real one: on top of everything, clicks go through,
 hides itself when the game is not in front. In test mode it is kept visible, so you can work
 in another window.
 
+## Your settings page in the app
+
+If `theme.json` names a `pages.settings`, the app shows that page in the Overlay tab, on the Theme
+page, in the card **Theme settings** (select your theme first). It is the same Chromium that draws
+your overlay page, so what you see is what the browser does, not a mock-up. You can try it without the
+game and with either renderer; edit your files, then reload the card by switching to another Overlay
+page and back (the page is stopped a moment after the card leaves the screen and started again).
+
+- **Size:** as wide as the card (the width of the window minus the margins; plan for 300 to 1200 CSS
+  px) and 360 to 640 px high, about half the window. A taller page scrolls inside the card. Use
+  `max-width`, flexible grids or a media query; the example stacks its labels under 340 px.
+- **Works:** mouse (hover, click, double click, drag, wheel), typing including umlauts and Unicode,
+  Tab and Shift+Tab inside the page, arrow keys, Ctrl+A / C / X / V, text fields, checkboxes, radio
+  buttons, ranges, buttons, `:hover` and `:focus-visible` styles, `forza.settings` with live updates
+  to the overlay. The pointer shape you set in CSS is shown.
+- **Keyboard:** the page only gets keys after a click inside it, and gives them back on Esc, a click
+  outside or when the window loses focus (Esc never reaches your page). While it has the keys the app
+  draws an accent ring around it. Give your controls a `:focus-visible` style so keyboard users see
+  where they are.
+- **Does not work:** drag and drop, input methods (IME, composed characters from a dead key may not
+  arrive), popups drawn outside the page (`<select>` lists, date pickers, the colour picker of
+  `<input type="color">`: use a text field, buttons, or your own list), JavaScript dialogs
+  (`alert`, `confirm`), file choosers, downloads, `window.open`, printing, the context menu,
+  fullscreen and pointer lock. All of these are silently refused.
+- **A page that does not scroll swallows the wheel** over its area; the app's own page does not move.
+- `forza.data` is `null` here. Anything else works as on the overlay page; a network request is only
+  allowed when the user ticked *Allow network access* for your theme, and the card says so when your
+  page tried.
+
+To check your page without clicking, `--test-overlay` shows the overlay next to the app while you
+change a setting in the card: the overlay follows within about a second.
+
 ## `--scenario`: pick what the fake game does
 
 The fake game is a looping script. `--scenario <name>` plays one part of it; without it, the

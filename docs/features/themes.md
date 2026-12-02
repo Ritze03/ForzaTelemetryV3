@@ -1533,17 +1533,114 @@ the settings side needs is there; I16 adds the Theme page's drawing and the inpu
   `start_page` checks that the handle's id is the theme's id, passes `--forza-page=<pages.settings>`
   and `--forza-wait-settings`, and subscribes the host's outbox before the threads start.
 * **On the settings page** `forza.minimap.*` is refused with `forza.minimap works on the overlay
-  page only` (a settings page would otherwise move the in-game map); `forza.data` is **not fed** by
-  the host (a settings page of a theme that wants a live preview gets no game data unless I16 sends
-  it: decide there). Every other call works as on the overlay page.
+  page only` (a settings page would otherwise move the in-game map). **`forza.data` is `null` there
+  and `onData` is never called.** *Why:* feeding it would mean a second 60 Hz data stream into a page
+  that is only a form; a settings page that wants a live preview can show its own sample values.
+  Every other call works as on the overlay page.
 * **Test mode** (`config::read_only`) applies to both pages the same way, because both share the
-  handle. Dropping all hosts and handles flushes the file (the store's `Drop`).
-* **Not built, left to I16:** drawing the page's picture in the Theme page, forwarding mouse, scroll
-  and typing to the helper (the helper has no input commands yet), the page's size, and the helper's
-  lifetime while the tab is not open.
-* `settings::flush_all()` writes everything pending at once: nothing calls it yet. Calling it where
-  the app exits (next to `htmltheme::testmode::cleanup()` in `main.rs`) would close the 250 ms
-  window of a hard exit; `Drop` already covers a normal one.
+  handle. Dropping all hosts and handles flushes the file (the store's `Drop`); the app also calls
+  `settings::flush_all()` at exit (`main.rs`, next to `testmode::cleanup()`).
+
+## The settings page in the Theme page (I16, D5, D13)
+
+The Overlay tab's Theme page shows the selected theme's `pages.settings` in a card **Theme
+settings**, rendered by the same Chromium helper and forwarded with mouse, scroll and typing. Code:
+`src/htmltheme/page.rs` (the runner thread and the `Input` lines), `src/ui/settings_view.rs` (the
+card and the egui-to-`Input` translator `Forwarder::translate`), `src/htmltheme/host.rs`
+(`start_page_at`, `read_frame`, `send_line`), `crates/forza-web` (the input commands).
+
+**Parts and threads.** `SettingsView` (a field of `ThemePage`) owns a `PageRunner`: a thread of its
+own with a calloop loop (the `Host` reports to a calloop `Sender`) that starts and stops the helper,
+reads frames out of the shared memory (`Host::read_frame`: seqlock copy, BGRA to RGBA, never blocks)
+and forwards input lines. The UI thread only sends commands over a channel, reads a state, and takes
+the newest picture from a mutex held for a pointer swap. *Why a thread:* `Host`'s drop waits up to
+3 s for the helper, starting resolves files and creates shared memory; none of that may cost a UI
+frame. The helper runs on the theme's shared `Settings` handle (`Settings::shared`), so a change in
+the page reaches the running overlay (and a second app in `--test-overlay`, by the cross-process poll)
+at once.
+
+**Lifecycle (lazy).** The helper starts the first frame the card is drawn with a settings page, a
+runtime, the helper binary and no install running. `SettingsView::tick` (every frame, from
+`ThemePage::tick`) stops it 1.5 s after the card was last drawn (another tab or Overlay page, or the
+theme changed to one without a page); the grace keeps a quick look elsewhere from restarting it.
+`ThemePage::shutdown` stops it with the app; the helper also ends by itself when its stdin closes.
+Works with either renderer and without the game. Measured: leaving the page, helper count 1 to 0
+within 3.5 s; returning, 0 to 1; closing the app leaves no `forza-web` and nothing in `/dev/shm`.
+
+**Size and picture.** The page is as wide as the card's inner width and as high as 55 % of the window
+(360 to 640 CSS px; width at least 240; the picture, CSS px times scale, is capped at 3840 x 2400,
+one frame at most about 37 MB). The resize is sent 150 ms after the card stopped changing size. HiDPI:
+`resize` carries `scale` (`pixels_per_point`, 0.5 to 4) and the helper reports it as the screen's device
+scale factor, so text is sharp; the card draws the texture on the pixel grid (one texel per physical
+pixel). The texture is uploaded only when a new frame arrived. Where the page is transparent the
+card's field colour shows. A page taller than the card scrolls inside it.
+
+**Card states** (`tr()`, German in `i18n.rs`): theme has no settings page; the helper (`forza-web`) is
+missing; the runtime is missing; the runtime is downloading; starting (spinner); running (picture, a
+hint line, the sandbox warning when it is off); failed (the loader's or helper's own reason) with
+**Retry**; the page tried to reach the internet while the theme has no network grant (one hint,
+from the helper's first `blocked` line for a web URL; `HostEvent::Blocked`).
+
+**Input (app to helper)**, all validated again in the helper (`ctl::input`), coordinates CSS px from
+the page's top left, `m` = CEF modifier flags (`& 0x3FFF`):
+
+| Line | Meaning |
+|---|---|
+| `{"t":"mouse_move","x","y","m"}` / `{"t":"mouse_leave","m"}` | pointer moved over / left the page |
+| `{"t":"mouse_button","x","y","b":"left"\|"middle"\|"right","down","n","m"}` | `n` click count 1 to 3 |
+| `{"t":"wheel","x","y","dx","dy","m"}` | CSS px, positive `dy` scrolls towards the top |
+| `{"t":"key","down","vk","nat","m"}` | `vk` Windows virtual key, `nat` the platform scancode (0 unknown) |
+| `{"t":"char","ch":N,"m"}` | a typed character, code point (a character outside the BMP is sent as the UTF-16 surrogate pair) |
+| `{"t":"focus","on"}` | keyboard focus of the page; `false` also releases a held mouse capture and leaves |
+| `{"t":"copy"}` | answer with `{"t":"selection","text":"..."}` (capped at 16 KiB chars) |
+| `{"t":"resize","w","h","scale"}` | `scale` optional, default 1 |
+
+Helper to app: `{"t":"cursor","c":"default"\|"pointer"\|"text"\|...}` (a fixed set, `ctl::CURSORS`; the
+card maps it to an egui cursor icon and applies it only while the pointer is over the page) and
+`selection`. `--forza-scale=F` starts the first picture at a scale.
+
+**Focus and security rules** (the page is someone else's JavaScript inside our window):
+* The page runs with the same restrictions as the overlay page (own files, the network only with the
+  per-theme grant, Chromium's sandbox). The new channel only carries input; every number is
+  re-validated, a command queue is capped, nothing the page returns is acted on (cursor names from a
+  fixed list, a selection is capped and stripped of control characters).
+* Pointer input is forwarded only while the pointer is over the page's rectangle **on the page's own
+  egui layer** (a menu on top of it is not "over the page"), or while a button that went down inside
+  is held (a slider being dragged keeps working outside; its release is always delivered).
+* The keyboard goes to the page only after a click inside it. **Escape**, a click anywhere else,
+  another egui widget taking focus, or the window losing focus give the keys back. Escape is never
+  forwarded. While the page has focus egui's Tab and arrow navigation is locked to it (so Tab moves
+  inside the page), a 2 px accent ring shows the focus and a hint line says how to leave. App
+  hotkeys (global ones) are not egui's keys and are not swallowed. *Why click-to-focus:* typing into
+  the app must never reach a page by accident, and the ring makes the state visible.
+* The wheel over the page is the page's: the outer scroll area is not also moved (`smooth_scroll_delta`
+  is zeroed while the pointer is over it). *Why:* a double scroll is worse than a stalled one. Known
+  limit: a page that does not scroll swallows the wheel over its rectangle; move the pointer to the
+  card's border or use the scrollbar. Ctrl+wheel is dropped (a zoom).
+* The helper suppresses everything that would leave the picture: the context menu (disabled),
+  JavaScript dialogs, file choosers (`on_file_dialog` cancels), downloads, new windows and printing
+  (cancelled), `requestPointerLock` / `requestFullscreen` (removed from `Element.prototype` by the
+  hardening script). Popups (`<select>` lists, date pickers, the colour chooser of
+  `<input type=color>`) are not drawn: use buttons, ranges, checkboxes and text fields.
+* Clipboard: egui turns Ctrl+C / X / V into `Copy` / `Cut` / `Paste` events. Paste is typed into the page
+  as characters without line breaks (Enter would otherwise submit); Copy and Cut ask the helper for the
+  selection and put it on the system clipboard (Cut then sends Backspace).
+* **Not supported:** drag and drop, input methods (IME / dead-key composition from the compositor),
+  popups, multi-line paste (flattened), touch.
+
+**Proof (I16).** `ui::settings_view::tests` (translator: click, drag capture, click counts, focus
+rules, Escape, typing with umlauts, shortcuts, paste, wheel, key tables, page size);
+`ui::settings_live` (`#[ignore]`, helper and runtime needed; command in the file header): events
+go through `Forwarder::translate` and `PageRunner` into a probe page, and the theme's settings
+handle and file show the result: hover (`mouseenter` / `mouseleave`), a click on a checkbox, on a
+button, on a range (value 50 for a click in the middle), typing "aGr\u00f6\u00dfe \u20ac", Backspace, a paste,
+Escape (later typing does not arrive), the wheel (3 lines = 180 px), a wheel outside (no scroll), the
+file. In the real app (headless sway, debug build): pictures at 1280 and 800 wide with sharp text,
+hover changes the Reset button's colour, a click toggles the checkbox and the file changes, typing
+into the Driver name field changes the file, the wheel scrolls a tall probe page to 200 px,
+`--test-overlay example` next to the app shows a change within 1 s. CPU (debug, headless, the app
+repaints continuously: about 101 % of a core in every state, card or not): helper tree 0.2 % idle with
+the card open, 0.4 % with the pointer moving over it, 0 % with the card hidden.
 
 ### Proof (I15; headless, own data folder)
 
@@ -1627,7 +1724,8 @@ those two plain words are accepted in both modes.
 | Line | Meaning |
 |---|---|
 | `{"t":"data","d":<any JSON>}` | A data frame. `d` is opaque to the helper (normally an object; any JSON value is passed on verbatim) and becomes `forza.data` in the page. See "Ordering". |
-| `{"t":"resize","w":W,"h":H}` | Resize the view to W x H px (1..=7680 x 1..=4320, else an `error` of kind `command`). The plain line `size W H` still works. |
+| `{"t":"resize","w":W,"h":H,"scale":F}` | Resize the view to W x H CSS px (1..=7680 x 1..=4320 for the picture, else an `error` of kind `command`). `scale` (I16, optional, 0.5 to 4, default 1) is the device scale: the picture is ceil(W*F) x ceil(H*F) px. The plain line `size W H` still works. |
+| `mouse_move`, `mouse_button`, `mouse_leave`, `wheel`, `key`, `char`, `focus`, `copy` | Input for a settings page shown in the app (I16), see "The settings page in the Theme page (I16)". |
 | `{"t":"settings","rev":N,"s":{...}}` | The theme's settings (I15): `rev` a number, `s` an object, both required. The helper keeps the newest text, delivers it to every page of the browser (`forza.settings`) and again after every page load, and uses it for a page created later. Sent first, before any other command, and again after every change; the app skips steps (newest wins), so a rev may jump. |
 | `{"t":"pause"}` | The overlay is hidden: stop painting, stop delivering data. |
 | `{"t":"resume"}` | The overlay is shown again: paint a fresh frame at once. |
@@ -1647,6 +1745,7 @@ those two plain words are accepted in both modes.
 | `{"t":"console","level":"debug"\|"info"\|"warning"\|"error","msg":"...","src":"url","line":N}` | A `console.*` call or a script error of the page (`console.log` arrives as `info`, `console.warn` as `warning`). |
 | `{"t":"blocked","url":"...","why":"...","navigation":false}` | A request was refused by the rules in "Blocking". `navigation` is true for a navigation of a frame. With the network granted the proxy reports too, with `url` `proxy:host:port` and `why` `not requested by the page` or `resolves to a local address`. The URL is the page's own text: show it in a problem list, never act on it. |
 | `{"t":"error","kind":"...","msg":"..."}` | A problem. `kind`: `command` (bad line from the app), `call` (a page call the helper refused), `not-found` (a theme file or page that does not exist or was refused), `load` (the page failed to load; the helper then shows `about:blank`), `renderer-terminated` (the page's process crashed or was killed: the page is gone, the helper is alive; send `reload`). |
+| `{"t":"cursor","c":"pointer"}` / `{"t":"selection","text":"..."}` | I16: the pointer the page asks for (a fixed set of names, only when it changes) / the answer to `copy`. |
 | `{"t":"resized","w":W,"h":H}` | The first frame of the new size was published (after `resize`). |
 | `{"t":"paused"}` / `{"t":"resumed"}` | `pause` / `resume` took effect. |
 | `{"t":"delivered","ns":N}` | Only with `--forza-report-delivery` (I8, the screenshot mode): the page's `onData` callbacks for the data frame sent last have run (the page's `forza.ack` arrived), `ns` on the helper's monotonic clock. |

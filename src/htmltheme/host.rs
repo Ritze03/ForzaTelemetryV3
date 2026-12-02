@@ -76,7 +76,72 @@ pub enum HostEvent {
     Error { kind: String, msg: String },
     /// The helper's stdout closed: it is gone (or going).
     Eof,
+    /// The pointer the page asks for (a settings page shown in the app, I16). Only when it changes.
+    Cursor(PageCursor),
+    /// The page's selected text, the answer to [`Host::copy`]; already capped and stripped of control characters.
+    Selection(String),
+    /// The helper refused the page's first request to an address on the internet (once per helper):
+    /// the Theme page tells the user the network is off for this theme.
+    Blocked,
 }
+
+/// The pointer shape a page asked for, the helper's small set of names (`ctl::CURSORS` in
+/// `crates/forza-web`); anything else the helper reports is `Default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Grab,
+    Grabbing,
+    NotAllowed,
+    Wait,
+    Progress,
+    Help,
+    Crosshair,
+    Move,
+    ResizeH,
+    ResizeV,
+    ResizeNesw,
+    ResizeNwse,
+    None,
+}
+
+impl PageCursor {
+    fn parse(name: &str) -> Self {
+        match name {
+            "pointer" => Self::Pointer,
+            "text" => Self::Text,
+            "grab" => Self::Grab,
+            "grabbing" => Self::Grabbing,
+            "not-allowed" => Self::NotAllowed,
+            "wait" => Self::Wait,
+            "progress" => Self::Progress,
+            "help" => Self::Help,
+            "crosshair" => Self::Crosshair,
+            "move" => Self::Move,
+            "ew-resize" => Self::ResizeH,
+            "ns-resize" => Self::ResizeV,
+            "nesw-resize" => Self::ResizeNesw,
+            "nwse-resize" => Self::ResizeNwse,
+            "none" => Self::None,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// One picture of a page, copied out of the shared memory: `w` x `h` px, RGBA, premultiplied
+/// alpha (what egui textures take). `id` is the helper's frame counter.
+pub struct PageFrame {
+    pub id: u64,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Longest selection taken from the helper (characters); the helper caps it too.
+const MAX_SELECTION: usize = 16 * 1024;
 
 /// Which Chromium sandbox the helper's processes run in (`sandbox` of its `ready` line, D24).
 /// `Namespace` = unprivileged user, pid and net namespaces plus seccomp-bpf; `Setuid` = the
@@ -395,6 +460,8 @@ struct Shared {
     settings: Arc<Settings>,
     /// Which page the helper shows (only the overlay page may place the minimap).
     page: Page,
+    /// A [`HostEvent::Blocked`] was sent already (once per helper).
+    blocked_seen: AtomicBool,
 }
 
 /// One running `forza-web`. See the module doc.
@@ -409,8 +476,10 @@ pub struct Host {
     /// Keeps this host's page told about every change of the theme's settings; dropped with it.
     _settings_sub: settings::Subscription,
     started: Instant,
-    /// The size the helper was last told (the surface's).
+    /// The size the helper was last told (the surface's, or the settings page's in CSS px) and the
+    /// device scale it was told with (1 for the overlay).
     size: [u32; 2],
+    scale: f32,
     paused: bool,
     exited: bool,
 }
@@ -419,8 +488,7 @@ pub struct Host {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Overlay,
-    /// Started by the Theme page (I16); tested here with a second host.
-    #[allow(dead_code)]
+    /// Started by the Theme page (I16, `page::PageRunner`).
     Settings,
 }
 
@@ -457,6 +525,13 @@ impl Host {
     /// private set for a screenshot or a test.
     #[allow(clippy::too_many_arguments)]
     pub fn start_page(gen: u64, theme: &Theme, page: Page, settings: Arc<Settings>, allow_network: bool, size: [u32; 2], tx: EventTx, screenshot: bool) -> Result<Self, String> {
+        Self::start_page_at(gen, theme, page, settings, allow_network, size, 1.0, tx, screenshot)
+    }
+
+    /// [`Self::start_page`] with a device scale: `size` is in CSS px (what the page lays out in) and
+    /// the pictures are `size * scale` px (a settings page on a HiDPI screen, so its text is sharp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_page_at(gen: u64, theme: &Theme, page: Page, settings: Arc<Settings>, allow_network: bool, size: [u32; 2], scale: f32, tx: EventTx, screenshot: bool) -> Result<Self, String> {
         if settings.id() != theme.manifest.id {
             return Err(format!("the settings of \"{}\" cannot serve the theme \"{}\"", settings.id(), theme.manifest.id));
         }
@@ -505,6 +580,9 @@ impl Host {
             .arg("--forza-wait-settings")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if scale != 1.0 {
+            cmd.arg(format!("--forza-scale={scale}"));
+        }
         if allow_network {
             cmd.arg("--forza-allow-network");
         }
@@ -538,7 +616,7 @@ impl Host {
         // back at once), and every later change replaces it until the writer has sent it.
         let sink = out.clone();
         let sub = settings.subscribe(Arc::new(move |snap| sink.settings(snap)));
-        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page });
+        let shared = Arc::new(Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page, blocked_seen: AtomicBool::new(false) });
         let (o, s) = (out.clone(), shared.clone());
         // Detached on purpose: both end by themselves once the helper is gone (EOF / broken pipe /
         // the closed flag), and a joined reader could wait on a pipe some Chromium child still holds.
@@ -565,6 +643,7 @@ impl Host {
             _settings_sub: sub,
             started: Instant::now(),
             size,
+            scale,
             paused: false,
             exited: false,
         })
@@ -593,10 +672,57 @@ impl Host {
     }
 
     pub fn resize(&mut self, size: [u32; 2]) {
-        if size != self.size && size[0] > 0 && size[1] > 0 {
+        self.resize_scaled(size, 1.0);
+    }
+
+    /// The view is `size` CSS px at device scale `scale` (pictures of `size * scale` px).
+    pub fn resize_scaled(&mut self, size: [u32; 2], scale: f32) {
+        if (size != self.size || scale != self.scale) && size[0] > 0 && size[1] > 0 {
             self.size = size;
-            self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{}}}", size[0], size[1]));
+            self.scale = scale;
+            if scale == 1.0 {
+                self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{}}}", size[0], size[1]));
+            } else {
+                self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{},\"scale\":{scale}}}", size[0], size[1]));
+            }
         }
+    }
+
+    /// One input command line (`mouse_move`, `key`, ... , see `page::Input::line`), queued in
+    /// order with the other commands. Never blocks; a full queue drops it.
+    pub fn send_line(&self, line: String) {
+        self.out.cmd(line);
+    }
+
+    /// Ask the helper for the page's selected text; it answers with [`HostEvent::Selection`].
+    pub fn copy(&self) {
+        self.out.cmd(r#"{"t":"copy"}"#.into());
+    }
+
+    /// The newest picture, if it is newer than frame `after`: copied out of the shared memory and
+    /// converted to premultiplied RGBA. `None` = nothing new (or the writer was in the slot: the
+    /// next `Frame` event comes). Reads a few MB at most and never waits. The picture is untrusted
+    /// pixels: its size comes from the slot header and is checked against the slot's capacity.
+    pub fn read_frame(&self, after: u64) -> Option<PageFrame> {
+        self.shared.frame_queued.store(false, Ordering::Release);
+        for _ in 0..3 {
+            let m = self.shm.latest()?;
+            if m.frame <= after {
+                return None;
+            }
+            let (w, h) = (m.w as usize, m.h as usize);
+            if w == 0 || h == 0 || w > proto::MAX_W || h > proto::MAX_H {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for p in self.shm.pixels(&m).chunks_exact(4) {
+                rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]); // BGRA -> RGBA
+            }
+            if self.shm.still_valid(&m) && rgba.len() == w * h * 4 {
+                return Some(PageFrame { id: m.frame, w: m.w, h: m.h, rgba });
+            }
+        }
+        None
     }
 
     /// The theme's files changed (test mode): load the page again.
@@ -679,6 +805,11 @@ fn debug_on() -> bool {
 /// and every page load go to stderr, because the person running it is the theme's author.
 fn testing() -> bool {
     testmode::page_log()
+}
+
+/// Is `url` an address on the internet (what the network switch is about), as the helper wrote it?
+fn is_web_url(url: &str) -> bool {
+    ["http://", "https://", "ws://", "wss://"].iter().any(|p| url.len() >= p.len() && url[..p.len()].eq_ignore_ascii_case(p))
 }
 
 /// A page's own file name for a log line: the `forza-theme://theme/` prefix is noise.
@@ -814,7 +945,18 @@ fn reader(stdout: ChildStdout, gen: u64, tx: EventTx, out: Arc<Outbox>, shared: 
                     };
                     eprintln!("{} theme {kind} {what}", if testing() { "theme:" } else { "overlay:" });
                 }
-                continue;
+                // The first request for an address on the internet: the Theme page says so (once).
+                if kind == "blocked" && is_web_url(&text("url")) && !shared.blocked_seen.swap(true, Ordering::AcqRel) {
+                    HostEvent::Blocked
+                } else {
+                    continue;
+                }
+            }
+            Some("cursor") => HostEvent::Cursor(PageCursor::parse(&text("c"))),
+            Some("selection") => {
+                // The page's own text: capped, and no control characters except line breaks and tabs.
+                let sel = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                HostEvent::Selection(sel.chars().take(MAX_SELECTION).filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect())
             }
             _ => continue, // resized, paused, resumed, suppressed: nothing to do
         };
@@ -1008,7 +1150,7 @@ impl Supervisor {
             HostEvent::Loaded(status) if status >= 400 => {
                 self.give_up(format!("the theme's page did not load (status {status})"));
             }
-            HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement => {}
+            HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement | HostEvent::Cursor(_) | HostEvent::Selection(_) | HostEvent::Blocked => {}
             HostEvent::Error { kind, msg } if kind == "load" => self.give_up(format!("the theme's page did not load: {msg}")),
             HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
             HostEvent::Eof => {
@@ -1211,7 +1353,7 @@ mod tests {
     }
 
     fn shared_for(page: Page, settings: Arc<Settings>) -> Shared {
-        Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page }
+        Shared { frame_queued: AtomicBool::new(false), sandbox: Mutex::new(None), map: MapSlot::default(), place_queued: AtomicBool::new(false), settings, page, blocked_seen: AtomicBool::new(false) }
     }
 
     #[test]

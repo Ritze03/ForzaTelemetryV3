@@ -37,6 +37,9 @@ struct Row {
     detail: String,
     /// Why the theme can't be chosen (its `theme.json` is invalid).
     error: Option<String>,
+    /// The theme has a settings page (`pages.settings` in its `theme.json`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the card exists on Linux only
+    settings_page: bool,
 }
 
 /// How an install ended (kept to be shown under the status).
@@ -78,6 +81,9 @@ pub struct ThemePage {
     scenario: Scenario,
     test: Option<TestRun>,
     test_note: Option<String>,
+    /// The "Theme settings" card: the theme's own settings page, drawn by the helper (I16).
+    #[cfg(target_os = "linux")]
+    settings: crate::ui::settings_view::SettingsView,
 }
 
 impl Default for ThemePage {
@@ -96,6 +102,8 @@ impl Default for ThemePage {
             scenario: Scenario::All,
             test: None,
             test_note: None,
+            #[cfg(target_os = "linux")]
+            settings: Default::default(),
         }
     }
 }
@@ -168,6 +176,8 @@ impl ThemePage {
     /// Once per frame, whether or not the page is shown: collect a finished install, look at the
     /// runtime on disk now and then, reap the test-mode child. Cheap.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        self.settings.tick();
         let done = self.install.as_ref().and_then(|i| i.done.lock().ok()?.take());
         if let Some(o) = done {
             self.install = None;
@@ -208,6 +218,8 @@ impl ThemePage {
 
     /// The app is closing: stop the install and the test-mode child.
     pub fn shutdown(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.settings.shutdown();
         if let Some(i) = &self.install {
             i.cancel.store(true, Ordering::Relaxed);
         }
@@ -232,11 +244,12 @@ impl ThemePage {
             .map(|t| match t.manifest {
                 Ok(m) => Row {
                     detail: if m.author.is_empty() { m.version.clone() } else { format!("{} \u{00B7} {} {}", m.version, tr("by"), m.author) },
+                    settings_page: m.pages.settings.is_some(),
                     id: t.folder,
                     name: m.name,
                     error: None,
                 },
-                Err(e) => Row { name: t.folder.clone(), id: t.folder, detail: String::new(), error: Some(e.to_string()) },
+                Err(e) => Row { name: t.folder.clone(), id: t.folder, detail: String::new(), error: Some(e.to_string()), settings_page: false },
             })
             .collect();
         self.checked = None;
@@ -335,6 +348,10 @@ impl ThemePage {
                 }
             }
         });
+        // Full width below the columns: a settings page wants room (a left-column card would be
+        // 330 px at the window minimum and leave the right column empty), see overlay.md.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.settings_card(ui, cfg, env, &ctx);
     }
 
     fn renderer_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, ctx: &egui::Context) {
@@ -435,6 +452,29 @@ impl ThemePage {
             hint(ui, tr("To install a theme, copy its folder into the themes folder, or start the app with --install-theme <folder or .zip>."));
         });
     }
+
+    /// The theme's own settings page, shown as a picture of what the helper draws, with mouse, scroll
+    /// and typing forwarded to it (I16; `ui/settings_view.rs`). Below the Theme card because it is
+    /// that theme's: switching the theme switches the page.
+    #[cfg(target_os = "linux")]
+    fn settings_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {
+        use crate::ui::settings_view::{Blocker, Info};
+        let row = self.themes.iter().find(|r| r.id == cfg.overlay.theme && r.error.is_none());
+        let blocker = if self.install.is_some() {
+            Some(Blocker::Installing)
+        } else if self.helper.is_err() {
+            Some(Blocker::NoHelper)
+        } else if !self.html_allowed() {
+            Some(Blocker::NoRuntime)
+        } else {
+            None
+        };
+        let info = Info { theme: &cfg.overlay.theme, has_page: row.is_some_and(|r| r.settings_page), allow_network: cfg.theme_network.contains(&cfg.overlay.theme), blocker };
+        self.settings.card(ui, &info);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn settings_card(&mut self, _ui: &mut Ui, _cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {}
 
     fn runtime_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, ctx: &egui::Context) {
         theme::card(ui, tr("Chromium runtime"), |ui| {
@@ -580,12 +620,15 @@ mod tests {
     use super::*;
     use crate::i18n::{with_language, Language};
     use crate::ui::overlay_tab::tests::{check_panes, WIDTHS};
+    use crate::htmltheme::page::PageState;
+    use crate::ui::settings_view::Fake;
     use crate::ui::test_render;
 
     fn rows() -> Vec<Row> {
         vec![
-            Row { id: "example".into(), name: "Example theme".into(), detail: "1.0.0 \u{00B7} by The Forza Telemetry team".into(), error: None },
-            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some("\"id\" may only contain a-z, 0-9, \"-\" and \"_\" (found 'B')".into()) },
+            Row { id: "example".into(), name: "Example theme".into(), detail: "1.0.0 \u{00B7} by The Forza Telemetry team".into(), error: None, settings_page: true },
+            Row { id: "plain".into(), name: "Plain theme".into(), detail: "1.0".into(), error: None, settings_page: false },
+            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some("\"id\" may only contain a-z, 0-9, \"-\" and \"_\" (found 'B')".into()), settings_page: false },
         ]
     }
 
@@ -631,10 +674,29 @@ mod tests {
         // Installed and chosen, but no packet has arrived yet: the helper has not been started.
         out.push(("waiting", page(ready()), html(), ThemeState::Off));
         out.push(("starting", page(ready()), html(), ThemeState::Starting));
+        // The settings card in its own states (the helper is a stand-in: a placeholder picture).
+        let why = "the page did not load (status 404)".to_string();
+        let plain = page(ready());
+        let mut plain_cfg = html();
+        plain_cfg.overlay.theme = "plain".into();
+        out.push(("nopage", plain, plain_cfg, ThemeState::Off));
+        let mut blocked = page(ready());
+        blocked.settings.fake = Some(Fake { state: PageState::Running { no_sandbox: None }, picture: true, blocked: true });
+        out.push(("blocked", blocked, html(), ThemeState::Off));
+        for (name, page, ..) in out.iter_mut() {
+            page.settings.fake = match *name {
+                "fallback" | "running" => Some(Fake { state: PageState::Running { no_sandbox: None }, picture: true, blocked: false }),
+                "nosandbox" => Some(Fake { state: PageState::Running { no_sandbox: Some("user namespaces are disabled".into()) }, picture: true, blocked: false }),
+                "waiting" => Some(Fake { state: PageState::Starting, picture: false, blocked: false }),
+                "starting" => Some(Fake { state: PageState::Failed(why.clone()), picture: false, blocked: false }),
+                "blocked" => page.settings.fake.take(),
+                _ => Some(Fake { state: PageState::Off, picture: false, blocked: false }),
+            };
+        }
         out
     }
 
-    /// Every state, both languages, the four widths: four cards, nothing cut off or overlapping,
+    /// Every state, both languages, the four widths: five cards, nothing cut off or overlapping,
     /// and drawing changes no setting (only a click does).
     #[test]
     fn theme_page_stays_inside_its_panes_in_both_languages() {
@@ -650,8 +712,8 @@ mod tests {
                             page.show(ui, &mut cfg, &env);
                         });
                         test_render::snapshot(&ctx, &out, &textures, w as u32, 1500, &format!("theme_{name}_{lang:?}_{w}"));
-                        assert_eq!(check_panes(&out, w, &format!("theme page {name} {lang:?}")), 4, "{name} {lang:?} at {w} px");
-                        // Never more than two columns: the four card frames start at two x positions at most.
+                        assert_eq!(check_panes(&out, w, &format!("theme page {name} {lang:?}")), 5, "{name} {lang:?} at {w} px");
+                        // Never more than two columns: the five card frames start at two x positions at most.
                         let mut lefts: Vec<i32> = out
                             .shapes
                             .iter()

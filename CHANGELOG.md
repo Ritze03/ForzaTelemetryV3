@@ -8,6 +8,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 
 ### Added
 - **Minimap in overlay themes**: a theme can now show the app's minimap wherever it wants it on the screen. A second example theme shows how.
+- **Theme settings**: a theme can have its own settings page, shown in a new card on the Theme page and used with mouse and keyboard; changes reach the overlay at once.
 
 ## 2026-12-01
 

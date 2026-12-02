@@ -2,22 +2,42 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Example theme settings</title>
   <style>
-    /* The app shows this page in its own dark window, so it paints its own background. */
-    html, body { margin: 0; background: #1b1e26; color: #e8ebf2; font: 14px sans-serif; }
-    main { max-width: 420px; padding: 16px; }
-    h1 { font-size: 16px; margin: 0 0 12px; }
-    .row { display: grid; grid-template-columns: 130px 1fr 48px; align-items: center; gap: 10px; margin: 10px 0; }
-    .row output { color: #a0a8b8; text-align: right; font-variant-numeric: tabular-nums; }
-    input[type="range"] { width: 100%; }
-    button { margin-top: 12px; padding: 6px 14px; color: inherit; background: #2c313c; border: 1px solid #4a5160; border-radius: 6px; }
-    #note { color: #a0a8b8; margin-top: 14px; }
+    /* The app shows this page inside its own dark window (the "Graphite" look), so the page paints
+       its own background and uses the same few colours. Plain HTML and CSS, nothing external. */
+    :root { color-scheme: dark; --bg: #191c1f; --field: #15181b; --line: #34393f; --text: #e7e9ec; --dim: #969ca6; --accent: #5b8bf0; }
+    html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, "Segoe UI", sans-serif; }
+    main { padding: 14px 16px 18px; box-sizing: border-box; max-width: 560px; }
+    h1 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin: 0 0 4px; }
+    p.lead { color: var(--dim); margin: 0 0 12px; font-size: 12px; }
+    .row { display: grid; grid-template-columns: minmax(96px, 38%) 1fr 44px; align-items: center; gap: 4px 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+    .row label { color: var(--text); }
+    .row output { color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    input[type="range"], input[type="checkbox"], input[type="color"] { accent-color: var(--accent); }
+    input[type="range"] { width: 100%; margin: 0; }
+    input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
+    input[type="color"] { width: 44px; height: 26px; padding: 0; background: var(--field); border: 1px solid var(--line); border-radius: 4px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; padding: 5px 8px; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+    input[type="text"]::placeholder { color: var(--dim); }
+    button { margin-top: 12px; padding: 6px 14px; color: var(--text); background: #262a30; border: 1px solid #343941; border-radius: 4px; font: inherit; cursor: pointer; }
+    button:hover { background: #2d3238; }
+    /* A ring on whatever has the keyboard, so keyboard use is visible. */
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #note { color: var(--dim); margin: 12px 0 0; font-size: 12px; }
+    /* Narrow: the label gets its own line above the control. */
+    @media (max-width: 340px) {
+      .row { grid-template-columns: 1fr 44px; }
+      .row label { grid-column: 1 / -1; }
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>Example theme settings</h1>
+    <h1>Example theme</h1>
+    <p class="lead">Changes are saved as you make them and show in the overlay at once.</p>
+    <div class="row"><label for="driver">Driver name</label><input id="driver" type="text" maxlength="24" placeholder="none" autocomplete="off" spellcheck="false"><output></output></div>
     <div class="row"><label for="accent">Number colour</label><input id="accent" type="color"><output></output></div>
     <div class="row"><label for="showGear">Show the gear</label><input id="showGear" type="checkbox"><output></output></div>
     <div class="row"><label for="labelSize">Label size</label><input id="labelSize" type="range" min="9" max="24" step="1"><output></output></div>

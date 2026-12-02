@@ -106,12 +106,18 @@ pub struct ThemeCfg {
 
 pub struct State {
     pub shm: Mutex<proto::Shm>,
-    /// Current view size in px (CSS px, device scale is 1).
-    pub size: Mutex<(i32, i32)>,
-    /// The size a `resize` asked for until its first frame is published, which reports `resized`.
-    /// (A size, not a flag: a frame of the old size that was already being painted when the
-    /// command arrived must not report the new resize; a test caught this.)
+    /// Current view: width and height in CSS px (what the page lays out in) and the device scale.
+    /// The picture CEF paints is `ctl::picture_size` of it; at scale 1 (the overlay) it is the
+    /// size itself. One lock, so a paint never sees a new size with the old scale.
+    pub size: Mutex<(i32, i32, f32)>,
+    /// The picture size a `resize` asked for until its first frame is published, which reports
+    /// `resized`. (A size, not a flag: a frame of the old size that was already being painted when
+    /// the command arrived must not report the new resize; a test caught this.)
     pub resize_pending: Mutex<Option<(i32, i32)>>,
+    /// The cursor last reported to the app (a `cursor` line goes out when it changes).
+    cursor: Mutex<&'static str>,
+    /// The page's selected text as CEF last reported it (what `copy` answers with).
+    selection: Mutex<String>,
     pub out: Out,
     pub theme: Option<ThemeCfg>,
     /// Tell the app (`delivered`) when a data frame has reached the page. Off in the overlay, where it
@@ -131,12 +137,14 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(shm: proto::Shm, size: (i32, i32), out: Out, theme: Option<ThemeCfg>, report_delivery: bool) -> Self {
+    pub fn new(shm: proto::Shm, size: (i32, i32), scale: f32, out: Out, theme: Option<ThemeCfg>, report_delivery: bool) -> Self {
         let now = Instant::now();
         Self {
             shm: Mutex::new(shm),
-            size: Mutex::new(size),
+            size: Mutex::new((size.0, size.1, scale)),
             resize_pending: Mutex::new(None),
+            cursor: Mutex::new("default"),
+            selection: Mutex::new(String::new()),
             out,
             theme,
             report_delivery,
@@ -335,14 +343,22 @@ pub fn handle(state: &Arc<State>, cmd: Cmd) {
                 });
             }
         }
-        Cmd::Resize(w, h) => {
-            *state.size.lock().unwrap() = (w, h);
-            *state.resize_pending.lock().unwrap() = Some((w, h));
-            post_ui(|| {
-                if let Some(h) = host() {
-                    h.was_resized();
+        Cmd::Resize(w, h, scale) => {
+            let old = std::mem::replace(&mut *state.size.lock().unwrap(), (w, h, scale));
+            *state.resize_pending.lock().unwrap() = Some(ctl::picture_size(w, h, scale));
+            post_ui(move || {
+                if let Some(host) = host() {
+                    if old.2 != scale {
+                        host.notify_screen_info_changed(); // the device scale factor is read again
+                    }
+                    host.was_resized();
                 }
             });
+        }
+        Cmd::Input(i) => post_ui(move || deliver_input(i)),
+        Cmd::Copy => {
+            let text = state.selection.lock().unwrap().clone();
+            state.out.line(ctl::selection_line(&text));
         }
         Cmd::Pause => {
             let s = state.clone();
@@ -376,6 +392,99 @@ pub fn handle(state: &Arc<State>, cmd: Cmd) {
             send_to_renderer("reply", &line);
         }),
         Cmd::Quit => close(),
+    }
+}
+
+// ---- input from the app (the Theme page's settings page, I16) ---------------------------------
+
+/// `EVENTFLAG_IS_REPEAT`: a key that is held down and repeats.
+const MOD_REPEAT: u32 = 1 << 13;
+
+/// Hand one validated input event to the page. UI thread. CEF reads the coordinates in the
+/// view's own units (CSS px, whatever the device scale), which is what the app sends.
+fn deliver_input(i: ctl::Input) {
+    use ctl::Input;
+    let Some(host) = host() else { return };
+    let mouse = |x: i32, y: i32, modifiers: u32| MouseEvent { x, y, modifiers };
+    match i {
+        Input::MouseMove { x, y, mods } => host.send_mouse_move_event(Some(&mouse(x, y, mods)), 0),
+        Input::MouseLeave { mods } => host.send_mouse_move_event(Some(&mouse(-1, -1, mods)), 1),
+        Input::MouseButton { x, y, button, down, clicks, mods } => {
+            let b = match button {
+                ctl::Button::Left => MouseButtonType::LEFT,
+                ctl::Button::Middle => MouseButtonType::MIDDLE,
+                ctl::Button::Right => MouseButtonType::RIGHT,
+            };
+            host.send_mouse_click_event(Some(&mouse(x, y, mods)), b, (!down) as c_int, clicks);
+        }
+        Input::Wheel { x, y, dx, dy, mods } => host.send_mouse_wheel_event(Some(&mouse(x, y, mods)), dx, dy),
+        Input::Key { down, vk, native, mods } => {
+            let ev = KeyEvent {
+                type_: if down { KeyEventType::RAWKEYDOWN } else { KeyEventType::KEYUP },
+                modifiers: mods,
+                windows_key_code: vk,
+                native_key_code: native,
+                // Alt (and no Ctrl) makes a "system" key, which Chromium does not turn into text.
+                is_system_key: (mods & (1 << 3) != 0 && mods & (1 << 2) == 0) as c_int,
+                ..Default::default()
+            };
+            host.send_key_event(Some(&ev));
+        }
+        Input::Char { ch, mods } => {
+            // A character outside the first plane is two UTF-16 units, sent as two events.
+            let mut units = [0u16; 2];
+            for &u in ch.encode_utf16(&mut units).iter() {
+                let ev = KeyEvent { type_: KeyEventType::CHAR, modifiers: mods & !MOD_REPEAT, windows_key_code: u as c_int, character: u, unmodified_character: u, ..Default::default() };
+                host.send_key_event(Some(&ev));
+            }
+        }
+        Input::Focus(on) => {
+            host.set_focus(on as c_int);
+            if !on {
+                // Nothing may stay pressed or hovered in a page that has no focus any more.
+                host.send_capture_lost_event();
+                host.send_mouse_move_event(Some(&mouse(-1, -1, 0)), 1);
+            }
+        }
+    }
+}
+
+/// The cursor a page asked for, as one of `ctl::CURSORS`.
+fn cursor_name(t: CursorType) -> &'static str {
+    if t == CursorType::POINTER {
+        "default"
+    } else if t == CursorType::HAND {
+        "pointer"
+    } else if t == CursorType::IBEAM || t == CursorType::VERTICALTEXT {
+        "text"
+    } else if t == CursorType::GRAB {
+        "grab"
+    } else if t == CursorType::GRABBING {
+        "grabbing"
+    } else if t == CursorType::NOTALLOWED || t == CursorType::NODROP {
+        "not-allowed"
+    } else if t == CursorType::WAIT {
+        "wait"
+    } else if t == CursorType::PROGRESS {
+        "progress"
+    } else if t == CursorType::HELP {
+        "help"
+    } else if t == CursorType::CROSS || t == CursorType::CELL {
+        "crosshair"
+    } else if t == CursorType::MOVE || t == CursorType::MIDDLEPANNING {
+        "move"
+    } else if t == CursorType::EASTWESTRESIZE || t == CursorType::EASTRESIZE || t == CursorType::WESTRESIZE || t == CursorType::COLUMNRESIZE {
+        "ew-resize"
+    } else if t == CursorType::NORTHSOUTHRESIZE || t == CursorType::NORTHRESIZE || t == CursorType::SOUTHRESIZE || t == CursorType::ROWRESIZE {
+        "ns-resize"
+    } else if t == CursorType::NORTHEASTSOUTHWESTRESIZE || t == CursorType::NORTHEASTRESIZE || t == CursorType::SOUTHWESTRESIZE {
+        "nesw-resize"
+    } else if t == CursorType::NORTHWESTSOUTHEASTRESIZE || t == CursorType::NORTHWESTRESIZE || t == CursorType::SOUTHEASTRESIZE {
+        "nwse-resize"
+    } else if t == CursorType::NONE {
+        "none"
+    } else {
+        "default" // custom bitmaps, drag and drop, zoom, ...: the plain arrow
     }
 }
 
@@ -499,12 +608,32 @@ wrap_render_handler! {
     impl RenderHandler {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
-                let (w, h) = *self.state.size.lock().unwrap();
+                let (w, h, _) = *self.state.size.lock().unwrap();
                 rect.x = 0;
                 rect.y = 0;
                 rect.width = w;
                 rect.height = h;
             }
+        }
+
+        // The device scale. Only answered when it is not 1: the overlay (scale 1 always) keeps
+        // the defaults it has always had. `rect` / `available_rect` are the view, in CSS px.
+        fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> c_int {
+            let (w, h, scale) = *self.state.size.lock().unwrap();
+            let Some(si) = screen_info.filter(|_| scale != 1.0) else { return 0 };
+            let rect = Rect { x: 0, y: 0, width: w, height: h };
+            si.device_scale_factor = scale;
+            si.depth = 24;
+            si.depth_per_component = 8;
+            si.rect = rect.clone();
+            si.available_rect = rect;
+            1
+        }
+
+        // The page's selected text, kept for the app's `copy` (Ctrl+C / Ctrl+X on the Theme page).
+        fn on_text_selection_changed(&self, _browser: Option<&mut Browser>, selected_text: Option<&CefString>, _selected_range: Option<&Range>) {
+            let text = selected_text.map(|t| t.to_string()).unwrap_or_default();
+            *self.state.selection.lock().unwrap() = text.chars().take(ctl::MAX_SELECTION).collect();
         }
 
         fn on_paint(
@@ -521,7 +650,8 @@ wrap_render_handler! {
                 return; // popups (<select> lists) are not part of the overlay
             }
             // A frame of an earlier size (painted before a `resize` took effect) is never published.
-            if (width, height) != *self.state.size.lock().unwrap() {
+            let (vw, vh, scale) = *self.state.size.lock().unwrap();
+            if (width, height) != ctl::picture_size(vw, vh, scale) {
                 return;
             }
             // SAFETY: CEF guarantees width * height * 4 bytes (BGRA, premultiplied) for the call.
@@ -598,6 +728,85 @@ wrap_display_handler! {
             let msg = message.map(|m| m.to_string()).unwrap_or_default();
             let src = source.map(|m| m.to_string()).unwrap_or_default();
             self.state.limited(&self.state.console, "console", || ctl::console_line(level, &msg, &src, line));
+            1
+        }
+
+        // The cursor the page wants, as one of a few names (the app draws its own pointer). A line
+        // goes out only when it changes. Handled (1): CEF has no window to set it on anyway.
+        fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: std::ffi::c_ulong, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> c_int {
+            let name = cursor_name(type_);
+            let mut cur = self.state.cursor.lock().unwrap();
+            if *cur != name {
+                *cur = name;
+                self.state.out.line(ctl::cursor_line(name));
+            }
+            1
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct NoContextMenu;
+
+    impl ContextMenuHandler {
+        // No context menu, ever (right click, long press, the menu key): the model is emptied and
+        // `run_context_menu` says it was handled without showing anything.
+        fn on_before_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _params: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>) {
+            if let Some(m) = model {
+                m.clear();
+            }
+        }
+
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            1
+        }
+    }
+}
+
+wrap_dialog_handler! {
+    struct NoFileDialogs;
+
+    impl DialogHandler {
+        // `<input type=file>` and the file pickers of the page: answered "cancelled" at once, so
+        // no dialog ever opens on the user's desktop.
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _mode: FileDialogMode,
+            _title: Option<&CefString>,
+            _default_file_path: Option<&CefString>,
+            _accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            1
+        }
+    }
+}
+
+wrap_print_handler! {
+    struct NoPrinting;
+
+    impl PrintHandler {
+        // `window.print()`: cancelled, nothing is printed and no print dialog opens.
+        fn on_print_dialog(&self, _browser: Option<&mut Browser>, _has_selection: c_int, callback: Option<&mut PrintDialogCallback>) -> c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
             1
         }
     }
@@ -832,6 +1041,9 @@ pub struct ThemeHandlers {
     download: DownloadHandler,
     permission: PermissionHandler,
     jsdialog: JsdialogHandler,
+    context_menu: ContextMenuHandler,
+    dialog: DialogHandler,
+    print: PrintHandler,
 }
 
 impl ThemeHandlers {
@@ -843,6 +1055,9 @@ impl ThemeHandlers {
             download: NoDownloads::new(),
             permission: DenyPermissions::new(),
             jsdialog: NoDialogs::new(),
+            context_menu: NoContextMenu::new(),
+            dialog: NoFileDialogs::new(),
+            print: NoPrinting::new(),
         }
     }
 }
@@ -886,6 +1101,18 @@ wrap_client! {
 
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
             self.extra.as_ref().map(|e| e.jsdialog.clone())
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            self.extra.as_ref().map(|e| e.context_menu.clone())
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            self.extra.as_ref().map(|e| e.dialog.clone())
+        }
+
+        fn print_handler(&self) -> Option<PrintHandler> {
+            self.extra.as_ref().map(|e| e.print.clone())
         }
 
         // Messages from the renderer: `forza.ack` (a data frame arrived) and `forza.call`.
@@ -940,5 +1167,39 @@ impl WebClient {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cursor_maps_to_a_name_the_app_knows() {
+        for t in [
+            CursorType::POINTER,
+            CursorType::HAND,
+            CursorType::IBEAM,
+            CursorType::GRAB,
+            CursorType::GRABBING,
+            CursorType::NOTALLOWED,
+            CursorType::WAIT,
+            CursorType::PROGRESS,
+            CursorType::HELP,
+            CursorType::CROSS,
+            CursorType::MOVE,
+            CursorType::EASTWESTRESIZE,
+            CursorType::NORTHSOUTHRESIZE,
+            CursorType::NORTHEASTSOUTHWESTRESIZE,
+            CursorType::NORTHWESTSOUTHEASTRESIZE,
+            CursorType::NONE,
+            CursorType::CUSTOM,
+            CursorType::ZOOMIN,
+        ] {
+            assert!(ctl::CURSORS.contains(&cursor_name(t)), "{t:?}");
+        }
+        assert_eq!(cursor_name(CursorType::HAND), "pointer");
+        assert_eq!(cursor_name(CursorType::IBEAM), "text");
+        assert_eq!(cursor_name(CursorType::POINTER), "default");
     }
 }

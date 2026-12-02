@@ -59,7 +59,7 @@ Rules for what is inside:
 | `author` | no | Text. May be empty or left out. |
 | `pages` | yes | An object with the pages below. |
 | `pages.overlay` | yes | Path of the overlay page (an HTML file) inside the theme. |
-| `pages.settings` | no | Path of the theme's own settings page (an HTML file) inside the theme: a normal page that reads and changes the theme's [settings](api.md#settings) through `forza.settings`, and is meant to be shown in the app's Overlay tab. It gets the same `forza` object as the overlay page (without the minimap calls), and **the same settings object**: a change made on it reaches the running overlay at once. Leave it out when the theme has no settings, or when the user is meant to edit the file by hand. |
+| `pages.settings` | no | Path of the theme's own settings page (an HTML file) inside the theme: a normal page that reads and changes the theme's [settings](api.md#settings) through `forza.settings`, and is meant to be shown in the app's Overlay tab. It gets the same `forza` object as the overlay page (without the minimap calls), and **the same settings object**: a change made on it reaches the running overlay at once. Leave it out when the theme has no settings, or when the user is meant to edit the file by hand. The app shows this page in a card of the Overlay tab's Theme page, see [Your settings page in the app](testing.md#your-settings-page-in-the-app). |
 | `data` | no | A list of extra data the theme asks for. Allowed values: `roads`, `pois`, `race_lines`, `route_shape`, `power_curves`. Any other value is an error. Each is sent only to themes that list it. |
 
 Paths in `pages` must be **relative to the theme folder**, must **not** start with `/`, must

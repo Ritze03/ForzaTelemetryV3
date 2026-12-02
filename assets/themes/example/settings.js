@@ -3,6 +3,7 @@
 
 // control id -> how its value is read from the element
 const CONTROLS = {
+  driver: (el) => el.value,
   accent: (el) => el.value,
   showGear: (el) => el.checked,
   labelSize: (el) => Number(el.value),
@@ -19,7 +20,8 @@ function show(values) {
       if (el.type === "checkbox") el.checked = v;
       else el.value = v;
     }
-    el.parentElement.querySelector("output").textContent = el.type === "checkbox" ? (v ? "on" : "off") : v;
+    // A text field shows its own value; the others say theirs on the right.
+    el.parentElement.querySelector("output").textContent = el.type === "text" ? "" : el.type === "checkbox" ? (v ? "on" : "off") : v;
   }
 }
 

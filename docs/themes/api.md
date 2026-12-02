@@ -99,6 +99,14 @@ newest value and writes the file a few times a second at most (see [Limits](#lim
 Do not call `set` for something that is not the user's choice (a counter that changes with the
 game: that is what `forza.data` is for).
 
+### On the settings page
+
+The page named by `pages.settings` is shown inside the app (Overlay tab, Theme page, the card
+**Theme settings**); see [Your settings page in the app](testing.md#your-settings-page-in-the-app)
+for what works there. It gets the same `forza` object with these differences: `forza.minimap.*` is
+refused, and **`forza.data` is `null` and `onData` is never called** (the page is a form; show your own
+sample values if you want a preview).
+
 ### Where the settings live
 
 `<app data>/theme-settings/<theme id>.json`, **one file per theme, written by the app and

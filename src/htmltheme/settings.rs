@@ -641,7 +641,6 @@ fn worker(weak: Weak<Settings>, wake: Arc<Wake>) {
 
 /// Save every theme's unsaved settings now. Call when the app is going away (the saving thread
 /// does it within [`WRITE_EVERY`] anyway, and the last handle's drop does too).
-#[allow(dead_code)] // to be called at exit by the app (see docs/features/themes.md, "Theme settings")
 pub fn flush_all() {
     let all: Vec<Arc<Settings>> = registry().lock().map(|r| r.iter().filter_map(|(_, w)| w.upgrade()).collect()).unwrap_or_default();
     for s in all {

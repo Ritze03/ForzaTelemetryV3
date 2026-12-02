@@ -961,9 +961,10 @@ module's on/off is the frame card's; the card is greyed with the overlay or the 
 
 ### The Theme page (`src/ui/theme_page.rs`, plan step I12)
 
-The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`). Four cards:
+The user's entry point to HTML themes ([`themes.md`](themes.md), `docs/themes/`). Five cards:
 **Renderer**, **Theme** (left column), **Chromium runtime**, **Test mode** (right column): always
-two columns, at every width (it used to get a third column from 1100 px).
+two columns, at every width (it used to get a third column from 1100 px), and **Theme settings**
+full width below them (I16, below).
 *Why two:* the runtime and test cards are short, and the user wants the runtime on the right. On a system
 without an HTML renderer (not Linux yet) the page is one card saying so. `ThemePage` (a field of
 `ForzaApp`) holds UI state only; what the controls write is `overlay.renderer`, `overlay.theme` and
@@ -975,6 +976,7 @@ without an HTML renderer (not Linux yet) the page is one card saying so. `ThemeP
 | **Status line** (HTML Renderer only) | One sentence (plus the sandbox line below it) from three sources: the runtime ("downloading ... the built-in HUD is shown meanwhile", "not installed ... shown instead"), the overlay switch, and `ThemeState` from `OverlayHandle::theme_status()` (`Off` = "The theme starts when the game sends data.", `Starting` = "The theme is starting…", running, or "The theme can't be used: <reason>. The built-in HUD is shown instead."; the reason is the supervisor's English text). *Why `Off` says that:* the overlay thread follows the settings (and starts the helper) only once a telemetry packet has made a snapshot, so with the HTML renderer chosen and the runtime ready the state stays `Off` until the game sends data; "starting" would be untrue for as long as the game is not running. No new state was needed: `Starting` means a helper is wanted and (being) started. |
 | **Theme** picker (a combo box) | `overlay.theme`. Lists `htmltheme::list()` with name, version and author; a theme whose `theme.json` is invalid is greyed, cannot be chosen, and its error is its hover text and shown when it is the stored choice. The list is read again when the page is opened (no frame of it the frame before) and by **Refresh**; no file watching. When nothing is installed the two embedded themes, `example` and `example-minimap`, are installed on first visit of the page (`install_example()`; an installed copy is never overwritten by a visit, because the install only runs on an empty list): *why this and not a button:* it is tiny, embedded in the app, and a picker that is empty on a fresh install is a dead end. |
 | **Allow network access** (D15), directly below the picker | adds / removes the selected theme's id in `theme_network`, off by default. Plain explanation under it: while off the theme can only load its own files; when on it can contact the internet and sees the game data, including co-op player names. The overlay thread gets the permission already resolved for the current theme and the supervisor's `Want` includes it, so **changing it restarts the theme** by itself. *Why per theme, right under the picker:* the user's words, "the user select a theme and then right below is a theme-specific switch for it"; a theme is someone else's JavaScript. |
+| **Theme settings** card (I16, D5, D13), full width below the columns | The selected theme's own settings page (`pages.settings`), drawn by the Chromium helper and shown as a picture with mouse, scroll and typing forwarded to it (`ui/settings_view.rs`, design in [`themes.md`](themes.md) "The settings page in the Theme page (I16)"). A change is saved by the theme's settings store and reaches the running overlay at once. It works with either renderer and without the game. The helper starts when the card is first drawn and stops 1.5 s after it is not drawn any more (other tab or page, other theme). States: no settings page / helper missing / runtime missing / downloading / starting / running / failed with **Retry** / the page tried to reach the internet. Under the picture one hint line: "Click the page to use it with mouse and keyboard." or, while it has the keys, "Typing goes to the page. Press Esc or click outside it to use the app's keys again." *Why full width and not in the left column below the Theme card:* a settings page wants room (the left column is 330 px at the window minimum, and the right column would stay empty below a tall card); the page's own layout adapts to its width (the example stacks its labels under 340 px). The page is 360 to 640 px high (55 % of the window), the width of the card. |
 | **Open themes folder** | `htmltheme::themes_dir()` in the system file manager (`map_data::open_folder`, created if missing). One line says how to install: copy the folder there, or `--install-theme <folder or .zip>`. No file dialog (D14). |
 | **Chromium runtime** card | The runtime and the helper, see below. |
 | **Test mode** card | Scenario drop-down (All, Free roam, Race, Drift, Pause) and **Start test mode** / **Stop test mode**, see below. |
@@ -1045,8 +1047,9 @@ the user's overlay off; a hint can't leave anything behind.
 
 **Layout, tests.** The cards are the usual `theme::card` / `control_row` rows in `theme::columns`
 panes; texts wrap, buttons sit in wrapping rows, the progress bar takes the card width. The test
-`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders eight states
-(Internal; runtime and helper missing after a failed checksum; downloading; installed with a
+`ui::theme_page::tests::theme_page_stays_inside_its_panes_in_both_languages` renders ten states (the
+settings card in its own states with a stand-in for the helper: `SettingsView::fake`, a placeholder
+picture; plus a theme without a page and the network hint) and asserts five cards, two columns (Internal; runtime and helper missing after a failed checksum; downloading; installed with a
 fallback, no `strip` and missing libraries; running with a test window and network on; running
 without Chromium's sandbox with a test window and the overlay on; waiting for the first packet;
 starting) at 700, 1000,
