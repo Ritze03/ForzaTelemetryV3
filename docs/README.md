@@ -49,9 +49,9 @@ Self-contained: a theme author needs only this folder. Start at the README, then
 - [The `forza` script API](themes/api.md) — everything a page can use (data, data on request, `forza.call`, settings, the settings page, the minimap), version history, errors, timing, limits, and what is blocked and why.
 - [The data a theme receives](themes/data.md) — every field of the data object and of the data on request: type, unit, meaning, when it is `null`, update rate, coordinates, a real sample. (Tied to the code by tests.)
 - [Testing a theme without the game](themes/testing.md) — `--test-overlay`, `--screenshot`, the fake game second by second, reload on save, console output, exit codes, how it differs from the game, Windows.
-- [Recipes](themes/recipes.md) — eleven small complete themes (speedometer, shift light, lap timer, drift score, pause, units, notifications, co-op list, minimap frame, settings colour, route ahead).
+- [Recipes](themes/recipes.md) — eleven small complete themes (speedometer, shift light, lap timer, drift score, pause, units, notifications, co-op list, minimap frame, settings colour, route ahead) and ideas for free roam.
 - [Limits and performance](themes/limits.md) — every size, rate and time-out, what is blocked and why, what a theme costs and how to keep it cheap.
-- [Troubleshooting and questions](themes/troubleshooting.md) — symptoms and what to do about them.
+- [Troubleshooting and questions](themes/troubleshooting.md) — symptoms and what to do about them, and what happens when a page throws, hangs or loses its helper ("When things break").
 
 ## protocol/ — the wire format
 

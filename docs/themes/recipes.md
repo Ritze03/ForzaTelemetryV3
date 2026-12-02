@@ -87,7 +87,7 @@ The speed in the user's unit as a big number, with a bar that fills up to 300.
 ## Gear and shift light
 
 The gear, a bar of the engine speed that turns red at the redline, and a **SHIFT** label at the
-shift point.
+point where the user's gearbox shifts up.
 
 ```html
 <!doctype html>
@@ -120,9 +120,9 @@ shift point.
     function render(d) {
       const rpm = d?.packet?.currentEngineRpm ?? 0;
       const max = d?.extras?.maxRpm;                 // null in menus and while paused
-      // Two separate settings of the user, not a sequence: do not assume that one comes first.
-      const redline = d?.hud?.redlineRpm ?? 0;       // where the user wants the redline warning
-      const shift = d?.hud?.shiftRpm ?? 0;           // where the app's automatic gearbox shifts up
+      // Two separate settings of the user: compare the rpm with each on its own, never one with the other.
+      const redline = d?.hud?.redlineRpm ?? 0;       // the redline: turns the bar and the gear red
+      const shift = d?.hud?.shiftRpm ?? 0;           // the shift point: switches the SHIFT label on
       document.getElementById("gear").textContent = d?.extras?.gear ?? "N";
       document.getElementById("rpmfill").style.width = max ? Math.min(100, (rpm / max) * 100) + "%" : "0%";
       const cluster = document.getElementById("cluster");
@@ -138,14 +138,21 @@ shift point.
 
 - **Uses:** `extras.gear` (a text: `"R"`, `"N"` or `"1"` to `"10"`), `packet.currentEngineRpm`,
   `extras.maxRpm`, `hud.redlineRpm`, `hud.shiftRpm`.
-- **Try:** `--scenario race --at 20` (gear 5, blue bar), `--scenario freeroam --at 12` (the engine is
-  over the redline: red). The fake game's engine never gets to the shift point (7626 rpm): to see
-  the label, lower the threshold for a test (`shiftRpm - 2000`), which I did for the check, and put it
-  back.
-- **Watch out:** `hud.redlineRpm` and `hud.shiftRpm` are **two separate settings of the user**:
-  the redline warning and the point where the app's automatic gearbox shifts up. In the fake game the
-  redline (6970) is *below* the shift point (7626), so never assume an order. `extras.maxRpm` is
-  `null` in menus, which would make the bar divide by nothing; the recipe checks it.
+- **Try:** `--scenario race --at 24` (gear 4, 6451 rpm: blue bar, no label), `--scenario race --at 17`
+  (7226 rpm: over the redline of 6970, so red, no label yet) and `--scenario race --at 20` (7742
+  rpm: red and **SHIFT**, a moment before the fake driver upshifts). The fake car's redline is 6970
+  and its shift point 7626, and in every driving part of the fake game the engine crosses the shift
+  point just before each upshift, so the label can be seen working.
+- **Watch out:** **the shift light follows `hud.shiftRpm`, the redline colour follows
+  `hud.redlineRpm`**; use no other pair. `hud.shiftRpm` is where the user's automatic gearbox shifts
+  up at full throttle (and where the app's own HUD flashes its shift cue), so a shift light there
+  tells the driver what the app's gearbox would do. `hud.redlineRpm` is where the user wants the
+  redline warning to start. They are **two settings of the user**, not two steps of one scale: with
+  the defaults the redline comes first (6970, then 7626 here), but the user can move either, so
+  compare the rpm with each on its own, as the recipe does, and never assume or compare their order.
+  Both are `0` while the game reports no engine data (menus, pause): the `> 0` checks keep the label
+  off then. `extras.maxRpm` is `null` in menus, which would make the bar divide by nothing; the
+  recipe checks it.
 
 ## Lap timer with delta
 
@@ -214,7 +221,10 @@ times. It hides itself outside a race.
 - **Try:** `--scenario race --at 20` shows `Lap 2`, `0:01.450`, a green `-2.70` and `0:15.550` for
   last and best. `--scenario freeroam --at 14` shows nothing: the lap times are `null` in free roam.
 - **Watch out:** `extras.currentLapTime` is `null` in free roam **and in a drift event** (where the
-  lap fields are scores, see the data page), so it also serves as "is there a race". `hud.lapDelta` is
+  lap fields are scores, see the data page), so it also serves as "is there a race". Do not use
+  `extras.position` for that: during a race's **countdown** the position is already set (4 in the fake
+  race) while `extras.currentLapTime` is still `null`, and the recipe shows nothing until the lap time
+  starts. `hud.lapDelta` is
   negative when the driver is ahead of the best lap and `null` on the first lap, when there is no best
   lap yet.
 
@@ -249,9 +259,12 @@ outside a drift event.
   <script>
     const CHIP_SECONDS = 2;                          // how long the "+gain" stays
     function render(d) {
-      const drift = d?.hud?.drift;                   // null unless hud.mode is "drift"
-      document.getElementById("drift").classList.toggle("off", !drift);
-      if (!drift) return;
+      // hud.drift is an object while hud.mode is "drift", and that stays so after an event ends,
+      // with a score of 0 (and a "+N" of the event that is over). A score above 0 means "an event runs".
+      const drift = d?.hud?.drift;
+      const running = !!drift && drift.score > 0;
+      document.getElementById("drift").classList.toggle("off", !running);
+      if (!running) return;
       document.getElementById("score").textContent = Math.round(drift.score).toLocaleString("en");
       document.getElementById("best").textContent = "best " + Math.round(drift.best).toLocaleString("en");
       // chip is the last closed gain window; ageSeconds says how long ago it closed.
@@ -269,11 +282,16 @@ outside a drift event.
 ```
 
 - **Uses:** `hud.drift.score`, `hud.drift.best`, `hud.drift.chip.gain`, `hud.drift.chip.ageSeconds`.
-- **Try:** `--scenario drift --at 16` shows `6,300`, `best 6,300` and `+2715` in yellow. `--scenario
-  race --at 20` shows nothing (`hud.drift` is `null`).
+- **Try:** `--scenario drift --at 16` shows `6,300`, `best 6,300` and `+2715` in yellow.
+  `--scenario drift --at 28` shows nothing: the event ended at 25 s, but `hud.mode` is still
+  `"drift"` and `hud.drift` still an object (score 0, a chip of `+5436` that is 7.8 s old).
+  `--scenario race --at 20` shows nothing either (`hud.drift` is `null`).
 - **Watch out:** the game also puts the score into `packet.currentLap` and `packet.bestLap`, but
-  use `hud.drift`: it knows the event's best and the last gain, and it is `null` when no drift
-  event runs. The chip is the most recently closed gain window; its `ageSeconds` grows with every
+  use `hud.drift`: it knows the event's best and the last gain. **`hud.mode` and `hud.drift` do not
+  tell you that the event is over**: they stay `"drift"` and an object until the next race, so
+  the recipe asks for `score > 0` (the score is 0 when no event runs) instead of for the object, and
+  never shows the chip of an old event: see [Drifting now, or over?](data.md#drifting-now-or-over).
+  The chip is the most recently closed gain window; its `ageSeconds` grows with every
   object, which is what the fade uses, so there is no timer in the page. `toLocaleString("en")` puts
   the thousands separators in; use the user's language (`forza.data.language`) if you want theirs.
 
@@ -772,3 +790,12 @@ points up.
   when that equals `route.rev`, as the recipe does, and else draw the whole route. The points are
   flat `[x0, z0, x1, z1, …]`; `z` is north, so the canvas `y` is `-z`; and rotating by `-yaw` puts the
   car's heading at the top (yaw grows clockwise from north).
+
+## Ideas for free roam
+
+Free roam has no lap times and no position, but there is a lot to show: the top speed so far
+(`session.maxSpeed`) and the 0 to 100 time of the last run (`session.sprint.zeroToHundred`, `null`
+until a run is done), the car's name (`car.name`) and class (`extras.carClass`), the sideways and
+forward G-force (`session.gForce.current`), and the way to the destination (`nav.status`,
+`nav.remainingMeters`, `nav.etaSeconds`, `nav.sharedBy` when a teammate set it). Every one of them
+can be `null`: show a dash then. Try them with `--scenario freeroam`.

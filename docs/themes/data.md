@@ -192,7 +192,7 @@ Values the app has fixed up so a theme does not have to. They follow the user's 
 |---|---|---|---|
 | `extras` | object | | The group. |
 | `extras.lap` | integer | | Current lap, counted from **1**. |
-| `extras.position` | integer \| null | | Race position (1 is first). `null` in free roam. In a drift event it is the event's standing. |
+| `extras.position` | integer \| null | | Race position (1 is first). `null` in free roam. In a drift event it is the event's standing. It is already set during a race's **countdown**, while `extras.currentLapTime` is still `null`: a position does not mean the lap timer runs; use `currentLapTime` for that. |
 | `extras.gear` | text | | `"R"` reverse, `"N"` neutral, or `"1"` to `"10"`. |
 | `extras.maxRpm` | number \| null | rpm | The engine's rpm limit. `null` in menus and while paused. |
 | `extras.speed` | number | `units.speed` | Speed in km/h or mph, as the user chose. |
@@ -232,32 +232,55 @@ The app's own HUD tracks these things from the packets. A theme gets them ready 
 | Path | Type | Unit | Meaning |
 |---|---|---|---|
 | `hud` | object | | The group. |
-| `hud.mode` | text | | `"race"` or `"drift"`. In `"drift"`, `packet.currentLap` and `packet.bestLap` are scores (see the quirks above). |
+| `hud.mode` | text | | `"race"` or `"drift"`. In `"drift"`, `packet.currentLap` and `packet.bestLap` are scores (see the quirks above). It changes to `"drift"` once the score rises like a score (about 1.5 s into an event) and back to `"race"` only when a lap timer runs again (about 1 s into a race). **It does not change when a drift event ends**: free roam sends no timer, so `hud.mode` stays `"drift"` with a score of 0 until the next race. Do not use it alone as "a drift event is running": see [Drifting now, or over?](#drifting-now-or-over). |
 | `hud.visible` | bool | | Whether the HUD should be on screen right now. It is `false` when the user hid it with the Hide HUD key, in menus and pause, when no packets arrive, and (if the user chose that) when the game is not the focused window. A theme normally draws only while this is `true`. |
 | `hud.connected` | bool | | A packet arrived within the last 2 seconds. |
 | `hud.paused` | bool | | The game is paused, in a menu or on a loading screen. |
 | `hud.hidden` | bool | | The Hide HUD key is switched on. Already included in `hud.visible`. |
-| `hud.redlineRpm` | number | rpm | The rpm where the user wants the redline warning. |
-| `hud.shiftRpm` | number | rpm | The rpm where the user's automatic gearbox shifts up at full throttle. |
+| `hud.redlineRpm` | number | rpm | The rpm where the user wants the redline warning (the built-in HUD turns its rev bar red there). Use it for a redline colour or zone, **not** for a shift light. `0` while the game reports no engine data (menus, pause): compare only when it is above 0. |
+| `hud.shiftRpm` | number | rpm | The rpm where the user's automatic gearbox shifts up at full throttle, and where the built-in HUD flashes its shift cue. **Use it for a shift light**: `packet.currentEngineRpm >= hud.shiftRpm`. It is a setting of its own, not a step after the redline: with the defaults it is above `hud.redlineRpm`, but the user can move either. `0` while the game reports no engine data: compare only when it is above 0. See the recipe [gear and shift light](recipes.md#gear-and-shift-light). |
 | `hud.lapDelta` | number \| null | s | Current lap time minus the best lap's time at the same spot. Negative means ahead. `null` without a best lap, past the best lap's distance, and in a drift event. |
 | `hud.gearboxMode` | text \| null | | `"street"`, `"sport"` or `"race"` while the app's automatic gearbox is on; `null` when it is off. |
 | `hud.notificationTtlSeconds` | number | s | How long a notification should stay visible. |
 
 ### Drift: `hud.drift`
 
-`null` unless `hud.mode` is `"drift"`.
+`null` unless `hud.mode` is `"drift"`, and `hud.mode` stays `"drift"` after an event ends (see
+[Drifting now, or over?](#drifting-now-or-over) below the table).
 
 | Path | Type | Unit | Meaning |
 |---|---|---|---|
 | `hud.drift` | object \| null | | The group. |
 | `hud.drift.score` | number | points | The live drift score. |
 | `hud.drift.best` | number | points | The event's high score. |
-| `hud.drift.windowAgeSeconds` | number \| null | s | Age of the running gain window (the stretch whose points are summed into one "+N"). `null` while not drifting. |
+| `hud.drift.windowAgeSeconds` | number \| null | s | Age of the running gain window (the stretch whose points are summed into one "+N"). `null` while the game is paused. |
 | `hud.drift.intervalSeconds` | number | s | Length of that window, from the user's settings. |
-| `hud.drift.chip` | object \| null | | The most recently closed gain window. `null` before the first. |
+| `hud.drift.chip` | object \| null | | The most recently closed gain window. `null` before the first. It is **never cleared**: it stays after the event ended, and into the next event until its first window closes. Show it only while an event runs and its `ageSeconds` is small (see below). |
 | `hud.drift.chip.gain` | number | points | Points gained in that window. Can be `0`. |
-| `hud.drift.chip.ageSeconds` | number | s | Time since the window closed. |
+| `hud.drift.chip.ageSeconds` | number | s | Time since the window closed. It grows with every object, also when no event runs, so a "+N" that fades out uses it. |
 | `hud.drift.lastRiseAgeSeconds` | number \| null | s | Time since the score last went up. `null` before the first rise. |
+
+#### Drifting now, or over?
+
+`hud.drift` is an object whenever `hud.mode` is `"drift"`, and that stays so after the event ended.
+Then `hud.drift.score` and `hud.drift.best` are `0` (the game sends 0 when no event runs; the app
+passes the number on) and `hud.drift.chip` still holds the last window of the event, with an
+`ageSeconds` that keeps growing. In the test mode's `drift` scenario at 28 s, three seconds after the
+event ended, `hud.mode` is `"drift"`, `score` and `best` are `0`, and `chip` is `{"gain": 5436.061,
+"ageSeconds": 7.83}`. So:
+
+- **An event is running now** when `hud.drift !== null && hud.drift.score > 0`. **There is no event**
+  (never drifted, ended, or the score was reset) when `hud.drift` is `null` or its `score` is `0`:
+  draw nothing, not a "0". A theme that checks only `hud.mode` keeps showing a zero score and an
+  old "+N" after every event.
+- **`hud.drift.chip` means something only for a moment.** It is the last closed window (the app sums
+  the points of each window of `hud.drift.intervalSeconds`, 5 s by default, into one "+N"). It is
+  never cleared: it is an old one after the event ended and in the next event until its first window
+  has closed, and while `hud.mode` is `"drift"` the windows go on closing every
+  `intervalSeconds`, with a `gain` of `0` when nothing was scored. Show it only when an event is
+  running **and** `chip.ageSeconds` is below a few seconds (the recipe [drift
+  score](recipes.md#drift-score) uses 2) **and** `chip.gain` is above 0.
+- `hud.mode` goes back to `"race"` when a race timer runs again; `hud.drift` is `null` then.
 
 ### Events: `hud.events`
 
@@ -596,7 +619,7 @@ real ones.
   "v": 1,
   "time": 20,
   "packet": {
-    "isRaceOn": 1, "timestampMs": 20000, "engineMaxRpm": 8200, "engineIdleRpm": 900, "currentEngineRpm": 6236.3174, "numCylinders": 6,
+    "isRaceOn": 1, "timestampMs": 20000, "engineMaxRpm": 8200, "engineIdleRpm": 900, "currentEngineRpm": 7741.6353, "numCylinders": 6,
     "accelerationX": -24.9588, "accelerationY": 0.0142, "accelerationZ": -0.0021, "velocityX": 0, "velocityY": 0.1, "velocityZ": 54.7579,
     "angularVelocityX": 0, "angularVelocityY": -0.4558, "angularVelocityZ": 0, "yaw": -1.2554, "pitch": 0.012, "roll": 0.052,
     "positionX": -8468.585, "positionY": 19.2239, "positionZ": 6787.434, "speed": 54.7579, "distanceTraveled": 3176.2603,
@@ -611,20 +634,20 @@ real ones.
     "surfaceRumbleFl": 0.0961, "surfaceRumbleFr": 0.0997, "surfaceRumbleRl": 0.1499, "surfaceRumbleRr": 0.1082,
     "tireTempFl": 177.3854, "tireTempFr": 222.3854, "tireTempRl": 182.7715, "tireTempRr": 227.7715,
     "carOrdinal": 1731, "carClass": 4, "carPerformanceIndex": 812, "drivetrainType": 2, "carGroup": 1,
-    "smashableVelDiff": 0, "smashableMass": 0, "power": 114300.18, "torque": 175.021, "boost": 1.1753, "fuel": 0.9182,
+    "smashableVelDiff": 0, "smashableMass": 0, "power": 100347.18, "torque": 123.7781, "boost": 2.0785, "fuel": 0.9182,
     "bestLap": 15.5495, "lastLap": 15.5495, "currentLap": 1.4505, "currentRaceTime": 17, "lapNumber": 1, "racePosition": 4,
-    "accel": 76, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 5, "steer": -13, "normalizedDrivingLine": 7, "normalizedAiBrakeDifference": 0
+    "accel": 76, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 4, "steer": -13, "normalizedDrivingLine": 7, "normalizedAiBrakeDifference": 0
   },
   "extras": {
     "lap": 2,
     "position": 4,
-    "gear": "5",
+    "gear": "4",
     "maxRpm": 8200,
     "speed": 197.1285,
     "tireTemp": {"fl": 80.7697, "fr": 105.7697, "rl": 83.762, "rr": 108.762},
-    "power": 155.4049,
-    "powerKw": 114.3002,
-    "boost": 0.081,
+    "power": 136.4341,
+    "powerKw": 100.3472,
+    "boost": 0.1433,
     "currentLapTime": 1.4505,
     "bestLapTime": 15.5495,
     "lastLapTime": 15.5495,
@@ -647,7 +670,7 @@ real ones.
     "events": {
       "placeChange": {"gained": false, "ageSeconds": 1},
       "lapCompletedAgeSeconds": 1.45,
-      "gearChangedAgeSeconds": 1.25,
+      "gearChangedAgeSeconds": 5.45,
       "pausedForSeconds": null
     },
     "notifications": [
@@ -706,7 +729,7 @@ real ones.
     "maxPower": 530.2517,
     "maxPowerKw": 389.9996,
     "maxTorque": 636.9503,
-    "maxBoost": 1.3358,
+    "maxBoost": 1.4025,
     "gForce": {
       "current": {"lateral": -2.5442, "longitudinal": -0.0002, "vertical": 0.0014},
       "peak": {"lateral": -7.004, "longitudinal": 0.1833},
@@ -726,7 +749,7 @@ real ones.
 
 Things worth noticing in it: `packet.lapNumber` is `1` and `extras.lap` is `2` (the quirk above);
 `extras.speed` is `packet.speed` times 3.6 (the user chose km/h); `extras.tireTemp.fl` is
-`packet.tireTempFl` converted from °F to °C; `extras.boost` is `packet.boost` (1.1753 PSI) in bar;
+`packet.tireTempFl` converted from °F to °C; `extras.boost` is `packet.boost` (2.0785 PSI) in bar;
 `hud.drift` is `null` and `hud.mode` is `"race"`; `nav.status` is `"pausedRace"` because
 navigation rests in a race; `race.route` is `9001`, the id of the one race line of the sample; the
 three `coop.players` are made-up teammates.

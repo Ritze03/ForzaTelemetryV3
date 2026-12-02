@@ -2138,6 +2138,17 @@ anything else starts):
   derived exactly as with the game. The packet's `timestamp_ms` carries the script time, which
   `Feed::json` uses to ask `fake::nav_at` and `fake::coop_at` for the parts that are not in a
   packet (navigation, co-op teammates). Notifications come from `Session::notifications`.
+- **The fake engine crosses the shift point.** The fake driver upshifts at 95 % of a gear's top
+  speed (`fake::UPSHIFT_AT`), i.e. at about 7790 of 8200 rpm, above the HUD's shift cue for the fake car
+  (7626 = 93 % of `engine_max_rpm`, the cue without a gearbox calibration, `listeners::hud::cue_rpms`),
+  so a theme's shift light (`rpm >= hud.shiftRpm`) is seen working shortly before every upshift in
+  `freeroam`, `race` and `drift` (test `the_engine_crosses_the_shift_point_just_before_every_upshift`).
+  *Why:* it used to upshift at 92 % (7544 rpm), 82 rpm short of the cue, so the shift light could
+  never come on in a test. The redline (6970 = 85 %) stays *below* the shift cue, as the real
+  derivation has it by default; the user can move either, so the manual tells themes to compare with
+  each on its own. Changing it changed the default `example` screenshot (`691ccb71…` before, gear 5 at
+  6236 rpm in the race at 20 s; `0f1725a9…` now, gear 4 at 7742 rpm); `example-data --scenario freeroam
+  --at 3` is unchanged (`0e2358ba…`, it shows no rpm).
 - *Why the script is not routed through the network:* a socket would need a port, could be
   confused with a real game, and could not be driven at a chosen time for a screenshot.
 - The worker skips what has outside effects: `backfire.update` (it presses keys), `dsg.update`

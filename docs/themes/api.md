@@ -172,8 +172,9 @@ game: that is what `forza.data` is for).
 
 The page named by `pages.settings` is shown inside the app (Overlay tab, Theme page, the card
 **Theme settings**); see [Your settings page in the app](testing.md#your-settings-page-in-the-app)
-for what works there. It gets the same `forza` object with these differences: `forza.minimap.*` is
-refused, and **`forza.data` is `null` and `onData` is never called** (the page is a form; show your own
+for what works there. There is no way to see it as the app shows it without a display; the same
+section says what to do for layout work. It gets the same `forza` object with these differences:
+`forza.minimap.*` is refused, and **`forza.data` is `null` and `onData` is never called** (the page is a form; show your own
 sample values if you want a preview).
 
 **Size and layout of the page.** The page is as wide as the card in the app: anything from 240 CSS px
@@ -364,8 +365,8 @@ written. `--settings` is the way to draw a picture of each state of your setting
 ```
 
 Dragging the slider calls `set` for every step; the overlay follows each one, and the app writes
-the file only a few times a second. (The repository's `assets/themes/example/` does the same
-with five settings, a row of colour swatches (plain buttons) next to the hex field, and puts the
+the file only a few times a second. (The shipped `example` theme, whose files are [on your
+machine](manifest.md#the-shipped-themes), does the same with five settings, a row of colour swatches (plain buttons) next to the hex field, and puts the
 defaults in a `defaults.js` that both pages load, so they cannot drift apart.)
 
 ## The minimap
@@ -511,7 +512,9 @@ A placement belongs to the **loaded page**. It is gone, and your page must place
 - the **theme or the renderer is changed** by the user.
 
 Place it in a script that runs at the start of the page, as in the example below, and every case
-takes care of itself. It is **kept** while the overlay is hidden and shown again. The app never
+takes care of itself (the rest of what a restart means for a page is in [When things
+break](troubleshooting.md#when-things-break)). It is **kept** while the overlay is hidden and shown
+again. The app never
 remembers a placement for the next page: a page that stops asking has no map.
 
 ### In the test mode
@@ -524,7 +527,8 @@ page reloads and the map follows. The user's own settings still apply to what yo
 
 ### In a screenshot
 
-`--screenshot` makes the picture **from your page alone**, so it has **no minimap**: the
+There is no way to see the app's minimap without a display. `--screenshot` makes the picture **from
+your page alone**, so it has **no minimap**: the
 command prints one note (`note: the page placed the app's minimap at x 40, y 40, 320 x 220. ...`)
 and the rectangle shows only what your page painted there (transparent, if nothing). Look at the
 real thing with `--test-overlay`. [Testing](testing.md) says why.
@@ -576,10 +580,10 @@ still answer `{ ok: true }`. Design the frame so that it still looks right with 
   "pages": { "overlay": "index.html" }, "data": [] }
 ```
 
-The app ships a fuller one, **`example-minimap`**: it is installed with the app (pick it on the
-Overlay tab's Theme page) and its source is in the repository at `assets/themes/example-minimap/`
-(a frame over the map, a read-out, and a `LAYER` constant that switches `"below"` and `"above"`).
-Try it with `forza-telemetry --test-overlay example-minimap`.
+The app ships a fuller one, **`example-minimap`** (a frame over the map, a read-out, and a `LAYER`
+constant that switches `"below"` and `"above"`). Try it with `forza-telemetry --test-overlay
+example-minimap`; its files are in `<app data>/themes/example-minimap/`, see [where to find the shipped
+themes](manifest.md#the-shipped-themes).
 
 Without `follow`, the same with `set`:
 
@@ -592,7 +596,8 @@ forza.minimap.set({ x: 40, y: 40, width: 320, height: 220, radius: 28, layer: "b
 ## Errors
 
 What can go wrong in a call, and what you see. Nothing a page does can crash the app: every
-refusal is an `Error` in your page or a line in the console.
+refusal is an `Error` in your page or a line in the console. What happens to a page that throws, hangs
+or loses its helper is on one page: [When things break](troubleshooting.md#when-things-break).
 
 | Where | When | You get |
 |---|---|---|

@@ -74,6 +74,9 @@ times a second**.
 | A helper that does not say it is ready | given up after 15 seconds; three starts in a row that fail make the app show its built-in HUD |
 | A helper that runs 60 seconds before it fails | starts the count of three over |
 
+What each of these looks like, and what your page has to redo after a restart, is on one page:
+[When things break](troubleshooting.md#when-things-break).
+
 ## What is blocked, and why
 
 The page runs in a locked browser; the list of what it cannot do, with the reason for each, is on

@@ -7,16 +7,16 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ## 2026-12-02
 
 ### Added
-- **Theme data**: themes can now ask for the roads, points of interest, race lines, navigation route and the car's power curve, and a new example theme shows them.
-- **Overlay themes on Windows**: custom overlay themes are now available on Windows as an experiment; this is untested, so expect rough edges.
-- **Minimap in overlay themes**: a theme can now show the app's minimap wherever it wants it on the screen. A second example theme shows how.
-- **Theme settings**: a theme can have its own settings page, shown in a new card on the Theme page and used with mouse and keyboard; changes reach the overlay at once.
+- **Theme data**: a theme can ask for the roads, points of interest, race lines, navigation route and power curve.
+- **Overlay themes on Windows**: themes also work on Windows, as an untested experiment.
+- **Minimap in themes**: a theme can place the app's minimap anywhere on the screen.
+- **Theme settings**: a theme can have its own settings page, shown on the Theme page.
 
 ## 2026-12-01
 
 ### Added
-- **Custom overlay themes**: the in-game HUD can now be drawn by a theme (a small web page that anyone can make). Pick **HTML Renderer** on the new **Theme** page of the Overlay tab, choose a theme, and switch its network access on or off for that theme. The first time you switch it on, the app downloads the web engine it needs, with a progress bar, and the built-in HUD keeps working meanwhile.
-- **Theme test mode**: the Theme page can start a test window that shows the chosen theme with made-up game data, so you can try a theme without the game running. Nothing is saved while it runs.
+- **Custom overlay themes**: pick **HTML Renderer** on the new **Theme** page to draw the HUD with a theme, which needs a one-time web engine download and has no network access unless you allow it.
+- **Theme test mode**: the Theme page can start a test window that shows a theme with made-up game data, so you need no game.
 
 ## [0.7.5] – 2026-11-07
 

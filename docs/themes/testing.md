@@ -118,13 +118,18 @@ is kept visible even when the game is not in front, so you can work in another w
 The fake game is a looping script of **120 seconds** made of four parts. `--scenario <name>` plays
 one part from its own beginning; without it, the whole loop plays (`all`).
 
-| Name | Length | Starts at (in `all`) | What it is |
-|---|---|---|---|
-| `freeroam` | 30 s | 0 s | Driving with acceleration, braking and gear changes, no race, the navigation route runs. |
-| `race` | 48 s | 30 s | A three-lap race with a countdown, lap times, a changing position, notifications. |
-| `drift` | 30 s | 78 s | A drift event: the drift score rises in bursts and stops. |
-| `pause` | 12 s | 108 s | The game paused (menu), then a loading screen, then driving again. |
-| `all` | 120 s | | The four parts one after another, then again. |
+| Name | Length | Starts at (in `all`) | Picture without `--at` | What it is |
+|---|---|---|---|---|
+| `freeroam` | 30 s | 0 s | 14 s | Driving with acceleration, braking and gear changes, no race, the navigation route runs. |
+| `race` | 48 s | 30 s | 20 s | A three-lap race with a countdown, lap times, a changing position, notifications. |
+| `drift` | 30 s | 78 s | 16 s | A drift event: the drift score rises in bursts and stops. |
+| `pause` | 12 s | 108 s | 5 s | The game paused (menu), then a loading screen, then driving again. |
+| `all` | 120 s | | 50 s | The four parts one after another, then again. |
+
+**`--at`, and the moment `--screenshot` takes without it.** `--screenshot` without `--at` uses the
+time in the column "Picture without `--at`": a moment where something is going on (`all` at 50 s is
+the race, 20 s in). `--at` counts from the start of the scenario; with `all` it counts over the whole
+120-second loop; a time beyond the end wraps around.
 
 **The script is the same on every run, to the frame**: it makes 60 packets a second from a formula
 of the time alone, so the same scenario at the same second always gives the same values. The
@@ -137,7 +142,12 @@ What stays the same all the time: the car is the **Example Test Coupe** (`car.or
 all-wheel drive, 8200 rpm limit, a turbo), the user's settings are the defaults (km/h, °C, bar,
 English), three made-up co-op teammates (**Player 2**, **Player 3**, **Player 4**) are in the room,
 and the position in the world is around x -8500, z 6700 (the car drives on an invented loop there).
-Times below are seconds from the start of the scenario; speeds are in km/h.
+The user's redline (`hud.redlineRpm`) is 6970 rpm and the shift point (`hud.shiftRpm`) 7626 rpm in
+every scenario. **In `freeroam`, `race` and `drift` the fake driver upshifts at about 7790 rpm, so
+the engine goes over the redline and then over the shift point shortly before every upshift**: a
+shift light (`rpm >= hud.shiftRpm`) comes on for a moment each time and can be seen working (see
+[gear and shift light](recipes.md#gear-and-shift-light)). `pause` only creeps in first gear and has no
+upshift. Times below are seconds from the start of the scenario; speeds are in km/h.
 
 ### `freeroam` (30 s)
 
@@ -150,7 +160,7 @@ Times below are seconds from the start of the scenario; speeds are in km/h.
 | 4 s | 100 km/h reached: `session.sprint.zeroToHundred` becomes `3.517`. |
 | 9 to 11 s | Notification **Gearbox mode: Sport** (`kind` `"info"`). |
 | 13 s | `nav.status` `"arrived"`, `nav.routeRev` `null`. |
-| 14 s | Top speed, 276 km/h: the moment `--screenshot` uses by default. |
+| 14 s | Top speed, 276 km/h. |
 | 15 s | `nav.status` `"routing"` for a destination set by a teammate: `nav.sharedBy` is `"Player 2"`. |
 | 16 s | `nav.status` `"ok"`, `nav.routeRev` `2`. The car brakes down to about 50 km/h at 18 s, then accelerates again. |
 | 20 to 21 s | Notification **Calibration started** (`"info"`). |
@@ -186,7 +196,7 @@ Times below are seconds from the start of the scenario; speeds are in km/h.
 | 15 s | `extras.position` (the event's standing) goes from 3 to 2, at 19 s to 1. |
 | 19 s | Score 10675 (`hud.drift.chip` shows the last gain). |
 | 22 to 24 s | Score 11950, steady: the car straightens. |
-| 25 s | The event ends: score and best are `0`, `extras.position` is `null`, the car slows to a stop by 30 s. `hud.mode` stays `"drift"` until the next race. |
+| 25 s | The event ends: score and best are `0`, `extras.position` is `null`, the car slows to a stop by 30 s. `hud.mode` stays `"drift"` and `hud.drift` stays an object until the next race: at 28 s it is `{score: 0, best: 0, chip: {gain: 5436, ageSeconds: 7.83}}`. A theme tells "event over" by `score` being `0`, see [Drifting now, or over?](data.md#drifting-now-or-over). |
 
 ### `pause` (12 s)
 
@@ -212,16 +222,14 @@ forza-telemetry --screenshot big.png --size 3840x2160
 ```
 
 - **`--screenshot <file.png>`** draws one frame of your theme and writes it as a PNG **with
-  transparency**: where your page is transparent, the picture is transparent (open it on a
-  coloured background to see the real result). The file name must end in `.png` and its folder
-  must exist.
+  transparency**: where your page is transparent, the picture is transparent (see [looking at the
+  picture over a colour](#looking-at-the-picture-over-a-colour)). The file name must end in `.png`
+  and its folder must exist.
 - **`--theme <theme>`**: the theme, written like the one after `--test-overlay` (installed id, or
   folder path with a `/`). Default: the example theme.
 - **`--scenario <name>`** and **`--at <seconds>`**: which part of the fake game, and how many
-  seconds into it. Without `--at` a moment where something is going on is used: `freeroam` at 14 s,
-  `race` at 20 s, `drift` at 16 s, `pause` at 5 s, `all` at 50 s (the race, 20 s in). `--at` counts
-  from the start of the scenario; with `all` it counts over the whole 120-second loop; a time beyond
-  the end wraps around.
+  seconds into it. The moment used without `--at` is in [the table of the
+  scenarios](#the-fake-game-second-by-second).
 - **`--size <WIDTHxHEIGHT>`**: the size of the picture in pixels, default `1920x1080`, at most
   `7680x4320`. Your page is laid out at that size, as if the screen had it.
 - It opens **no window and needs no display**: it works over SSH, in a container and in a build job.
@@ -243,7 +251,9 @@ forza-telemetry --screenshot big.png --size 3840x2160
   Without it the page starts with **no settings** (your defaults, what a new user sees), whatever
   the user has saved; the real settings file is never read or written by a screenshot. *Why no saved
   settings:* the same command must give the same picture on every machine.
-- **The minimap is not in the picture.** The picture is made from your page alone; the app draws
+- **The minimap is not in the picture.** There is no way to see the app's minimap without a
+  display: a screenshot shows your frame and the note below, nothing more, and only `--test-overlay`
+  (which needs a desktop) draws the real map. The picture is made from your page alone; the app draws
   the minimap on the overlay, not in the page. When your page placed the minimap, the command prints
   one note, for example `note: the page placed the app's minimap at x 40, y 40, 320 x 220. The
   screenshot has no minimap: the app draws it on the overlay, not the page, so that area shows only
@@ -253,6 +263,24 @@ forza-telemetry --screenshot big.png --size 3840x2160
   overlay's is the one that counts.
 - Like the test mode, it **saves no setting, config or theme data**. It prints your page's console
   messages to the terminal too.
+
+### Looking at the picture over a colour
+
+The PNG is transparent where your page is, and many viewers show that as black, white or a
+chessboard. To see how it looks over a game, put it on a colour. With ImageMagick (the command is
+`magick`; ImageMagick 6 calls it `convert`):
+
+```
+magick shot.png -background '#3a6b4a' -alpha remove -alpha off over-green.png
+```
+
+`over-green.png` is the same picture on green, with no transparency left; change the colour as you
+like (`'#101418'` is close to a dark road). Without ImageMagick, any web browser does the same:
+save this as `over.html` next to `shot.png` and open it.
+
+```html
+<body style="margin: 0; background: #3a6b4a"><img src="shot.png"></body>
+```
 
 ## Data on request in the test mode and in screenshots
 
@@ -364,6 +392,26 @@ again).
 To check your page without clicking, `--test-overlay` shows the overlay next to the app while you
 change a setting in the card: the overlay follows within about a second.
 
+**There is no way to see this page as the app shows it without a display.** `--screenshot` draws the
+overlay page only; no flag draws the settings page or the card around it. The card exists only in
+the app's window (Overlay tab, Theme page, with your theme chosen), so for the real look start the
+app on a desktop. For layout work without it, the settings page is an ordinary HTML page: open the
+file in a normal web browser and resize the window to see how it flows at 240 to 1300 px. Two things
+differ there. There is no `forza` object (the app adds it), so nothing can be saved, and a script
+that uses `forza` at load stops with a `ReferenceError`. And the browser draws the controls the
+app cannot (a `<select>`, a colour picker), so the browser shows more than the app does. Make the
+page work without `forza` by asking for it first, as the shipped `example` theme's settings page
+does:
+
+```js
+if (typeof forza === "undefined") {
+  show({});                       // opened in a plain browser: show the defaults, save nothing
+} else {
+  show(forza.settings.values);    // in the app
+  forza.settings.onChange(show);
+}
+```
+
 ## When something goes wrong
 
 Every problem prints one clear line, and nothing is left half-done: no partly written PNG, no
@@ -416,8 +464,8 @@ page](troubleshooting.md).
 - **Freeze a moment.** Use `--screenshot --scenario race --at 20` to look at one exact moment over
   and over, and `--settings` to try a state of your settings. The same command gives the same
   picture, so a change in the picture is a change in your theme.
-- **See the transparency.** A screenshot keeps the alpha channel: open it on a coloured background,
-  or compose it yourself, to see how it looks over the game.
+- **See the transparency.** A screenshot keeps the alpha channel: [put it on a
+  colour](#looking-at-the-picture-over-a-colour) to see how it looks over the game.
 - **Test the odd states.** Run the `pause` scenario for hide and show, the `drift` scenario for the
   drift counter, and read the `null` cases in [the data page](data.md) (`extras.position` is `null`
   in free roam and `hud.lapDelta` without a best lap).
@@ -446,7 +494,9 @@ page](troubleshooting.md).
   with the same kind of message when it starts the helper (exit 1). A runtime folder that is only
   half unpacked counts as not installed, like on the Theme page. If the helper fails later, while
   the test mode is running (it stops three times in a row, say), the overlay does fall back to the
-  built-in HUD, as it does in normal use, and prints one line saying why.
+  built-in HUD, as it does in normal use, and prints one line saying why. What happens in that and
+  the other cases of a page that breaks is on one page: [When things
+  break](troubleshooting.md#when-things-break).
 - Test mode still uses the game's **files** if they are found (for the map), and may create its
   caches (the map and the car names) in the app's data folder, the way a normal start does. It
   writes no settings and no profiles.

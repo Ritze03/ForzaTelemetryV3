@@ -23,6 +23,12 @@ Without the runtime, `--screenshot` and `--test-overlay` stop with
 `the Chromium runtime is not installed` and exit code 1. The helper program `forza-web` ships next
 to the app; there is nothing to download for it.
 
+The runtime can only be downloaded from the app's window. On a machine that has no desktop (a server, a
+container, a build job) or where you built the app from source, point the environment variables at
+what you have instead: `FORZA_WEB_RUNTIME` at a folder that holds the runtime's files, `FORZA_WEB_BIN`
+at the `forza-web` helper, and `FORZA_DATA_DIR` at a data folder of your own. They are listed in
+[the environment variables](testing.md#environment-variables).
+
 ## Step 1: the smallest useful theme
 
 Make a folder `trip` with these four files.
@@ -310,6 +316,8 @@ Without `--settings`, a screenshot starts with no settings (your defaults), so t
 gives the same picture on every machine.
 
 The settings page itself is shown in the app: see [Use it in the app](#use-it-in-the-app) below.
+There is no way to see it as the app shows it without a display (a screenshot draws the overlay
+page only); [Testing](testing.md#your-settings-page-in-the-app) says what you can do instead.
 
 ## Step 4: the minimap
 
@@ -364,6 +372,8 @@ note: the page placed the app's minimap at x 40, y 40, 300 x 200. The screenshot
 The test mode draws the real map, with fake data: the car at about x -8540, z 6738, a navigation
 route and three co-op players. Without the game installed on your computer the map has no satellite
 image or roads, only its frame, compass, route and players. See [the minimap API](api.md#the-minimap).
+Without a display there is no way to see the app's minimap: a screenshot shows your frame and the
+note above, nothing more.
 
 ## Step 5: one kind of data on request
 
@@ -507,7 +517,11 @@ says why.
 - [The data page](data.md): every field, with units and when it is `null`.
 - [The API page](api.md): everything on `forza`, including errors and limits.
 - [Troubleshooting](troubleshooting.md) when something does not look right.
-- The three themes the app ships are in the app's repository under `assets/themes/`: `example`
-  (live values, five settings and a settings page), `example-minimap` (a frame around the minimap) and
-  `example-data` (a map and a power curve drawn on canvases). Run them by id:
-  `forza-telemetry --test-overlay example`.
+- The three themes the app ships: `example` (live values, five settings and a settings page),
+  `example-minimap` (a frame around the minimap) and `example-data` (a map and a power curve drawn on
+  canvases). Run them by id: `forza-telemetry --test-overlay example`. To read their files, look in
+  the themes folder of your own machine, `<app data>/themes/<id>/` (for example
+  `~/.local/share/ForzaTelemetryV3/themes/example/` on Linux); the app puts them there when you open
+  the Overlay tab's Theme page and no theme is installed yet. If you had installed a theme of your own
+  before that, they are not there (see [the shipped themes](manifest.md#the-shipped-themes)), and the
+  source repository has them under `assets/themes/`.

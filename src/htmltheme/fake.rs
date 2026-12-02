@@ -552,8 +552,14 @@ const MAX_RPM: f64 = 8200.0;
 /// Speed (m/s) at max rpm in gears 1..=6.
 const GEAR_TOP: [f64; 6] = [20.0, 32.0, 45.0, 58.0, 72.0, 90.0];
 
+/// The fake driver upshifts at this fraction of a gear's top speed, i.e. at this fraction of
+/// `MAX_RPM`. It must lie above the shift cue the HUD derives for this car (93 % of
+/// `engine_max_rpm`, `listeners::hud::cue_rpms`), so a theme's shift light (`rpm >= shiftRpm`)
+/// comes on shortly before every upshift (the old 92 % stopped 82 rpm short of it).
+const UPSHIFT_AT: f64 = 0.95;
+
 fn gear_for(v: f64) -> usize {
-    (0..6).find(|&g| v <= 0.92 * GEAR_TOP[g]).map_or(6, |g| g + 1)
+    (0..6).find(|&g| v <= UPSHIFT_AT * GEAR_TOP[g]).map_or(6, |g| g + 1)
 }
 
 fn rpm_for(v: f64, gear: usize) -> f64 {
@@ -1252,6 +1258,29 @@ mod tests {
         assert!(lo >= 890.0 && hi <= 8200.0 && hi > 7000.0, "rpm {lo}..{hi}");
         assert!(snaps.iter().any(|s| s.pkt.brake > 100) && snaps.iter().any(|s| s.pkt.accel > 200));
         assert!(snaps.iter().all(|s| s.pkt.lap_number == 0 && s.pkt.current_lap == 0.0));
+    }
+
+    /// The shift light of a theme (`rpm >= hud.shiftRpm`) must be seen working: in every driving
+    /// scenario the engine is at or above the shift point shortly before each upshift, and the
+    /// HUD's own redline (below it, with the defaults) is crossed on the way.
+    #[test]
+    fn the_engine_crosses_the_shift_point_just_before_every_upshift() {
+        for sc in [Scenario::Freeroam, Scenario::Race, Scenario::Drift] {
+            let snaps = run(sc, sc.len_secs());
+            let (mut upshifts, mut lit) = (0, 0);
+            for (i, w) in snaps.windows(2).enumerate() {
+                if w[1].pkt.gear > w[0].pkt.gear && w[0].pkt.gear >= 1 {
+                    upshifts += 1;
+                    let from = i.saturating_sub(36); // the 0.6 s before
+                    if snaps[from..=i].iter().any(|s| s.shift_rpm > 0.0 && s.pkt.current_engine_rpm >= s.shift_rpm) {
+                        lit += 1;
+                    }
+                }
+            }
+            assert!(upshifts >= 1, "{}: no upshift at all", sc.name());
+            assert_eq!(lit, upshifts, "{}: the shift point was not reached before every upshift", sc.name());
+            assert!(snaps.iter().any(|s| s.redline_rpm > 0.0 && s.pkt.current_engine_rpm >= s.redline_rpm));
+        }
     }
 
     #[test]

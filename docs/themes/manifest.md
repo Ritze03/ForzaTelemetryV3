@@ -10,10 +10,9 @@ the user can change the theme's settings.
 The app ships three small themes that work and are deliberately plain: **`example`** (live values,
 five settings and a settings page), **`example-minimap`** (also places the app's minimap, see
 [the API](api.md#the-minimap)) and **`example-data`** (asks for the roads, points of interest, race
-lines, route and power curve and draws them, see [the data page](data.md#data-on-request)). Their
-sources are in the app's repository at `assets/themes/example/`, `assets/themes/example-minimap/`
-and `assets/themes/example-data/`; read them next to this page, and run any of them with
-`forza-telemetry --test-overlay <name>`.
+lines, route and power curve and draws them, see [the data page](data.md#data-on-request)). Run any of
+them with `forza-telemetry --test-overlay <name>`, and read their files next to this page: where to
+find them on your machine is under [the shipped themes](#the-shipped-themes) below.
 
 ## Folder layout
 
@@ -155,6 +154,24 @@ install it once to run those checks.
 `<app data>` is the app's data folder: `~/.local/share/ForzaTelemetryV3` on Linux and
 `%APPDATA%\ForzaTelemetryV3` on Windows. For testing you can point the app at another folder
 with the environment variable `FORZA_DATA_DIR`.
+
+### The shipped themes
+
+`example`, `example-minimap` and `example-data` are part of the app. **To run them** you need
+nothing: `forza-telemetry --test-overlay example` (or `--screenshot`) uses a copy that is unpacked for
+the run and deleted when it ends. **To read or copy their files**, find them in the themes folder:
+
+- `<app data>/themes/example/`, `<app data>/themes/example-minimap/` and
+  `<app data>/themes/example-data/`, where `<app data>` is `~/.local/share/ForzaTelemetryV3` on Linux
+  (`$XDG_DATA_HOME/ForzaTelemetryV3` when that variable is set) and `%APPDATA%\ForzaTelemetryV3` on
+  Windows, or the folder in `FORZA_DATA_DIR` if you set it. The Overlay tab's **Open themes folder**
+  button opens it.
+- The app installs the three **when you open the Overlay tab's Theme page and no theme at all is
+  installed**, so a fresh install has them after that first visit. **Known limit:** if a theme is
+  installed already (one of your own, say), the app does not install them, and the folders above are
+  not there. Then the only copy is in the app's source repository at `assets/themes/example/`,
+  `assets/themes/example-minimap/` and `assets/themes/example-data/`. Installing a theme of
+  your own does not remove them once they are installed.
 
 Settings are kept **apart** from the theme on purpose: installing a newer version of a theme
 replaces the theme folder but never touches its settings (nor does reinstalling the same

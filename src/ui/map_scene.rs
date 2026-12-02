@@ -2337,7 +2337,7 @@ mod tests {
 
     /// The exit path (`on_exit(Some(gl))` -> `Map3d::destroy`) on a real context: safe on a
     /// renderer that never drew, and twice.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "linux")] // `overlay::gl` (EGL) exists on Linux only
     #[test]
     #[ignore = "needs an EGL device"]
     fn destroy_on_exit_is_safe_without_and_after_a_scene() {

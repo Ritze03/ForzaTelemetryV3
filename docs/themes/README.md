@@ -47,9 +47,9 @@ Read them in this order the first time, then use them as reference.
 | [The `forza` script API](api.md) | Everything the page can call: data, data on request, calls, settings, the settings page, the minimap; version history, errors, timing, limits, what is blocked and why. | You write the script. |
 | [The data a theme receives](data.md) | Every field of the data object and of the data on request: type, unit, meaning, when it is `null`, update rate, the coordinate system, and a real sample. | You need to know what a value means. |
 | [Testing a theme without the game](testing.md) | The test mode, the screenshot command, the fake game second by second, reloading, console output, exit codes, how it differs from the real game. | You want to see or check your theme. |
-| [Recipes](recipes.md) | Eleven small, complete themes: speedometer, shift light, lap timer, drift score, hiding while paused, units, notifications, co-op list, minimap frame, settings-driven colour, route ahead. | You want a starting point. |
+| [Recipes](recipes.md) | Eleven small, complete themes: speedometer, shift light, lap timer, drift score, hiding while paused, units, notifications, co-op list, minimap frame, settings-driven colour, route ahead; and ideas for free roam. | You want a starting point. |
 | [Limits and performance](limits.md) | Sizes, rates and timeouts in one place, what is blocked and why, how to keep a theme light. | Something is refused, or the overlay is slow. |
-| [Troubleshooting and questions](troubleshooting.md) | Symptoms and what to do about them. | Something does not work. |
+| [Troubleshooting and questions](troubleshooting.md) | Symptoms and what to do about them, and what happens when a page throws, hangs or loses its helper. | Something does not work. |
 
 ## The shortest path
 

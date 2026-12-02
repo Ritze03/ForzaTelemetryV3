@@ -43,6 +43,37 @@ The message says why. The common ones are `no theme with the id "…" is install
 runtime is not installed` and `Cannot start the test mode: …`. All messages and exit codes are
 listed in [Testing](testing.md#when-something-goes-wrong).
 
+## When things break
+
+What the app does when something goes wrong while a theme runs, from the mildest case to the worst,
+and what your page has to do about it. Every case below was tried with the test mode or a
+screenshot. Nothing a page does can crash the app.
+
+| What happens | What you see | What the app does | What you do |
+|---|---|---|---|
+| A **callback throws** (one given to `onData`, `onRequested` or `settings.onChange`) | `theme console [error] Error: boom (forza://api/forza.js:407)` | Prints the error; the other callbacks run as before, and the next object calls this one again. | Fix the bug; guard what can be `null`. |
+| A script has an **uncaught error**, or a Promise is rejected and nobody handles it | `theme console [error] Uncaught ReferenceError: x is not defined (index.html:8)`, or `Uncaught (in promise) Error: ...` | Prints it. That script stops at the line, and what ran before it stays (the callbacks it had registered still work); other `<script>` elements and the page go on. | Read the first error line of the terminal: later problems usually follow from it. |
+| A page **never returns** (an endless loop) | In the test mode the last log line is yours and nothing follows; the overlay's picture stops changing; one CPU core is busy. `--screenshot` ends with `Cannot take the screenshot: the page did not take the data within 10 s` (exit code 1). | Nothing: it does not stop the page and does not start it again, and the rest of the app works. Saving a fixed file does **not** unstick it (tried: no reload within 12 s). | Stop the test mode and start it again; in the app, switch the renderer to Internal and back to HTML Renderer (or restart the app). Keep loops short; use the data callbacks instead of waiting. |
+| The **helper stops** (it crashed, was killed, or says nothing within 15 s) | `overlay: theme helper failed (the helper stopped (signal: 9 (SIGKILL))); starting it again in 1 s` | Starts it again after 1 s, then 2 s, and your page loads from scratch. | Nothing, if the page is written as below. |
+| The helper stops **three times in a row** | `overlay: theme "<id>" can't be used: ... (3 starts in a row failed); drawing the built-in HUD instead`; the Theme page names the reason | Gives up and draws the built-in HUD. A helper that ran for 60 seconds from its first picture before it failed starts the count over, so a rare crash never ends there. Choosing the theme or the renderer again, or (in the test mode) saving a theme file, clears the count. | Find why it fails (the reason is on the Theme page); fix the theme. |
+| The page or `theme.json` is **missing or invalid** | `can't be used: ...` with the reason, at once | No restarts (they could not help): the built-in HUD is drawn. In the test mode a broken file only prints the reason and the last working version stays on screen. | Fix the files. |
+
+**What a restarted page must do again.** A restart loads your page as for the first time, the same as
+a reload:
+
+- **All the page's own state is gone**: counters, an animation's progress, anything held in variables
+  or in `localStorage` (the browser's storage is deleted when the helper stops). Start from the
+  data: `forza.data` already holds the latest object when the script starts, and every kind of
+  [data on request](data.md#data-on-request) arrives once again.
+- **The minimap placement is gone**: the page must place it again, which a call at the start of the
+  page does by itself (see [When the placement is dropped](api.md#when-the-placement-is-dropped)).
+  Between the helper stopping and the new page loading no map and nothing else of your theme is
+  drawn, never a frozen picture.
+- **The theme settings stay.** They live in the app, not in the page: `forza.settings.values` is
+  filled again before the first script runs (tried: a helper killed three times, the
+  value the settings had was there in every new page). So keep everything the user chose in
+  `forza.settings`, and let the page read it at the start.
+
 ## My theme is not in the list
 
 - It has to be in the **themes folder**: `<app data>/themes/<id>/theme.json`. The Theme page's
