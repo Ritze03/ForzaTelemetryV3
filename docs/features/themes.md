@@ -207,6 +207,32 @@ cargo run -- --install-theme assets/themes/example      # once
 and after the draw, to see their true GPU cost; it changes pipelining. The other variables are in
 "Finding the helper and the runtime" (section 3).)
 
+### Installing a theme (D113)
+
+Three ways, all ending in `htmltheme::install_in(base, source)` (`src/htmltheme/mod.rs`), so every
+way has the same checks: the **Install theme…** / **Install from folder…** buttons on the Theme page
+(a file dialog on a thread of its own, then the install on that thread; the page polls a channel;
+see the "Install theme…" row in `overlay.md` for the flow, the non-blocking rule and the why), a
+`.zip` or folder **dropped on the window** while the Theme page is shown (X11 and Windows only:
+winit 0.30 has no file drop on Wayland), and `--install-theme <folder or .zip>` on the command line.
+Copying a folder into `<app data>/themes/` by hand also works (**Refresh**).
+
+What `install_in` does, found by reading it for D113 and unchanged: it validates, copies into a
+staging folder next to the themes (`.installing-…`, same filesystem), validates the staged copy and
+renames it to `themes/<id>/`. An existing theme with the same id is renamed aside first, replaced,
+and the old copy deleted (put back if the swap fails); `Installed::replaced` says it happened (the
+UI says "Updated", the command line "Updated theme"). A refusal leaves nothing behind and the old
+install as it was. There is no version comparison: installing an older version over a newer one
+works. *Zip as a trust boundary:* every entry is checked in a first pass before anything is written:
+`enclosed_name()` (no `..` climbing out, no absolute path) plus the entry's raw name for a leading
+`/`, `\` or `C:`, symbolic links refused, the entry count capped (10 000), the declared total capped
+(256 MiB), and again while writing the bytes actually copied are counted (`Budget`, so a zip that lies
+about its sizes is stopped). Folder installs refuse symbolic links and anything that is not a plain
+file or folder, with the same caps. The folder name is the manifest `id`, which `check_id` limits to
+lower-case letters, digits and `-`/`_`, so a hostile id cannot name a path either. Nothing in the
+install runs the theme's JavaScript; it runs only when the theme is chosen and the overlay draws it,
+with the network off unless the user switches it on for that id (a new install never does).
+
 ### The shipped themes
 
 The binary embeds three themes (`include_bytes!` in `htmltheme/mod.rs`):

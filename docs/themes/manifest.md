@@ -113,7 +113,16 @@ means for you:
 
 ## Installing a theme
 
-Install from a folder or a `.zip` on your own computer (web addresses are not supported):
+In the app, open the Overlay tab, Renderer, **Theme** page and press **Install theme…** to pick a
+`.zip` file, or **Install from folder…** to pick a folder. The theme is checked, copied, selected, and
+the card says `Installed: <name> <version>` (or `Updated: …` when you had the same `id` installed
+before). If it is refused, the card says why, and nothing changes. The file dialog is your desktop's
+own; on Linux it needs a desktop portal that offers a file chooser (`xdg-desktop-portal-gtk` or
+`-kde`; the plain wlroots portal does not) or `zenity`. On X11 and on Windows you can also drop
+the `.zip` or the folder on the app's window while the Theme page is open (a native Wayland window
+does not receive file drops).
+
+The same from the command line, on your own computer (web addresses are not supported):
 
 ```sh
 forza-telemetry --install-theme path/to/my-theme

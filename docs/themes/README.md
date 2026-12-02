@@ -60,6 +60,9 @@ forza-telemetry --test-overlay ./my-theme         # live on your screen, fake ga
 forza-telemetry --install-theme ./my-theme        # install it; then pick it in the app
 ```
 
+(Instead of the last command you can press **Install theme…** on the Overlay tab, Renderer, Theme
+page and pick the folder's `.zip`, or **Install from folder…** and pick the folder itself.)
+
 The command is `forza-telemetry` on Linux and `forza-telemetry.exe` on Windows. Support for HTML
 themes on Windows is **experimental**; see [Testing](testing.md#on-windows-experimental).
 `forza-telemetry --help` lists every option.

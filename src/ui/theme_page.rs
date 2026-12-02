@@ -10,8 +10,10 @@
 //! `overlay.theme` and `theme_network`; the running overlay follows those like any other setting
 //! (`overlay::web::WebHub::sync`).
 
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +22,7 @@ use egui::{RichText, Ui};
 use crate::config::{AppConfig, HtmlPage, OverlayRenderer};
 use crate::htmltheme::fake::Scenario;
 use crate::htmltheme::runtime::{self, InstallError, Phase, Progress, Status};
-use crate::htmltheme::ThemeState;
+use crate::htmltheme::{InstallError as ThemeInstallError, Installed, ThemeState};
 use crate::i18n::tr;
 use crate::theme;
 use crate::ui::overlay_tab::{control_row, status_line};
@@ -58,6 +60,17 @@ struct Install {
     done: Arc<Mutex<Option<Outcome>>>,
 }
 
+/// Where a theme to install comes from: a file or folder dialog (opened on the install's own
+/// thread), or a path that is already known (dropped on the window).
+enum AddSource {
+    Zip,
+    Folder,
+    Path(PathBuf),
+}
+
+/// What the install thread reports: `None` when the dialog was closed without a pick.
+type Added = Option<Result<Installed, ThemeInstallError>>;
+
 struct TestRun {
     child: Child,
     /// SIGTERM sent at this time (the child ends itself; killed after [`STOP_GRACE`]).
@@ -82,6 +95,12 @@ pub struct ThemePage {
     checked: Option<Instant>,
     install: Option<Install>,
     outcome: Option<Outcome>,
+    /// A theme install (file dialog, then the copy) running on its own thread; the buttons are
+    /// off meanwhile so a second dialog can't open. Polled by [`Self::show`].
+    adding: Option<mpsc::Receiver<Added>>,
+    /// How the last theme install ended, as the line shown in the Theme card (`Ok` good, `Err`
+    /// the reason). Cleared by the next install and when the page is opened again.
+    added: Option<Result<String, String>>,
     confirm_remove: bool,
     scenario: Scenario,
     test: Option<TestRun>,
@@ -106,6 +125,8 @@ impl Default for ThemePage {
             checked: None,
             install: None,
             outcome: None,
+            adding: None,
+            added: None,
             confirm_remove: false,
             scenario: Scenario::All,
             test: None,
@@ -242,7 +263,11 @@ impl ThemePage {
     // ── Actions ───────────────────────────────────────────────────────────────────────
 
     fn refresh(&mut self) {
-        self.themes = crate::htmltheme::list()
+        self.refresh_in(&crate::config::app_data_dir());
+    }
+
+    fn refresh_in(&mut self, base: &Path) {
+        self.themes = crate::htmltheme::list_in(base)
             .into_iter()
             .map(|t| match t.manifest {
                 Ok(m) => Row {
@@ -328,6 +353,65 @@ impl ThemePage {
         }
     }
 
+    /// Install a theme on its own thread: a file or folder dialog is blocking, and so is copying a
+    /// big zip, and the UI must keep drawing meanwhile. The result comes back through a channel
+    /// that [`Self::poll_add`] reads. One at a time (the buttons are off while `adding` is set).
+    fn start_add(&mut self, ctx: &egui::Context, source: AddSource) {
+        if self.adding.is_some() {
+            return;
+        }
+        self.added = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        let spawned = std::thread::Builder::new().name("theme-add".into()).spawn(move || {
+            let picked = match source {
+                AddSource::Zip => rfd::FileDialog::new().set_title(tr("Install a theme")).add_filter(tr("Theme .zip file"), &["zip"]).pick_file(),
+                AddSource::Folder => rfd::FileDialog::new().set_title(tr("Install a theme")).pick_folder(),
+                AddSource::Path(p) => Some(p),
+            };
+            let _ = tx.send(picked.map(|p| crate::htmltheme::install(&p)));
+            ctx2.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.adding = Some(rx),
+            Err(e) => self.added = Some(Err(format!("{} {e}", tr("The theme could not be installed:")))),
+        }
+    }
+
+    /// Take the result of the install thread when it is there.
+    fn poll_add(&mut self, cfg: &mut AppConfig) {
+        let Some(rx) = &self.adding else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            // The thread died without a word (a panic in the dialog library): free the buttons.
+            Err(TryRecvError::Disconnected) => {
+                self.adding = None;
+                self.added = Some(Err(tr("The file dialog stopped unexpectedly.").to_string()));
+                return;
+            }
+        };
+        self.adding = None;
+        if let Some(r) = result {
+            self.apply_install(cfg, &crate::config::app_data_dir(), r);
+        }
+    }
+
+    /// An install ended: on success list the themes again and select the new one (that changes
+    /// nothing else: `theme_network` is per id and is not touched, so a new theme starts with the
+    /// network off) and say so; otherwise say why it failed and change no setting.
+    fn apply_install(&mut self, cfg: &mut AppConfig, base: &Path, result: Result<Installed, ThemeInstallError>) {
+        self.added = Some(match result {
+            Ok(i) => {
+                self.refresh_in(base);
+                cfg.overlay.theme = i.id.clone();
+                let text = if i.replaced { tr("Updated: {theme}") } else { tr("Installed: {theme}") };
+                Ok(text.replace("{theme}", &self.theme_label(&i.id)))
+            }
+            Err(e) => Err(format!("{} {e}", tr("The theme could not be installed:"))),
+        });
+    }
+
     fn start_test(&mut self, theme: &str) {
         self.test_note = None;
         let spawned = std::env::current_exe().and_then(|exe| {
@@ -356,6 +440,7 @@ impl ThemePage {
         let frame = ctx.cumulative_frame_nr();
         if frame > self.last_frame + 1 || self.last_frame == 0 {
             self.refresh();
+            self.added = None;
             if self.themes.is_empty() && !self.example_tried {
                 self.example_tried = true;
                 self.note = crate::htmltheme::install_example().err().map(|e| e.to_string());
@@ -374,6 +459,12 @@ impl ThemePage {
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, page: HtmlPage) {
         if page == HtmlPage::Theme {
             self.on_open(ui.ctx()); // the Theme page (and its Test mode card) reads the theme list
+            self.poll_add(cfg);
+            // A .zip or a theme folder dropped on the window (X11 and Windows; winit has no file
+            // drop on Wayland). Only while this page is shown, so a drop elsewhere does nothing.
+            if let Some(p) = ui.ctx().input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+                self.start_add(ui.ctx(), AddSource::Path(p));
+            }
         }
         self.cards(ui, cfg, env, page);
     }
@@ -424,7 +515,7 @@ impl ThemePage {
         }
     }
 
-    fn theme_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, _ctx: &egui::Context) {
+    fn theme_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env, ctx: &egui::Context) {
         theme::card(ui, tr("Theme"), |ui| {
             if self.experimental {
                 hint(ui, tr("HTML themes are experimental and untested on Windows."));
@@ -476,6 +567,13 @@ impl ThemePage {
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                let free = self.adding.is_none();
+                if ui.add_enabled(free, theme::primary_button(tr("Install theme…"))).on_hover_text(tr("Pick a theme's .zip file and install it.")).clicked() {
+                    self.start_add(ctx, AddSource::Zip);
+                }
+                if ui.add_enabled(free, theme::secondary_button(tr("Install from folder…"))).on_hover_text(tr("Pick a theme's folder and install it.")).clicked() {
+                    self.start_add(ctx, AddSource::Folder);
+                }
                 if ui.add(theme::secondary_button(tr("Open themes folder"))).clicked() {
                     crate::ui::map_data::open_folder(&crate::htmltheme::themes_dir());
                 }
@@ -483,7 +581,18 @@ impl ThemePage {
                     self.refresh();
                 }
             });
-            hint(ui, tr("To install a theme, copy its folder into the themes folder, or start the app with --install-theme <folder or .zip>."));
+            if self.adding.is_some() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    hint(ui, tr("Installing a theme…"));
+                });
+            }
+            match &self.added {
+                Some(Ok(line)) => hint_col(ui, line, theme::GOOD),
+                Some(Err(line)) => hint_col(ui, line, theme::DANGER),
+                None => {}
+            }
+            hint(ui, tr("Only install themes from people you trust."));
         });
     }
 
@@ -718,6 +827,16 @@ mod tests {
         let mut windows = page(ready());
         windows.experimental = true;
         out.push(("windows", windows, html(), ThemeState::Running { no_sandbox: Some("on Windows the helper is a plain executable, and Chromium's sandbox there needs the bootstrap build of it (not built yet)".into()) }));
+        // A theme was just installed, one was just refused, and the file dialog is open.
+        let mut added = page(ready());
+        added.added = Some(Ok(tr("Installed: {theme}").replace("{theme}", "Example theme 1.0.0")));
+        out.push(("added", added, html(), ThemeState::Off));
+        let mut refused = page(ready());
+        refused.added = Some(Err(format!("{} {}", tr("The theme could not be installed:"), "the zip entry \"../evil.js\" would end up outside the theme folder")));
+        out.push(("refused", refused, html(), ThemeState::Off));
+        let mut dialog = page(ready());
+        dialog.adding = Some(mpsc::channel().1);
+        out.push(("dialog", dialog, html(), ThemeState::Off));
         // The settings card in its own states (the helper is a stand-in: a placeholder picture).
         let why = crate::htmltheme::page::page_status_reason(404);
         let plain = page(ready());
@@ -844,6 +963,68 @@ mod tests {
         assert!(p.html_allowed());
         p.install = Some(install_running(Phase::Unpacking, 0, 0));
         assert!(!p.html_allowed(), "the built-in HUD is drawn while the runtime installs");
+    }
+
+    /// From "a path arrived" (picked or dropped) to the outcome, no dialog: a good theme folder
+    /// and a good zip are listed, selected and say "Installed" / "Updated", with the network
+    /// still off for them; broken ones say why and change no setting.
+    #[test]
+    fn an_installed_path_is_listed_and_selected_and_a_broken_one_is_refused() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("forza-w303-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let manifest = |id: &str| format!(r#"{{"id":"{id}","name":"Fresh {id}","version":"2.1","pages":{{"overlay":"index.html"}}}}"#);
+        let folder = src.join("fresh");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("theme.json"), manifest("fresh")).unwrap();
+        std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
+        let zip_path = src.join("zipped.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("theme.json", o).unwrap();
+        w.write_all(manifest("zipped").as_bytes()).unwrap();
+        w.start_file("index.html", o).unwrap();
+        w.write_all(b"<html></html>").unwrap();
+        w.finish().unwrap();
+        let broken = src.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("theme.json"), "{ not json").unwrap();
+        let evil = src.join("evil.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&evil).unwrap());
+        w.start_file("../outside.txt", o).unwrap();
+        w.write_all(b"x").unwrap();
+        w.finish().unwrap();
+
+        let mut page = ThemePage::default();
+        let mut cfg = AppConfig::default();
+        cfg.overlay.theme = "before".into();
+        let go = |page: &mut ThemePage, cfg: &mut AppConfig, path: &Path| page.apply_install(cfg, &base, crate::htmltheme::install_in(&base, path));
+        with_language(Language::English, || {
+            go(&mut page, &mut cfg, &folder);
+            assert_eq!(page.added, Some(Ok("Installed: Fresh fresh 2.1".to_string())));
+            assert_eq!(cfg.overlay.theme, "fresh");
+            assert!(page.themes.iter().any(|r| r.id == "fresh" && r.error.is_none()));
+            go(&mut page, &mut cfg, &zip_path);
+            assert_eq!(page.added, Some(Ok("Installed: Fresh zipped 2.1".to_string())));
+            assert_eq!(cfg.overlay.theme, "zipped");
+            assert_eq!(page.themes.len(), 2);
+            go(&mut page, &mut cfg, &folder);
+            assert_eq!(page.added, Some(Ok("Updated: Fresh fresh 2.1".to_string())));
+            assert!(cfg.theme_network.is_empty(), "installing a theme must not switch its network access on");
+            // Broken: the reason is shown, the selection and the list stay as they were.
+            let before = (cfg.overlay.clone(), cfg.theme_network.clone(), page.themes.len());
+            let missing = base.join("missing");
+            for bad in [broken.as_path(), evil.as_path(), missing.as_path()] {
+                go(&mut page, &mut cfg, bad);
+                let Some(Err(line)) = &page.added else { panic!("{bad:?} should be refused: {:?}", page.added) };
+                assert!(line.starts_with("The theme could not be installed: "), "{line}");
+                assert_eq!(before, (cfg.overlay.clone(), cfg.theme_network.clone(), page.themes.len()), "{bad:?} changed something");
+            }
+            assert!(matches!(&page.added, Some(Err(l)) if l.contains("cannot read")));
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Install errors read in the UI's language with their numbers inserted.

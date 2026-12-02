@@ -469,14 +469,16 @@ forza-telemetry --screenshot shot.png --theme ./trip
 ## Install it
 
 The test mode runs a folder as it is. To use the theme in the game, install it: the app checks it
-and copies it into its themes folder.
+and copies it into its themes folder. In the app, press **Install from folder…** on the Overlay tab
+(Renderer, Theme page) and pick the folder (**Install theme…** picks a `.zip` of it); the card says
+`Installed: <name> <version>` and the theme is selected. Or from a terminal:
 
 ```
 $ forza-telemetry --install-theme ./trip
 Installed theme "trip" in /home/you/.local/share/ForzaTelemetryV3/themes/trip
 ```
 
-Installing again replaces the installed copy (`Updated theme "trip" in ...`); the saved
+Installing again replaces the installed copy (`Updated theme "trip" in ...`, in the app `Updated: …`); the saved
 settings are kept in a place of their own and are never touched. A `.zip` of the folder works the
 same way (`theme.json` at its top or inside one top-level folder). If the theme is refused, the
 message names the file or field at fault and the old install stays; every case is listed in

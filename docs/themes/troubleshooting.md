@@ -77,8 +77,9 @@ a reload:
 
 - It has to be in the **themes folder**: `<app data>/themes/<id>/theme.json`. The Theme page's
   **Open themes folder** button opens it; **Refresh** reads the list again.
-- Install it with `forza-telemetry --install-theme ./my-theme` instead of copying: the command
-  checks it and tells you what is wrong ([the messages](manifest.md#when-an-install-is-refused)).
+- Install it with the Theme page's **Install theme…** (a `.zip`) or **Install from folder…** button,
+  or with `forza-telemetry --install-theme ./my-theme`, instead of copying: both check it and tell
+  you what is wrong ([the messages](manifest.md#when-an-install-is-refused)).
 - The installed folder is named by the theme's `id`, and the command always makes it so.
 
 ## Installing is refused
@@ -231,5 +232,5 @@ was too busy to take. [Timing](api.md#timing-and-order) says how.
 **Does it work on Windows?** Experimental and untested. See [Testing](testing.md#on-windows-experimental).
 
 **How do I ship a theme to someone?** Zip the folder (with `theme.json` at the top or inside one
-folder) and give them the file: they run `forza-telemetry --install-theme my-theme.zip` or copy the
-folder into their themes folder.
+folder) and give them the file: they press **Install theme…** on the Theme page and pick it (or run
+`forza-telemetry --install-theme my-theme.zip`, or copy the folder into their themes folder).

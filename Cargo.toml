@@ -40,6 +40,10 @@ base64 = "0.22"
 async-channel = "2"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 flate2 = "1"
+# Native file dialog for "Install theme" (src/ui/theme_page.rs). On Linux only the XDG desktop portal
+# backend (libdbus at run time, zenity as its fallback; no GTK at build time); the `wayland` feature
+# (parent-window export) is left out, the dialog gets no parent.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # Chromium runtime download (src/htmltheme/runtime.rs): the official CEF archive is a .tar.bz2.
 # Both pure Rust (bzip2 without bzip2-sys uses libbz2-rs-sys), no system tar or bzip2 needed.
 tar = { version = "0.4", default-features = false }
