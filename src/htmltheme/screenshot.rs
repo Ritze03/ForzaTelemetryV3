@@ -33,6 +33,8 @@ use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
 use super::data::{ThemeFrame, UserSettings};
 use super::fake::{self, Scenario};
 use super::host::{Host, HostEvent, Page, READY_TIMEOUT};
+use super::manifest::DataKind;
+use super::statics::{self, MapState, PowerState, Sources, Statics};
 use super::{settings, testmode};
 use crate::config::{AppConfig, OverlayConfig};
 
@@ -71,6 +73,27 @@ pub fn default_at(sc: Scenario) -> f64 {
 #[derive(Default)]
 struct Events(Vec<HostEvent>);
 
+/// The data on request the theme asked for goes to the page first (each kind once; the sample, or
+/// with `--real-map` the user's own data), then this returns the one data frame (with the race the
+/// car is in when the race lines were asked for). Both come from the script time `t` alone.
+fn frame_and_statics(host: &Host, state: &fake::FakeState, o: &Opts, t: f64, kinds: &[DataKind], map: &MapState) -> Result<String, String> {
+    let mut inputs = state.inputs(UserSettings::default());
+    if kinds.contains(&DataKind::RaceLines) {
+        inputs.race = Some(match map.layers() {
+            Some(l) => fake::race_guess_at(o.scenario, t, &l.races),
+            None => super::data::RaceGuess { route: None, certain: false },
+        });
+    }
+    if !kinds.is_empty() {
+        let power = PowerState { ordinal: Some(fake::car_ordinal()), curve: fake::power_curve(), forced_induction: true, sample: true };
+        let src = Sources { map, nav: &state.nav, power: &power, use_bar: UserSettings::default().use_bar, route_sample: true };
+        for (kind, json) in Statics::default().poll(kinds, &src, Instant::now()) {
+            host.send_static(kind, &json);
+        }
+    }
+    serde_json::to_string(&ThemeFrame::build(&inputs)).map_err(|e| format!("the data frame: {e}"))
+}
+
 /// Take the picture and write the PNG. `Ok` = a summary line for the user.
 pub fn run(o: &Opts) -> Result<String, String> {
     crate::config::set_read_only(true);
@@ -86,10 +109,12 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
     let theme = resolved.theme().map_err(|e| e.to_string())?;
     let t = o.at.unwrap_or_else(|| default_at(o.scenario));
 
-    // The data frame, computed up front: it needs nothing from the helper.
+    // The data frame, computed up front: it needs nothing from the helper. (With `--real-map` and
+    // a theme that asks for the race lines it waits for the map, see `frame_and_statics`.)
     let overlay = Arc::new(OverlayConfig::default());
     let state = fake::state_at(o.scenario, t, &overlay, &AppConfig::default());
-    let json = serde_json::to_string(&ThemeFrame::build(&state.inputs(UserSettings::default()))).map_err(|e| format!("the data frame: {e}"))?;
+    let kinds = theme.manifest.data.clone();
+    let mut map = statics::map_state(&kinds, true);
 
     let mut el: EventLoop<Events> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let (tx, rx) = channel::channel::<(u64, HostEvent)>();
@@ -151,8 +176,14 @@ fn take(o: &Opts, resolved: &testmode::Resolved) -> Result<String, String> {
             }
         }
         if loaded && sent.is_none() {
-            host.send_data(&json);
-            sent = Some(Instant::now());
+            if matches!(map, MapState::Loading) {
+                map = statics::map_state(&kinds, true); // `--real-map`: the game data is still being read
+            }
+            if !matches!(map, MapState::Loading) {
+                let json = frame_and_statics(&host, &state, o, t, &kinds, &map)?;
+                host.send_data(&json);
+                sent = Some(Instant::now());
+            }
         }
         if let Some(m) = host.shm.latest() {
             if m.frame != last_frame {

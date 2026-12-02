@@ -24,9 +24,14 @@ use super::render::{Renderer, ThemeMap};
 use super::snapshot::{hud_clock, HudSnapshot};
 use crate::config::{OverlayConfig, OverlayRenderer};
 use crate::coop::CoopReader;
-use crate::htmltheme::data::{ThemeFrame, ThemeInputs, UserSettings};
+use crate::htmltheme::data::{RaceGuess, ThemeFrame, ThemeInputs, UserSettings};
 use crate::htmltheme::host::{proto, EventTx, HostEvent, Supervisor, Want};
-use crate::htmltheme::ThemeStatus;
+use crate::htmltheme::manifest::DataKind;
+use crate::htmltheme::statics::{MapState, PowerState, Sources, Statics, POWER_STEP_RPM};
+use crate::htmltheme::{testmode, ThemeStatus};
+use crate::listeners::power_capture::{PowerCapture, PowerCurveSnapshot};
+use crate::maprender::cfg::{RaceCfg, RaceLineMode};
+use crate::maprender::RaceSel;
 use crate::hud::minimap::CoopInput;
 use crate::hud::placement::{Layer, Placement, Shape, Style};
 use crate::nav::NavView;
@@ -48,13 +53,69 @@ struct Feed {
     /// theme placed is drawn from the same state, so the page and the map never disagree (and in
     /// test mode the map shows the fake route and players too).
     last: Option<(NavView, CoopInput)>,
+    /// Data on request (I18), worked out here because the UI loop stops while the game covers the
+    /// window: the race the car is in (`data.race`, for a theme that asked for `raceLines`), and
+    /// the power curve of the current car (for `powerCurves`), recorded from the packets with the
+    /// app's own `PowerCapture` rules. Both are only touched for a theme that asked.
+    race: RaceSel,
+    race_cfg: RaceCfg,
+    power: PowerCapture,
+    power_car: Option<i32>,
+    sample_curve: Option<PowerCurveSnapshot>,
+    /// Boost unit of the last frame (for the power curve's `boostUnit`).
+    use_bar: bool,
 }
 
 impl Feed {
+    fn new(coop: Option<CoopReader>) -> Self {
+        Self {
+            coop,
+            last: None,
+            race: RaceSel::default(),
+            race_cfg: RaceCfg { mode: RaceLineMode::Current, ..RaceCfg::default() },
+            power: PowerCapture::new(),
+            power_car: None,
+            sample_curve: None,
+            use_bar: true,
+        }
+    }
+
+    /// Record the packet in the power curve (a theme that asked for `powerCurves`; not in test
+    /// mode, which has a fixed sample curve). A new car starts a new curve, as in the app.
+    fn observe(&mut self, snap: &HudSnapshot, kinds: &[DataKind]) {
+        if !kinds.contains(&DataKind::PowerCurves) || testmode::active().is_some() {
+            return;
+        }
+        let car = snap.car.as_ref().map(|c| c.ordinal);
+        if car != self.power_car {
+            self.power.on_car_changed();
+            self.power_car = car;
+        }
+        self.power.update(&snap.pkt, POWER_STEP_RPM as f32);
+    }
+
+    /// The power curve state for a poll.
+    fn power_state(&mut self) -> PowerState {
+        if testmode::active().is_some() {
+            let curve = self.sample_curve.get_or_insert_with(crate::htmltheme::fake::power_curve).clone();
+            return PowerState { ordinal: Some(crate::htmltheme::fake::car_ordinal()), curve, forced_induction: true, sample: true };
+        }
+        PowerState { ordinal: self.power_car, curve: self.power.snapshot(), forced_induction: self.power.fi_detected(), sample: false }
+    }
+
+    /// `data.race` for a theme that asked for `raceLines`: the selector (the one the maps use, on
+    /// the map's race lines) follows the car. No map yet: no route, not certain.
+    fn race_guess(&mut self, snap: &HudSnapshot, map: &MapState) -> RaceGuess {
+        let Some(layers) = map.layers() else { return RaceGuess { route: None, certain: false } };
+        let p = &snap.pkt;
+        self.race.update(&layers.races, &self.race_cfg, (p.position_x, p.position_z), p.yaw, p.race_position != 0);
+        RaceGuess::of(&self.race, &layers.races)
+    }
+
     /// The `data` payload for one packet: the listener's snapshot, the route (`nav::view()`) and
     /// the co-op players, read here on the overlay thread because the UI loop stops while the game
     /// covers the window. Empty when it cannot be serialised (nothing is sent then).
-    fn json(&mut self, snap: &HudSnapshot, now: f64) -> String {
+    fn json(&mut self, snap: &HudSnapshot, now: f64, race: Option<RaceGuess>) -> String {
         let (nav, coop) = match crate::htmltheme::testmode::active() {
             // Test mode: the script's route and teammates for the packet's own script time.
             Some(s) => {
@@ -70,8 +131,9 @@ impl Feed {
             ),
         };
         let u = snap.user;
+        self.use_bar = u.use_bar;
         let settings = UserSettings { use_mph: snap.use_mph, use_fahrenheit: u.use_fahrenheit, use_bar: u.use_bar, language: u.language };
-        let json = serde_json::to_string(&ThemeFrame::build(&ThemeInputs { snapshot: snap, nav: &nav, coop: &coop, settings, now })).unwrap_or_default();
+        let json = serde_json::to_string(&ThemeFrame::build(&ThemeInputs { snapshot: snap, nav: &nav, coop: &coop, settings, race, now })).unwrap_or_default();
         self.last = Some((nav, coop));
         json
     }
@@ -234,6 +296,12 @@ struct GlParts {
 pub struct WebHub {
     sup: Supervisor,
     feed: Feed,
+    /// What was sent of the data on request (I18), and the helper whose page loaded last (a page
+    /// that has not loaded yet cannot take it): [`Statics::reset`] on every load.
+    statics: Statics,
+    static_ready: Option<u64>,
+    /// Counts the files of the dev knob `FORZA_THEME_STATIC_DUMP`.
+    dumped: u32,
     gl: Option<GlParts>,
     /// The helper whose frames the bookkeeping below belongs to (its frame counter restarts at 1).
     seen_host: Option<u64>,
@@ -314,7 +382,10 @@ impl WebHub {
     pub fn new(coop: Option<CoopReader>, status: ThemeStatus, tx: EventTx) -> Self {
         Self {
             sup: Supervisor::new(status, tx),
-            feed: Feed { coop, last: None },
+            feed: Feed::new(coop),
+            statics: Statics::default(),
+            static_ready: None,
+            dumped: 0,
             gl: None,
             seen_host: None,
             last_frame: 0,
@@ -380,14 +451,20 @@ impl WebHub {
     /// one, and the page does not answer data with pictures (a static page), so no helper frame
     /// will carry this packet's minimap (see "The minimap for themes" in `docs/features/themes.md`).
     pub fn on_packet(&mut self, snap: &HudSnapshot) -> bool {
+        // Data on request (I18): only for the kinds the running theme asked for.
+        let kinds = self.sup.kinds();
+        self.feed.observe(snap, kinds); // the curve is recorded also while the HUD is hidden
         if !self.up || self.sup.shm().is_none() {
             return false; // hidden (the helper would drop it) or nothing running
         }
-        let json = self.feed.json(snap, hud_clock());
+        let map = crate::htmltheme::statics::map_state(kinds, testmode::active().is_some());
+        let race = kinds.contains(&DataKind::RaceLines).then(|| self.feed.race_guess(snap, &map));
+        let json = self.feed.json(snap, hud_clock(), race);
         if json.is_empty() {
             return false;
         }
         self.sup.send_data(&json);
+        self.send_statics(map);
         self.stats.packets += 1;
         let gen = Some(self.sup.generation());
         if self.data_gen != gen {
@@ -411,6 +488,45 @@ impl WebHub {
         // The page is taken to answer with a picture; if none comes in time, it does not.
         self.pace.check_due.get_or_insert(now + MAP_CHECK);
         false
+    }
+
+    /// Send what the page is due of its data on request: each kind once after the page loaded, and
+    /// again only when its content changed (`Statics`). Nothing before the page's first load, and
+    /// nothing at all for a theme that asked for nothing.
+    fn send_statics(&mut self, map: MapState) {
+        let kinds = self.sup.kinds();
+        let now = Instant::now();
+        if kinds.is_empty() || self.static_ready != Some(self.sup.generation()) || !self.statics.due(kinds, now) {
+            return;
+        }
+        let power = self.feed.power_state();
+        let Some((nav, _)) = &self.feed.last else { return };
+        let src = Sources { map: &map, nav, power: &power, use_bar: self.feed.use_bar, route_sample: testmode::active().is_some() };
+        let t0 = Instant::now();
+        let due = self.statics.poll(kinds, &src, now);
+        let built = t0.elapsed();
+        let log = crate::htmltheme::testmode::page_log() || self.stats.on;
+        // Dev knob: `FORZA_THEME_STATIC_DUMP=<existing folder>` writes every message to
+        // `<folder>/<kind>-<n>.json`, to check the whole text for what must not be in it.
+        let dump = std::env::var_os("FORZA_THEME_STATIC_DUMP").map(std::path::PathBuf::from);
+        for (kind, json) in due {
+            if let Some(dir) = &dump {
+                self.dumped += 1;
+                let _ = std::fs::write(dir.join(format!("{}-{}.json", kind.as_str(), self.dumped)), &json);
+            }
+            let t1 = Instant::now();
+            if self.sup.send_static(kind, &json) && log {
+                // The epoch time lets a page that logs `Date.now()` on arrival measure the delivery.
+                let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                eprintln!(
+                    "theme: sent {} ({} bytes; all due kinds built in {:.1} ms, this one queued in {:.2} ms) at {epoch}",
+                    kind.as_str(),
+                    json.len(),
+                    built.as_secs_f64() * 1000.0,
+                    t1.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 
     /// Holding the picture back (see [`SETTLE`]): no frame of this show / helper may be presented yet.
@@ -450,6 +566,14 @@ impl WebHub {
 
     /// The helper said something. True = a picture newer than the last presented one is waiting.
     pub fn on_event(&mut self, gen: u64, ev: HostEvent) -> bool {
+        // A page loaded (the first time, or again after a reload): it has none of its data on
+        // request, so every kind is due again with the next packet.
+        if let HostEvent::Loaded(status) = ev {
+            if gen == self.sup.generation() && status < 400 {
+                self.statics.reset();
+                self.static_ready = Some(gen);
+            }
+        }
         if ev == HostEvent::Placement {
             return self.sup.on_placement(gen); // the minimap appeared, vanished or changed: draw
         }

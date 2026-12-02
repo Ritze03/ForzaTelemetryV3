@@ -1,0 +1,10 @@
+{
+  "id": "example-data",
+  "name": "Example theme with map and power data",
+  "version": "1.0",
+  "author": "Forza Telemetry V3",
+  "pages": {
+    "overlay": "index.html"
+  },
+  "data": ["roads", "pois", "raceLines", "route", "powerCurves"]
+}

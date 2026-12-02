@@ -11,7 +11,12 @@ use serde_json::json;
 
 /// The theme API version the helper reports in `ready`; `forza.js` carries the same text as
 /// `forza.version` (a test keeps the two equal).
-pub const API_VERSION: &str = "1.2";
+pub const API_VERSION: &str = "1.3";
+
+/// The kinds of on-request data a `static` command may carry (`theme.json` `data`, D11): the same
+/// five names as `forza.js` and the app's manifest (`htmltheme::manifest::DataKind`; a test in the
+/// app keeps the lists equal).
+pub const STATIC_KINDS: [&str; 5] = ["roads", "pois", "raceLines", "route", "powerCurves"];
 
 /// Largest `forza.call` message the helper accepts from a page (the whole JSON text).
 pub const MAX_CALL: usize = 256 * 1024;
@@ -34,6 +39,10 @@ pub enum Cmd {
     /// The app's answer to a page call. `line` is the whole original JSON line (the page's script
     /// parses it), `id` is checked to be present.
     Reply { id: u64, line: String },
+    /// On-request data (I18): `kind` is one of [`STATIC_KINDS`], `json` the raw text of an object.
+    /// Delivered once per command, in order, to every page context (not "latest wins": each kind
+    /// is sent rarely, and the app sends it again only when its content changed).
+    Static { kind: &'static str, json: String },
     /// Mouse, wheel, keyboard and focus from the app's Theme page (I16), already validated.
     Input(Input),
     /// The app wants the page's selected text (answered with a `selection` line).
@@ -87,6 +96,8 @@ struct Raw<'a> {
     rev: Option<u64>,
     #[serde(borrow, default)]
     s: Option<&'a RawValue>,
+    /// The kind of a `static` command.
+    k: Option<&'a str>,
     // the view's device scale, and the input commands (I16)
     scale: Option<f64>,
     x: Option<f64>,
@@ -209,6 +220,13 @@ pub fn parse_line(line: &str) -> Result<Option<Cmd>, String> {
             (Some(rev), Some(s)) if s.get().starts_with('{') => Ok(Some(Cmd::Settings(format!("{{\"rev\":{rev},\"s\":{}}}", s.get())))),
             _ => Err("settings needs a number \"rev\" and an object \"s\"".into()),
         },
+        "static" => {
+            let kind = raw.k.and_then(|k| STATIC_KINDS.iter().copied().find(|s| *s == k)).ok_or_else(|| format!("static needs \"k\": one of {}", STATIC_KINDS.join(", ")))?;
+            match raw.d {
+                Some(d) if d.get().starts_with('{') => Ok(Some(Cmd::Static { kind, json: d.get().to_owned() })),
+                _ => Err("static needs an object \"d\"".into()),
+            }
+        }
         "pause" => Ok(Some(Cmd::Pause)),
         "resume" => Ok(Some(Cmd::Resume)),
         "reload" => Ok(Some(Cmd::Reload)),
@@ -460,6 +478,23 @@ mod tests {
         assert!(parse_line(r#"{"t":"settings","rev":1}"#).is_err(), "no s");
         assert!(parse_line(r#"{"t":"settings","rev":1,"s":[1]}"#).is_err(), "s must be an object");
         assert!(parse_line(r#"{"t":"settings","rev":-1,"s":{}}"#).is_err());
+    }
+
+    #[test]
+    fn static_command() {
+        let c = parse_line(r#"{"t":"static","k":"roads","d":{"source":"game","lines":[]}}"#).unwrap();
+        assert_eq!(c, Some(Cmd::Static { kind: "roads", json: r#"{"source":"game","lines":[]}"#.into() }));
+        for k in STATIC_KINDS {
+            assert!(matches!(parse_line(&format!(r#"{{"t":"static","k":"{k}","d":{{}}}}"#)), Ok(Some(Cmd::Static { .. }))), "{k}");
+        }
+        assert!(parse_line(r#"{"t":"static","k":"weather","d":{}}"#).is_err(), "unknown kind");
+        assert!(parse_line(r#"{"t":"static","k":"Roads","d":{}}"#).is_err(), "case matters");
+        assert!(parse_line(r#"{"t":"static","d":{}}"#).is_err(), "no kind");
+        assert!(parse_line(r#"{"t":"static","k":"roads"}"#).is_err(), "no data");
+        assert!(parse_line(r#"{"t":"static","k":"roads","d":[1]}"#).is_err(), "data must be an object");
+        // A big one: the helper takes what the app sends (the lines are not capped on this side).
+        let big = format!(r#"{{"t":"static","k":"raceLines","d":{{"x":[{}]}}}}"#, "1.5,".repeat(2_000_000) + "1");
+        assert!(matches!(parse_line(&big), Ok(Some(Cmd::Static { kind: "raceLines", .. }))));
     }
 
     fn input_of(line: &str) -> Result<Input, String> {

@@ -1,0 +1,29 @@
+/* The page background stays transparent: the game shows through everywhere except what is drawn. */
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  font-family: sans-serif;
+  color: #ffffff;
+}
+
+.card {
+  position: absolute;
+  left: 40px;
+  width: 420px;
+  background: rgba(16, 18, 24, 0.82);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+#map-card { top: 40px; }
+#power-card { top: 500px; }
+
+canvas { display: block; }
+
+.note {
+  padding: 6px 12px 8px;
+  font-size: 13px;
+  color: #a0a8b8;
+  font-variant-numeric: tabular-nums;
+}

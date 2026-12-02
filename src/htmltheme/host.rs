@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use super::manifest::DataKind;
 use super::settings::{self, Settings};
 use super::testmode::{self, Watcher};
 use super::{Theme, ThemeState, ThemeStatus};
@@ -363,6 +364,12 @@ fn read_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>, max: usize) -> io::Resu
     }
 }
 
+/// The helper command for one kind of data on request: `{"t":"static","k":"roads","d":{...}}`.
+/// `json` is the text of an object made by `statics`.
+fn static_line(kind: DataKind, json: &str) -> String {
+    format!("{{\"t\":\"static\",\"k\":\"{}\",\"d\":{json}}}", kind.as_str())
+}
+
 // ---- the writer side ---------------------------------------------------------------------------
 
 /// Everything bound for the helper's stdin. Commands are queued in order; `data` is a single slot
@@ -522,6 +529,9 @@ pub struct Host {
     scale: f32,
     paused: bool,
     exited: bool,
+    /// The data on request the theme's manifest lists (the overlay page only: a settings page
+    /// shown in the app gets none, D11); nothing else is ever sent to the page.
+    kinds: Vec<DataKind>,
 }
 
 /// Which of a theme's two pages a [`Host`] shows (`pages.overlay` / `pages.settings` of `theme.json`).
@@ -690,6 +700,7 @@ impl Host {
             scale,
             paused: false,
             exited: false,
+            kinds: if page == Page::Overlay { theme.manifest.data.clone() } else { Vec::new() },
         })
     }
 
@@ -730,6 +741,23 @@ impl Host {
                 self.out.cmd(format!("{{\"t\":\"resize\",\"w\":{},\"h\":{},\"scale\":{scale}}}", size[0], size[1]));
             }
         }
+    }
+
+    /// The kinds of data on request this host may be sent ([`Self::send_static`]): the theme's
+    /// manifest `data`, for the overlay page.
+    pub fn kinds(&self) -> &[DataKind] {
+        &self.kinds
+    }
+
+    /// Send one kind of data on request (`statics::Statics::poll` decides when). **Refuses a kind
+    /// the theme did not list**, whoever asks: the manifest read at start is the only authority and
+    /// the page can change nothing about it. Queued in order with the commands; never blocks.
+    pub fn send_static(&self, kind: DataKind, json: &str) -> bool {
+        if !self.kinds.contains(&kind) {
+            return false;
+        }
+        self.out.cmd(static_line(kind, json));
+        true
     }
 
     /// One input command line (`mouse_move`, `key`, ... , see `page::Input::line`), queued in
@@ -1249,7 +1277,9 @@ impl Supervisor {
             }
         };
         match &self.host {
-            Some(h) if self.gave_up.is_none() && self.page == theme.manifest.pages.overlay => {
+            // The kinds of data on request are read from `theme.json` when the helper starts, so a
+            // changed list needs a new helper (like a changed page file).
+            Some(h) if self.gave_up.is_none() && self.page == theme.manifest.pages.overlay && h.kinds() == theme.manifest.data.as_slice() => {
                 eprintln!("theme: files changed, reloading");
                 h.reload();
             }
@@ -1335,6 +1365,16 @@ impl Supervisor {
         if let Some(h) = &self.host {
             h.send_data(json);
         }
+    }
+
+    /// The kinds of data on request the running theme asked for (none without a host).
+    pub fn kinds(&self) -> &[DataKind] {
+        self.host.as_ref().map_or(&[], Host::kinds)
+    }
+
+    /// See [`Host::send_static`].
+    pub fn send_static(&self, kind: DataKind, json: &str) -> bool {
+        self.host.as_ref().is_some_and(|h| h.send_static(kind, json))
     }
 }
 
@@ -1495,6 +1535,28 @@ mod tests {
         // anything else is refused, and a refused set does not touch what is placed
         let r = call(&sh, "minimap.get", serde_json::json!({}), &tx);
         assert_eq!((r["ok"].clone(), r["error"].clone()), (serde_json::json!(false), serde_json::json!("unknown call")));
+    }
+
+    /// Data on request only ever goes app -> page (`Host::send_static`, from the manifest's list):
+    /// no call, however it is spelled, returns any of it.
+    #[test]
+    fn no_call_returns_data_on_request() {
+        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let sh = shared();
+        for kind in super::super::manifest::DataKind::ALL.map(|k| k.as_str()) {
+            for name in [kind.to_string(), format!("static:{kind}"), format!("static.{kind}"), format!("data.{kind}"), format!("{kind}.get"), format!("forza.{kind}"), kind.to_uppercase()] {
+                let r = call(&sh, &name, serde_json::json!({}), &tx);
+                assert_eq!((r["ok"].clone(), r["error"].clone()), (serde_json::json!(false), serde_json::json!("unknown call")), "{name}");
+                assert!(r.get("result").is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_static_command_line_is_what_the_helper_parses() {
+        let line = static_line(DataKind::RaceLines, r#"{"source":"sample","items":[]}"#);
+        assert_eq!(line, r#"{"t":"static","k":"raceLines","d":{"source":"sample","items":[]}}"#);
+        assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
     }
 
     #[test]

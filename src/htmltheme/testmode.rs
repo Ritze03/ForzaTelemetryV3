@@ -81,7 +81,7 @@ pub fn cleanup() {
 }
 
 /// Resolve the theme argument: `None` = `example`; a path = that folder, validated; an id = the
-/// installed theme (or, for the embedded `example` and `example-minimap`, the copy in the app when it is not installed).
+/// installed theme (or, for the embedded `example`, `example-minimap` and `example-data`, the copy in the app when it is not installed).
 /// *Why the embedded example is unpacked to a throwaway folder and not installed:* the test mode
 /// promises to leave the data folder alone, and "run a theme" must work on a machine where
 /// nothing was ever installed.
@@ -132,6 +132,19 @@ static PAGE_LOG: AtomicBool = AtomicBool::new(false);
 /// in the test mode and for `--screenshot`, where the person running it is the theme's author.
 pub fn set_page_log(on: bool) {
     PAGE_LOG.store(on, Ordering::Relaxed);
+}
+
+static REAL_MAP: AtomicBool = AtomicBool::new(false);
+
+/// `--real-map`: themes that ask for roads, POIs or race lines get the user's real game data in
+/// test mode and for `--screenshot`, not the built-in sample (the sample is the default because
+/// it is the same on every machine: the screenshot hash and the docs depend on it, D19).
+pub fn set_real_map(on: bool) {
+    REAL_MAP.store(on, Ordering::Relaxed);
+}
+
+pub fn real_map() -> bool {
+    REAL_MAP.load(Ordering::Relaxed)
 }
 
 pub fn page_log() -> bool {

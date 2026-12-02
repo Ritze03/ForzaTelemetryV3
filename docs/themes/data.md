@@ -38,6 +38,7 @@ this page behaves the same with fake data and with the game.
 | `language` | text | The user's language in the app: `"en"` or `"de"`. More may follow, so have a fallback. |
 | `hud` | object | State that the app's built-in HUD works out: race or drift, events, notifications. |
 | `nav` | object | Navigation status. |
+| `race` | object \| null | The app's guess which race the car is in. `null` unless the theme asked for `raceLines`. See [`race`](#race-which-race-the-car-is-in). |
 | `coop` | object | Co-op teammates. |
 | `session` | object | What the app has measured this session: maxima, G-force, 0 to 100 km/h time. See [`session`](#session-what-the-app-has-measured). |
 | `car` | object | Which car it is, with its name. See [`car`](#car-which-car-it-is). |
@@ -257,7 +258,8 @@ already in the user's language.
 ## `nav`: navigation status
 
 Whether the user is being guided to a destination, and how far it is. The shape of the route
-(the line itself) is not part of this object.
+(the line itself) is not part of this object: ask for `route` ([Data on request](#data-on-request))
+and use `nav.routeRev` and `nav.progress` to see where on it the car is.
 
 | Path | Type | Unit | Meaning |
 |---|---|---|---|
@@ -268,6 +270,24 @@ Whether the user is being guided to a destination, and how far it is. The shape 
 | `nav.totalMeters` | number \| null | m | Length of the whole route. `null` when there is no route. |
 | `nav.etaSeconds` | number \| null | s | Estimated time left, at assumed road speeds (a rough figure). `null` when there is no route. |
 | `nav.sharedBy` | text \| null | | The name of the teammate who set the destination, if it came from the co-op room; `null` for the user's own destination. |
+| `nav.routeRev` | integer \| null | | The number of the route this object's `nav.progress` belongs to: `route.rev` of the `route` data. `null` when there is no route. Use it to know that the `route` you hold is the right one. |
+| `nav.progress` | object \| null | | Where the car is on the route. `null` when there is no route. |
+| `nav.progress.segment` | integer | | The car is on the piece from `route.points` point `segment` to the next one (counting points, not numbers: point `n` is entries `2n` and `2n + 1`). |
+| `nav.progress.t` | number | | How far along that piece, 0 (at its start) to 1 (at its end). |
+
+## `race`: which race the car is in
+
+The app's guess which of the races on the map the car is driving in. The telemetry carries no
+race id, so the app works it out from where the car is and how it moves (the same guess the maps
+use to show "the current race"). **It is `null` unless the theme asked for `raceLines`** (see
+[Data on request](#data-on-request)): the guess needs the race lines, which a theme that does not
+want them must not make the app load.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `race` | object \| null | | The group. `null` unless the manifest lists `raceLines`. |
+| `race.route` | integer \| null | | The `id` of the race line in `raceLines.items[]` that fits. `null` outside a race, while no race line fits, or while the race lines are not there yet. |
+| `race.certain` | bool | | `true` once the app is sure of the pick; `false` while it is a guess between races that start the same way, and when `race.route` is `null`. |
 
 ## `coop`: teammates
 
@@ -366,6 +386,151 @@ read on every packet. The name follows the user's language (`language`).
 | `car.make` | text \| null | | The maker alone. `null` if unknown. |
 | `car.model` | text \| null | | The model alone. `null` if unknown. |
 
+## Data on request
+
+Some data is big or rarely changes: the roads, the points of interest, the race lines, the shape
+of the navigation route, the power curve of the car. It is **not** in the per-packet object.
+A theme asks for it by name in `theme.json`:
+
+```json
+{ "data": ["roads", "pois", "raceLines", "route", "powerCurves"] }
+```
+
+Only the names listed are sent. A theme without `data` gets none of it, and a name that is not
+one of the five makes the theme invalid (the app shows the reason on the Theme page).
+
+- **When.** Each requested kind is sent **once**, when the page has loaded, and again **only when
+  its content changed**. After the page reloads (the theme's files changed in test mode, the
+  helper restarted) every kind is sent again once. It is never sent per frame, so keep the value
+  and draw from it; do not expect it with every packet.
+- **Where.** Read the latest value from `forza.roads`, `forza.pois`, `forza.raceLines`,
+  `forza.route` and `forza.powerCurves`. Each is `null` until the kind arrived, and **stays `null`
+  for a kind the manifest did not list**. `forza.onRequested(kind, callback)` calls you for every
+  delivery (not for the current value) and returns a function that stops it. Each value is
+  replaced as a whole; the page may not change it.
+- **Order.** The kinds can arrive in any order, in particular after a delivery of
+  `forza.data` that is already there. Draw what you have and draw again when more arrives.
+- **Coordinates.** `x` and `z` are the game's world coordinates in metres, the same as
+  `packet.positionX` and `packet.positionZ`; `y` is the height in metres, the same as
+  `packet.positionY`. A list of points is **flat**: `[x0, z0, x1, z1, ...]`, with one entry in a
+  parallel `heights` list per point (`null` where the height is not known). Positions have one
+  decimal (10 cm).
+- **`source`.** Says where the data comes from: `"game"` (the user's own game files and driving),
+  `"sample"` (a small built-in sample, see below) or, for `roads`, `pois` and `raceLines`, `"none"`
+  (the app has no game files: the lists are empty).
+- **Test mode and screenshots** always give the **sample** (`"source": "sample"`): a small
+  made-up map around the fake car with a few roads of every type, nine points of interest, one race
+  line (the fake track) and the fake car's power curve; the route is the test mode's fake route.
+  It is the same on every machine, so a screenshot of a theme is the same everywhere. Start with
+  `--real-map` to get the user's real game data in those modes.
+- **Never in it:** file paths, user or computer names, join and room codes, addresses, and the map
+  picture, terrain and icon data. The only free text is a point of interest's `name` (letters,
+  digits, `_`, `-` and spaces) and a teammate's name.
+
+### `roads`: the roads of the map
+
+The roads the way the app's own maps draw them, **bottom to top**: draw them in the order given and
+you get the same stacking as the app's maps (a tunnel under a road, a highway over it). Turnarounds
+(short links that only the game's computer-driven cars use to turn back) are left out, as on the app's maps.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `roads` | object | | The kind. |
+| `roads.source` | text | | `"game"`, `"sample"` or `"none"`. |
+| `roads.lines` | list | | One entry per piece of road. About 1 500 lines with 40 000 points on the real map (about 0.9 MB of text). |
+| `roads.lines[].type` | text | | `"road"`, `"offroad"`, `"other"`, `"trail"`, `"crosscountry"`, `"tunnel"`, `"highway"`, `"jump"` or `"unset"` (an edge the road types do not name). A `"jump"` is a one-way line from take-off to landing and always has two points. |
+| `roads.lines[].points` | list of numbers | m | The line as `[x0, z0, x1, z1, ...]`. |
+| `roads.lines[].heights` | list | m | The height of each point: one entry per point, `null` where unknown. |
+
+### `pois`: points of interest
+
+The markers the app's maps show (barn finds, car meets, fast travel, houses, speed traps, race
+starts, and so on), without their icons. A theme that wants an icon draws its own.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `pois` | object | | The kind. |
+| `pois.source` | text | | `"game"`, `"sample"` or `"none"`. |
+| `pois.items` | list | | One entry per point of interest. About 5 600 on the real map (0.6 MB of text). |
+| `pois.items[].category` | text | | The kind of point, the game's own id: `"barn_find"`, `"car_meet"`, `"fast_travel"`, `"speed_zone"`, `"race_pin"` and so on (about 40; ignore the ones you do not know). |
+| `pois.items[].name` | text | | The game's short name for it, cleaned to letters, digits, `_`, `-` and spaces. Not meant to be shown. |
+| `pois.items[].number` | integer \| null | | The game's number for it: for a race pin the race's `id` in `raceLines.items[]`, for a speed trap or zone its number on the map. `null` if it has none. |
+| `pois.items[].x` | number | m | World x. |
+| `pois.items[].y` | number \| null | m | Height. `null` if unknown. |
+| `pois.items[].z` | number | m | World z. |
+| `pois.items[].gate` | list \| null | m | For speed traps and zones the line to cross, `[leftX, leftZ, rightX, rightZ]`. `null` for every other point. |
+
+### `raceLines`: the racing lines
+
+The line of each race on the map, as the app draws it.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `raceLines` | object | | The kind. |
+| `raceLines.source` | text | | `"game"`, `"sample"` or `"none"`. |
+| `raceLines.items` | list | | One entry per race (176 on the real map, 182 000 points in all). Large: about 3.7 MB of text, so keep it and do not rebuild it every frame. |
+| `raceLines.items[].id` | integer | | The game's route number; `race.route` and a race pin's `pois.items[].number` use the same numbers. |
+| `raceLines.items[].circuit` | bool | | The race is laps of a circuit, not a point-to-point run. |
+| `raceLines.items[].closed` | bool | | The line ends where it starts. |
+| `raceLines.items[].class` | text \| null | | The kind of race when known: `"asphaltP2p"`, `"asphaltCircuit"`, `"crosscountryP2p"`, `"crosscountryCircuit"`, `"mixedsurfaceP2p"`, `"mixedsurfaceCircuit"`, `"dragracing"`, `"streetracing"`, `"touge"` or `"midnightBattle"`. `null` otherwise. |
+| `raceLines.items[].lengthMeters` | number | m | Length of one lap or run. |
+| `raceLines.items[].start` | object | m | Where the race starts: `x`, `y`, `z`. |
+| `raceLines.items[].start.x` | number | m | World x. |
+| `raceLines.items[].start.y` | number \| null | m | Height. |
+| `raceLines.items[].start.z` | number | m | World z. |
+| `raceLines.items[].finish` | object | m | Where it ends: `x`, `y`, `z` (the same as `start` for a circuit). |
+| `raceLines.items[].finish.x` | number | m | World x. |
+| `raceLines.items[].finish.y` | number \| null | m | Height. |
+| `raceLines.items[].finish.z` | number | m | World z. |
+| `raceLines.items[].points` | list of numbers | m | The centre line about every 5 m, `[x0, z0, x1, z1, ...]`. |
+| `raceLines.items[].heights` | list | m | The height of each point, `null` where unknown. |
+
+### `route`: the navigation route
+
+The route the app's navigation follows, as a line. It is sent again when the route is worked out
+again (the user moved the destination, took another road, a teammate set one). While the car
+drives along it nothing is sent: `nav.progress` in every `forza.data` says how far the car is, and
+`nav.routeRev` says which route that is.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `route` | object | | The kind. |
+| `route.source` | text | | `"game"`, or `"sample"` in test mode and screenshots. |
+| `route.rev` | integer | | The route's number; it grows with every new route. `0` while there is none. The same number as `nav.routeRev`. |
+| `route.destination` | object \| null | | Where the route goes. `null` when no destination is set. |
+| `route.destination.x` | number | m | World x. |
+| `route.destination.z` | number | m | World z. |
+| `route.destination.source` | text | | `"local"` (the user set it) or `"shared"` (a teammate in the co-op room did). |
+| `route.destination.sharedBy` | text \| null | | The teammate's name for `"shared"`, else `null`. |
+| `route.totalMeters` | number \| null | m | Length of the whole route. `null` while there is no route line (the destination can be set while the route is still being worked out, or while racing). |
+| `route.points` | list of numbers \| null | m | The route as `[x0, z0, x1, z1, ...]`, from the start of the route to the destination. `null` without a route line. |
+| `route.heights` | list \| null | m | The height of each point, `null` where unknown. |
+| `route.types` | list of text \| null | | The road type of each piece: `types[i]` is the piece from point `i` to point `i + 1`, so it is one shorter than `heights`. The names are those of `roads.lines[].type`. |
+
+### `powerCurves`: the power curve of the current car
+
+What the app measured of the **current car** during full-throttle runs: the highest value it saw
+in each 100 rpm step. It grows while the user drives and starts again for another car. It is not
+saved: after the app restarts the curve is empty until the user drives. All lists are as long as
+`rpm`.
+
+| Path | Type | Unit | Meaning |
+|---|---|---|---|
+| `powerCurves` | object | | The kind. |
+| `powerCurves.source` | text | | `"game"` (measured while driving), or `"sample"` in test mode and screenshots. |
+| `powerCurves.carOrdinal` | integer \| null | | The game's id of the car (`car.ordinal`). `null` before the first packet. |
+| `powerCurves.stepRpm` | integer | rpm | The width of one step. Currently `100`. |
+| `powerCurves.forcedInduction` | bool | | The car has a turbo or supercharger (`boost` is not `null`). |
+| `powerCurves.boostUnit` | text | | `"bar"` or `"PSI"`, the user's choice (the same as `units.boost`). |
+| `powerCurves.rpm` | list of numbers | rpm | The start of each step, rising. |
+| `powerCurves.power` | list of numbers | PS | The highest power seen in each step. |
+| `powerCurves.powerKw` | list of numbers | kW | The same power in kilowatts. |
+| `powerCurves.torque` | list of numbers | Nm | The highest torque seen in each step. |
+| `powerCurves.boost` | list of numbers \| null | bar or PSI | The highest boost seen in each step, in `boostUnit`. `null` for a car without forced induction. |
+
+Sizes (the sample, and the real map of the game): see the "On-request data" section of
+`docs/features/themes.md`.
+
 ## Example object
 
 A car in the second lap of a race, in third place, with one notification showing and one
@@ -452,8 +617,11 @@ times. The user chose km/h, °C and bar.
     "remainingMeters": null,
     "totalMeters": null,
     "etaSeconds": null,
-    "sharedBy": null
+    "sharedBy": null,
+    "routeRev": null,
+    "progress": null
   },
+  "race": null,
   "coop": {
     "inSession": true,
     "players": [
@@ -518,6 +686,15 @@ In a drift event `hud.mode` is `"drift"`, the three `extras` lap times are `null
   while it runs, and the app's window stops updating then. The numbers are therefore measured
   where the overlay runs, for every packet, with the same rules as the app's Dashboard, so the
   two never disagree and a theme needs no record of its own.
+- **Big and rare data is asked for, not sent to everyone.** The race lines alone are about
+  3.7 MB of text. Sending that to every theme, every time, would cost the overlay's frame rate
+  for nothing, and most themes do not draw a map. A theme names what it needs in `data`, gets it
+  once, and keeps it. It is also why nothing is sent per frame: a road does not move.
+- **Sample data in test mode.** A theme author must see the same picture on every machine, and
+  must not need the game installed, so test mode and screenshots give a small built-in map with
+  `"source": "sample"`. `--real-map` swaps in the user's own data for checking a theme against it.
+- **The power curve is the current car's only.** The app measures it from the user's own driving
+  and does not keep it, so there is nothing for other cars to send.
 - **No secrets in the object.** Co-op join and room codes, addresses and player ids, file
   paths, and large game data (the map picture, terrain) are never sent, because a theme is
   someone else's code running on the user's machine.

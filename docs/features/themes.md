@@ -188,7 +188,7 @@ Exit codes: 0 done, 1 the job failed (theme, runtime, picture, file), 2 wrong co
 an installed id or a folder path (an argument with a `/`, `\`, or `.` / `..` is a path). *Why a
 separator and not "a folder of that name exists":* `--test-overlay example` must not change meaning
 because the current directory has a folder called `example`. Default theme: the embedded example;
-both embedded themes, `example` and `example-minimap` (`htmltheme::embedded_files`), run by id on a
+the three embedded themes, `example`, `example-minimap` and `example-data` (`htmltheme::embedded_files`), run by id on a
 fresh data dir without being installed, unpacked to `<app data>/web-profile/<pid>-example` for the run (swept with the stale profile folders
 if the run is killed). The parser (`htmltheme/cli.rs`, hand-written, no dependency) accepts
 `--opt=value`; `--help` anywhere wins; every refusal is a one-line message and exit 2. An empty
@@ -336,11 +336,12 @@ builder at 60 packets/s.
 1, `FORZA_WEB_FLAGS` without `disable-gpu`, `SIGINT` (a background shell job ignores it, so the
 harness could not send one).
 
-**The shipped themes.** The binary embeds two themes (`include_bytes!` in `htmltheme/mod.rs`):
-`example` (`assets/themes/example/`) and `example-minimap` (`assets/themes/example-minimap/`, which
-places the app's minimap). On the Theme page's first visit with no theme installed, `install_example()`
-installs both; an existing install is not touched by a visit. A test checks that the repo folder of
-`example-minimap` is exactly what is embedded and installs, and that no embedded file has `http(s)://` in it.
+**The shipped themes.** The binary embeds three themes (`include_bytes!` in `htmltheme/mod.rs`):
+`example` (`assets/themes/example/`), `example-minimap` (`assets/themes/example-minimap/`, which
+places the app's minimap) and `example-data` (`assets/themes/example-data/`, I18: it asks for all
+five kinds of data on request and draws a map and a power curve with them). On the Theme page's first
+visit with no theme installed, `install_example()` installs all three; an existing install is not touched by a visit. A test checks that the repo folder of
+each of the three is exactly what is embedded and installs, and that no embedded file has `http(s)://` in it.
 
 ## What was built
 
@@ -1789,6 +1790,165 @@ about 500/s accepted: 2.4 writes/s, the event loop's slowest turn 39 microsecond
 (`1 MiB`, 100 000 keys, depth 33 and 200, `__proto__` three ways, path-like names, another theme's id
 in the payload) is refused or harmless line by line, see the report of the step.
 
+## On-request data (I18, D3, D4, D11, D12, D19)
+
+Roads, points of interest, race lines, the route's shape and the power curve of the current car,
+sent **once** to a theme whose `theme.json` lists the kind in `data`, and again only when its
+content changed. Reference for theme authors: `docs/themes/data.md` ("Data on request"),
+`docs/themes/api.md` ("Data on request"), `docs/themes/manifest.md` (`data`). Code:
+`src/htmltheme/statics.rs` (builders and bookkeeping), `src/overlay/web.rs` (`Feed`, `WebHub::send_statics`),
+`src/htmltheme/host.rs` (`Host::send_static`), `crates/forza-web` (`Cmd::Static`), `assets/theme-api/forza.js`.
+
+### What a theme gets
+
+* **Manifest:** `data` is a list of the names `roads`, `pois`, `raceLines`, `route`, `powerCurves`
+  (`manifest::DataKind`, spelled like the page's `forza.<kind>` members; the old snake_case
+  spellings of the spike are refused). An unknown name is a strict error at install and at every
+  load. No `data` = none of it, and the app does not even load the map for that theme.
+* **API 1.3:** `forza.roads | pois | raceLines | route | powerCurves` (the latest delivery, `null`
+  before it arrived and for ever for a kind not listed) and `forza.onRequested(kind, cb)`.
+* **`data.race`** (a new group of the per-packet object, `null` unless `raceLines` is listed) and
+  **`data.nav.routeRev` / `data.nav.progress`** (always): they tie each frame to the route and to
+  the race line the page holds. *Why in `forza.data`:* the pick of the current race is per-map state
+  (`RaceSel`), not data a page could work out from the race lines, and the route's progress changes
+  every frame while its shape does not.
+* **Content, field by field:** every field has a row in `docs/themes/data.md`; a test per kind
+  (`statics::tests::every_field_of_every_kind_is_documented`) fails when a field has no row and when
+  the doc names one that no kind has (the shared helpers are in `htmltheme/doc_check.rs`, also used by
+  the per-packet frame's tests). Nothing is a blanket `Serialize` of an internal struct: each kind is
+  written by hand from the internal type, so a field added to an internal struct reaches no theme
+  until someone writes it down.
+
+### The numbers, and the wire format
+
+Points are **flat arrays** `[x0, z0, x1, z1, ...]` with a parallel `heights` list, rounded to
+0.1 m (power curves: their own precision). *Why:* a third of the text of `[[x, z], ...]`, faster
+to build and to parse, and 10 cm is below what any drawing shows. The writer is integer arithmetic
+(`statics::num`): the first version printed floats and took 2.5 times as long.
+
+Real map (the user's game install, `--real-map`; release build; counts from the page, sizes of the
+JSON text):
+
+| kind | count | size | built (all three together) |
+|---|---|---|---|
+| `roads` | 1 506 lines, 39 805 points | 857 KB | |
+| `pois` | 5 575 items, 38 categories | 644 KB | |
+| `raceLines` | 176 lines, 182 118 points | 3.68 MB | |
+| `route` | at most a few hundred points | under 10 KB | negligible |
+| `powerCurves` | 72 steps (1000 to 8100 rpm) | 2 KB | negligible |
+
+The three map kinds are built together on the overlay thread: **22 ms** once (**52 to 64 ms**
+before the integer writer; the debug build needs 150 ms). One data frame is skipped in that
+moment (the stats window shows `skipped 1`, `299 frames presented`, `paint->swap` max 10 ms to 60 ms);
+the window after it and every later one is 60.0 frames/s, the same as with the sample, and
+`paint->swap` is unchanged (median 0.63 ms). *Why not a worker thread:* one stall of about a frame
+and a half at load, never again, does not pay for a thread and a hand-over; if a kind grows, build
+the biggest one on its own thread first (`raceLines`).
+
+Delivery (the app queues the line, the writer thread writes it to the helper's stdin, the helper
+sends a CEF process message to the renderer, `forza.js` parses it and calls the page's callbacks;
+the probe page logs `Date.now()` at the callback, the app logs the epoch time at the queue):
+`roads` 12 ms, `pois` 20 ms, `raceLines` 45 ms (3.7 MB), the small kinds 0 to 1 ms. Queueing on
+the overlay thread costs 0.2 to 1 ms per kind. **There is no line limit to raise:** the helper
+reads stdin with `lines()` and `Cmd::Static` keeps the text raw; the `forza.call` limit of
+256 KiB is page to app and does not apply. **No chunking and no simplification:** the numbers
+above are what a theme gets; a theme that draws 3.7 MB of race lines every frame is the theme's
+problem (the example draws the roads once into a canvas and shifts it).
+
+Memory (PSS, release, headless): the app +10 MB with the real map held (about 220 MB against 212 MB);
+the helper tree +15 to +35 MB for a plain page that holds all five real kinds (288 to 312 MB against
+269 to 276 MB for one that holds none), and about 375 MB for the drawing example with the real map
+(303 to 348 MB with the sample: its canvases and the page's own JSON objects).
+
+### When it is sent (rev logic)
+
+`statics::Statics` remembers **what each kind was sent for**; `WebHub::send_statics` polls it from
+`on_packet` (at most every 250 ms, and only when a theme asked for something).
+
+* **Once:** the first poll after the page's `loaded` sends every kind that is ready
+  (`WebHub::on_event` calls `Statics::reset` on a `Loaded` below 400 of the current generation).
+  The map kinds wait while the first read of the game files runs (`MapState::Loading`); they are
+  not sent as an empty list that a second later is replaced.
+* **Again only on change:** `roads`, `pois`, `raceLines` follow the map store's `rev` (it moves
+  when the season changes or the road types are saved) and the source (`game` / `sample` /
+  `none`); `route` follows the line's number and the destination (position, source, setter's name),
+  not the car's progress; `powerCurves` follows the car, the boost unit and the numbers, at most
+  every 2 s while a curve grows (a pull adds a point per 100 rpm; a theme needs the curve, not each
+  step) and at once for another car.
+* **After a reload:** the page has nothing, so everything is sent again, once. *Why app-side and
+  not a cache in the renderer:* the app knows which kinds the theme asked for and which are
+  current; a renderer cache would need the same rules a second time and could redeliver after a
+  change. A line in flight at the moment of a reload can arrive twice; the content is the same.
+* **Never per frame.** Observed over 130 s in the test mode (fake route: free roam changes it
+  every few seconds): `roads`, `pois`, `raceLines`, `powerCurves` once each at load and `route` on each of its
+  changes (7 times in the first 70 s: the fake route runs through its states routing, followed,
+  cleared, shared, ...); a reload at 70 s (a file edit) sent the five kinds once again, then only
+  route changes.
+* **Not sent while the HUD is hidden** (`on_packet` returns early); the first packet after the
+  show sends what is due. The power curve is **recorded** also while hidden.
+* **A kind the manifest did not list is refused at the source:** `Host::send_static` checks the
+  list the helper was started with (the `theme.json` read at start; in the test mode the file is
+  read again on every change and a changed `data` starts the helper again). No `forza.call` name
+  returns data on request (`host::tests::no_call_returns_data_on_request`; the probe theme that
+  tries 40 spellings gets `unknown call` for each and `forza.roads` stays `null` and cannot be
+  redefined).
+
+### Where each kind comes from
+
+* **Roads, POIs, race lines:** the shared map layers (`maprender::layers()`, the store the maps
+  use), **as the app's own maps draw them**. Roads: the chains per type in `ROAD_DRAW_ORDER`
+  (bottom to top), then the jump lines; turnarounds are never drawn (D52) and so never sent.
+  *Why the drawn set and not the raw nav graph:* a theme draws what the user sees on the app's maps,
+  and the nav graph carries internal ids and links a theme cannot use. POIs: every category the
+  app knows, without icons (D11: no raw atlas data). `name` is cleaned to `[A-Za-z0-9_ -]` (64
+  characters) so no name can carry a path or an address. Race lines carry the class of the race.
+* **Route:** `nav::view()` (the same state the data frame uses, read on the overlay thread because the
+  UI loop stops while the game covers the window). The destination has a position, its source and
+  the setter's name; never a room or join code, never an address.
+* **Power curve:** the **current car only.** The app does not keep curves per car or on disk: the
+  Power Curve tab records them live on the UI thread (`PowerCapture`), and that thread stops while
+  the game covers the window. So the overlay thread feeds a private `PowerCapture` (same rules,
+  100 rpm steps, a new car starts a new curve) from every packet. *Why not per car:* there is nothing
+  stored to send, and a theme shows the car being driven.
+* **`data.race`:** a private `RaceSel` on the map's race lines (the guess the maps use), fed per
+  packet, only for a theme that asked for `raceLines`; `certain` is "the selector has one route and
+  no left-out stretch".
+
+### Test mode and screenshots
+
+The sample is the default in both: `fake::sample_map()` (about a dozen roads of every type around
+the fake track, nine POIs, one race line that is the fake track, built with the real layer types),
+`fake::power_curve()` (the fake car's curve, the same formulas as `driving_packet`), the fake
+route. Each says `"source": "sample"`. `--real-map` (`testmode::set_real_map`) gives
+`roads`/`pois`/`raceLines` from the game files (`statics::map_state`). *Why the sample by default:*
+the same picture on every machine (D19) and no game needed; the default example screenshot
+(`691ccb71…`) does not change because the example asks for nothing. The minimap placed by a theme
+in the test mode draws the real map when there is an install; that is the app's map and not data
+on request, so the two can differ; the docs say so. `--screenshot` sends the kinds before the data
+frame (`screenshot::frame_and_statics`), with the script's nav and the race guess for the time of
+the picture (`fake::race_guess_at`).
+
+### The example theme and the probes
+
+`assets/themes/example-data/` (id `example-data`, embedded like the other two) lists all five kinds
+and draws a map (roads from a canvas drawn once and shifted, race lines, the route from
+`nav.progress` on, POIs, the car) and the power curve with the engine's rpm. `FORZA_THEME_STATIC_DUMP=<folder>`
+writes every message the app sends to `<folder>/<kind>-<n>.json` (a dev knob, for checking the whole
+text); the log line `theme: sent <kind> (...) at <epoch ms>` appears in the test mode and with
+`FORZA_OVERLAY_THEME_STATS=1`.
+
+### Proof (I18, headless sway, own data folder, no packets from the game)
+
+* Unit tests: `statics::tests` (builders from fixtures, doc completeness per kind, the never list
+  with planted markers, once / on change / reload / 2 s power limit, nothing asked = nothing),
+  `ctl::tests::static_command`, `host::tests::no_call_returns_data_on_request`, manifest kinds known
+  and unknown.
+* 130 s in the test mode: a theme with no `data` got no delivery (7 400 frames counted); one with
+  `["route"]` got only `route`; one with all five got each once at load, `route` on its changes, and
+  once more after an edit of its script.
+* The payloads of the real map (`FORZA_THEME_STATIC_DUMP`) contain no home path, user name,
+  host name, `steam`, drive letter, `://` or `.json`.
+
 ## Helper protocol (I4)
 
 Status 2026-12-01. The helper (`crates/forza-web`) has a second mode, **theme mode**, in which it
@@ -1860,6 +2020,7 @@ those two plain words are accepted in both modes.
 | `{"t":"resize","w":W,"h":H,"scale":F}` | Resize the view to W x H CSS px (1..=7680 x 1..=4320 for the picture, else an `error` of kind `command`). `scale` (I16, optional, 0.5 to 4, default 1) is the device scale: the picture is ceil(W*F) x ceil(H*F) px. The plain line `size W H` still works. |
 | `mouse_move`, `mouse_button`, `mouse_leave`, `wheel`, `key`, `char`, `focus`, `copy` | Input for a settings page shown in the app (I16), see "The settings page in the Theme page (I16)". |
 | `{"t":"settings","rev":N,"s":{...}}` | The theme's settings (I15): `rev` a number, `s` an object, both required. The helper keeps the newest text, delivers it to every page of the browser (`forza.settings`) and again after every page load, and uses it for a page created later. Sent first, before any other command, and again after every change; the app skips steps (newest wins), so a rev may jump. |
+| `{"t":"static","k":"<kind>","d":{...}}` | On-request data (I18): `k` is one of `roads`, `pois`, `raceLines`, `route`, `powerCurves` (`ctl::STATIC_KINDS`; any other kind, or a `d` that is not an object, is an `error` of kind `command`), `d` the kind's object, kept as raw text. **Not latest-wins:** every line is delivered, in order with the other commands, to every page of the browser as `forza.msg ["static:<kind>", text]`, also while paused (like `settings`); the page keeps the latest value of each kind. There is no line-length limit on this side (the app's biggest, `raceLines` of the real map, is about 1 MB; see "On-request data"). The helper does not keep it: a page that loads again has none until the app sends it again, which it does on every `loaded` (the app, not the helper, knows whether a theme asked). |
 | `{"t":"pause"}` | The overlay is hidden: stop painting, stop delivering data. |
 | `{"t":"resume"}` | The overlay is shown again: paint a fresh frame at once. |
 | `{"t":"reload"}` | Reload the page (the theme's files changed). The newest data is in `forza.data` when the new page starts. |
@@ -1870,7 +2031,7 @@ those two plain words are accepted in both modes.
 
 | Line | When, and fields |
 |---|---|
-| `{"t":"ready","protocol":1,"api":"1.2","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
+| `{"t":"ready","protocol":1,"api":"1.3","sandbox":"namespace"}` | Once, after CEF started and the browser was created, before the page has loaded. `protocol` is the version of this channel, `api` the script API version (`forza.version`). **`sandbox`** (added in I23, additive): `"namespace"`, `"setuid"` or `"off"`, Chromium's sandbox in this helper; with `"off"` a second member **`sandbox_why`** holds the reason in one sentence (see "The sandbox (I23)"). The app may send commands before `ready`: the pipe holds them and they are handled in order. |
 | `{"t":"frame"}` | A new frame is in the shared memory (replaces phase A's raw byte). Coalesced: at most one is queued, so it means "at least one new frame". |
 | `{"t":"loading"}` | A main frame starts loading a document (first load, `reload`, a navigation). Added in I13 (additive): what the previous page asked of the app (the minimap's place) is gone. |
 | `{"t":"loaded","url":"forza-theme://theme/index.html","status":200}` | A page finished loading (also after `reload`). `status` is the status of the main document (404 for a missing page). |
@@ -2154,7 +2315,7 @@ helper's processes; local TCP and UDP listeners standing in for "the outside"):
 | Granted page that tries the local listener every way (`fetch`, WebSocket, beacon, image, stylesheet, favicon link, prefetch, preconnect, iframes made three ways, a form into an iframe, `localhost`, `[::1]`, `192.168.1.1`, workers from a file, a `blob:` and a `data:` URL with `fetch`, WebSocket and `WebTransport`, `WebTransport` and WebSocket from the page, WebRTC) and navigates the top frame six ways | listener: **0 TCP connections, 0 UDP datagrams**; every top-frame navigation refused (`blocked`, `navigation: true`); the page still at its own URL; `RTCPeerConnection`, `RTCDataChannel` and `WebTransport` are `undefined` |
 | The same page, network off | listener: 0 connections, 0 datagrams; the workers' `WebTransport` refused by the CSP |
 
-### The `forza` script API, version 1.2
+### The `forza` script API, version 1.3
 
 `assets/theme-api/forza.js`, embedded in the helper with `include_str!` (rebuild the helper after
 changing it). It is **one function expression** `(function (send) { ... })`.
@@ -2169,7 +2330,7 @@ only `window.forza`: `send` and `deliver` are an argument and a closure variable
 (verified: no `send`, `deliver` or `__forza` on `window`). Other frames (`about:blank`) get no API.
 
 ```
-forza.version          "1.2"
+forza.version          "1.3"
 forza.data             latest data object (the "d" of the app's data line), null before the first
 forza.onData(cb)       cb(data) for each data object that arrives from now on; returns unsubscribe()
 forza.call(name, p)    send {name, payload} to the app; Promise of the app's reply (its result),
@@ -2182,9 +2343,16 @@ forza.settings.values  the theme's saved settings (1.2, see "Theme settings"): a
 forza.settings.set(name, value) | set({...})   Promise of {changed:[names]}
 forza.settings.remove(name | [names]) / reset()   same Promise
 forza.settings.onChange(cb)   cb(values, changedNames) after every change; returns unsubscribe()
+forza.roads | pois | raceLines | route | powerCurves   data on request (1.3, see "On-request data"):
+                       the latest delivery of the kind, null until it arrived (null for ever when the
+                       manifest did not list it)
+forza.onRequested(kind, cb)   cb(value) for each delivery of that kind; returns unsubscribe()
 ```
 
-Version 1.2 (I15) only **added** `forza.settings` (calls `settings.set`, `settings.remove`,
+Version 1.3 (I18) only **added** the data on request: the helper command `static` (below), the
+process message `forza.msg ["static:<kind>", text]` and, in `forza.js`, the five getters and
+`onRequested` (`REQUESTABLE`, `requested`, `applyRequested`; `deliver` routes the `static:` names).
+Version 1.2 (I15) **added** `forza.settings` (calls `settings.set`, `settings.remove`,
 `settings.reset`; the app's push is the `settings` line / `forza.msg ["settings", text]`; the helper's
 only changes are that line and the `extra_info` hand-over, both additive). Version 1.1 (I13)
 **added** `forza.minimap`; it is built on `forza.call` (`minimap.set`,

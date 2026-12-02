@@ -38,6 +38,13 @@ use crate::hud::minimap::CoopInput;
 use crate::listeners::hud::{HudTracker, PauseRule, VisFacts};
 use crate::listeners::notify::{Event, Notifier};
 use crate::listeners::session::SessionTracker;
+use crate::gamedata::icons::RaceClass;
+use crate::gamedata::poi::{Poi, PoiKind};
+use crate::gamedata::racelines::RaceLine;
+use crate::listeners::power_capture::PowerCurveSnapshot;
+use crate::maprender::cfg::RaceCfg;
+use crate::maprender::data::{Chain, MapLayers, PoiLayer, RaceLayer, RoadLayer};
+use crate::maprender::racesel::RaceSel;
 use crate::nav::{Dest, DestSource, NavLine, NavProgress, NavStatus, NavView};
 use crate::overlay::snapshot::{CarInfo, HudSnapshot, Notification};
 use crate::packet::ForzaPacket;
@@ -261,6 +268,7 @@ impl FakeState {
             nav: &self.nav,
             coop: &self.coop,
             settings,
+            race: None,
             now: self.snapshot.built_at,
         }
     }
@@ -893,6 +901,171 @@ fn route_view(kind: u8, frac: f64, base: NavView) -> NavView {
     }
 }
 
+// ---- on-request data: the sample map and the sample power curve ----------------------------
+
+/// The route id of the sample race line (the real ones are the game's route numbers, up to a few
+/// thousand; this one is made up and the same everywhere).
+pub const SAMPLE_RACE_ID: u32 = 9001;
+
+fn rel(dx: f64, dz: f64) -> [f32; 2] {
+    [q(TRACK_CX + dx), q(TRACK_CZ + dz)]
+}
+
+/// A gently rolling height for the sample roads, metres.
+fn sample_y(p: [f32; 2]) -> f32 {
+    20.0 + 4.0 * ((f64::from(p[0]) * 0.011).sin() * (f64::from(p[1]) * 0.007).cos()) as f32
+}
+
+fn chain(pts: Vec<[f32; 2]>) -> Chain {
+    let y = pts.iter().map(|&p| sample_y(p)).collect();
+    Chain::new(pts, y)
+}
+
+/// The sample map of the test mode when no real map is asked for: a few roads of every type around
+/// the fake track, a handful of POIs and one race line (the fake track itself), in world
+/// coordinates next to the fake car (x -8540, z 6738), built with the types of the real data so the
+/// page gets exactly the shape the real data has (`source` says `"sample"`). The fake routes
+/// (`nav_at`) run along two of its roads. Pure and deterministic: the same on every machine.
+pub fn sample_map() -> Arc<MapLayers> {
+    static M: OnceLock<Arc<MapLayers>> = OnceLock::new();
+    M.get_or_init(build_sample_map).clone()
+}
+
+fn track_pts(n: usize) -> Vec<[f32; 2]> {
+    (0..=n)
+        .map(|i| {
+            let (x, z) = curve(std::f64::consts::TAU * (i % n) as f64 / n as f64);
+            [q(x), q(z)]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub fn build_sample_map_for_test() -> Arc<MapLayers> {
+    build_sample_map()
+}
+
+fn build_sample_map() -> Arc<MapLayers> {
+    use crate::gamedata::roadtypes::RoadType as T;
+    let slot = |t: T| t.index() as usize;
+    let mut roads = RoadLayer::default();
+    let ring = track_pts(96);
+    roads.by_type[slot(T::Road)].push(chain(ring.clone()));
+    // A highway straight through, with a tunnel under the middle of it.
+    let hw = |from: f64, to: f64| -> Vec<[f32; 2]> {
+        (0..=24).map(|i| {
+            let x = from + (to - from) * f64::from(i) / 24.0;
+            rel(x, -190.0 + 30.0 * (x / 260.0).sin())
+        }).collect()
+    };
+    roads.by_type[slot(T::Highway)].push(chain(hw(-1100.0, -200.0)));
+    roads.by_type[slot(T::Tunnel)].push(chain(hw(-200.0, 200.0)));
+    roads.by_type[slot(T::Highway)].push(chain(hw(200.0, 1100.0)));
+    // A road across the track from north to south, and the two roads the fake routes follow.
+    roads.by_type[slot(T::Road)].push(chain((0..=24).map(|i| {
+        let z = -620.0 + 1240.0 * f64::from(i) / 24.0;
+        rel(60.0 + 25.0 * (z / 190.0).sin(), z)
+    }).collect()));
+    roads.by_type[slot(T::Road)].push(chain(route_pts(0)));
+    roads.by_type[slot(T::Road)].push(chain(route_pts(1)));
+    // Dirt, a trail, a cross-country line and a service road.
+    roads.by_type[slot(T::Offroad)].push(chain((0..=20).map(|i| {
+        let a = (130.0 + 200.0 * f64::from(i) / 20.0).to_radians();
+        rel(-160.0 + 260.0 * a.cos(), 210.0 + 260.0 * a.sin())
+    }).collect()));
+    roads.by_type[slot(T::Trail)].push(chain(vec![rel(150.0, -60.0), rel(210.0, -20.0), rel(250.0, 40.0), rel(330.0, 60.0), rel(380.0, 130.0)]));
+    roads.by_type[slot(T::Crosscountry)].push(chain(vec![rel(-120.0, 120.0), rel(-300.0, 330.0), rel(-420.0, 380.0)]));
+    roads.by_type[slot(T::Other)].push(chain(vec![rel(-100.0, -90.0), rel(-170.0, -150.0), rel(-250.0, -190.0)]));
+    // One jump line, take-off to landing.
+    roads.jumps.push([rel(-420.0, -60.0)[0], rel(-420.0, -60.0)[1], 24.0, rel(-350.0, -60.0)[0], rel(-350.0, -60.0)[1], 19.0]);
+
+    let poi = |kind, name: &str, n: u32, p: [f32; 2], gate: Option<[[f32; 2]; 2]>| Poi { kind, x: p[0], z: p[1], y: sample_y(p), name: name.into(), n, gate };
+    let pois = PoiLayer::from_items([
+        poi(PoiKind::CarMeet, "carmeet_sample", 0, rel(-250.0, 40.0), None),
+        poi(PoiKind::FastTravel, "fasttravel_sample", 0, rel(40.0, -170.0), None),
+        poi(PoiKind::BarnFind, "barnfind_sample", 0, rel(310.0, 150.0), None),
+        poi(PoiKind::House, "house_sample", 0, rel(-90.0, 250.0), None),
+        poi(PoiKind::RacePin, "race_pin_sample", SAMPLE_RACE_ID, rel(0.0, 0.0), None),
+        poi(PoiKind::SpeedTrap, "speedcamera_sample", 1, rel(520.0, -190.0), Some([rel(510.0, -184.0), rel(530.0, -196.0)])),
+        poi(PoiKind::DriftZone, "driftzone_sample", 1, rel(-380.0, 300.0), Some([rel(-390.0, 295.0), rel(-370.0, 305.0)])),
+        poi(PoiKind::XpBoard, "xpboard_sample", 1, rel(190.0, 300.0), None),
+        poi(PoiKind::Landmark, "landmark_sample", 0, rel(120.0, 480.0), None),
+    ]);
+
+    // The race: one lap of the track, counter-clockwise like the fake car, 12 m wide.
+    let n = ring.len() - 1;
+    let half = (0..=n)
+        .map(|i| {
+            let u = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+            let h = heading_u(u);
+            // The left of the heading (yaw 0 = +z, growing toward +x): (-cos, sin).
+            [q(-6.0 * h.cos()), q(6.0 * h.sin())]
+        })
+        .collect();
+    let y: Vec<f32> = ring.iter().map(|&p| sample_y(p)).collect();
+    let length_m = ring.windows(2).map(|w| f64::from((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))).sum();
+    let at = |p: [f32; 2]| [p[0], sample_y(p), p[1]];
+    let line = RaceLine {
+        route: SAMPLE_RACE_ID,
+        circuit: true,
+        start: at(ring[0]),
+        finish: at(ring[0]),
+        bbox: ring.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]),
+        pts: ring,
+        y,
+        half,
+        length_m,
+        closed: true,
+        n_sections: 1,
+    };
+    let races = RaceLayer::new(vec![line]);
+    Arc::new(MapLayers {
+        rev: 1,
+        roads: Arc::new(roads),
+        pois: Arc::new(pois),
+        races: Arc::new(races),
+        race_class: Arc::new([(SAMPLE_RACE_ID, RaceClass::AsphaltCircuit)].into_iter().collect()),
+        ..MapLayers::default()
+    })
+}
+
+/// The app's guess which race the car is in at script time `t`, as the real selector makes it:
+/// the packets of the round up to `t` (60 per second) go through a `RaceSel` over `races`, so the
+/// answer depends on the script alone. For `--screenshot`, which has no running overlay.
+pub fn race_guess_at(sc: Scenario, t: f64, races: &RaceLayer) -> super::data::RaceGuess {
+    let tf = if t.is_finite() { t.max(0.0) % sc.len_secs() } else { 0.0 };
+    let cfg = RaceCfg { mode: crate::maprender::cfg::RaceLineMode::Current, ..RaceCfg::default() };
+    let mut sel = RaceSel::default();
+    for i in 0..=((tf * f64::from(FRAME_HZ)).floor() as u64) {
+        let p = frame(sc, i);
+        sel.update(races, &cfg, (p.position_x, p.position_z), p.yaw, p.race_position != 0);
+    }
+    super::data::RaceGuess::of(&sel, races)
+}
+
+/// The power curve of the fake car (ordinal 1731): the curve its packets have at full throttle
+/// (`driving_packet`: the same formulas), one point per 100 rpm bucket from 1000 to 8100 rpm, in
+/// the shape of a recording (`PowerCapture`): `[rpm, PS]`, `[rpm, Nm]`, `[rpm, PSI]`.
+pub fn power_curve() -> PowerCurveSnapshot {
+    let mut c = PowerCurveSnapshot::default();
+    let mut rpm = 1000.0;
+    while rpm < MAX_RPM {
+        let r = (rpm / MAX_RPM).min(1.0);
+        let shape = if r < 0.85 { (std::f64::consts::FRAC_PI_2 * r / 0.85).sin().powf(1.6) } else { 1.0 - 1.5 * (r - 0.85) };
+        let watts = 390_000.0 * shape.max(0.03);
+        c.power_series.push([rpm, watts / 735.499]);
+        c.torque_series.push([rpm, watts / (rpm * std::f64::consts::TAU / 60.0)]);
+        c.boost_series.push([rpm, 22.0 * r.powf(1.5)]);
+        rpm += 100.0;
+    }
+    c
+}
+
+/// The fake car's id, for `PowerState::ordinal`.
+pub fn car_ordinal() -> i32 {
+    FAKE_CAR_ORDINAL
+}
+
 // ---- co-op teammates -----------------------------------------------------------------------
 
 struct Mate {
@@ -1136,7 +1309,7 @@ mod tests {
     /// The theme frame of a bare snapshot (no navigation, no co-op), as JSON.
     fn frame_json(s: &HudSnapshot) -> serde_json::Value {
         let (nav, coop) = (NavView::default(), CoopInput { in_session: false, remotes: vec![], waypoints: vec![] });
-        let inputs = crate::htmltheme::data::ThemeInputs { snapshot: s, nav: &nav, coop: &coop, settings: UserSettings::default(), now: s.built_at };
+        let inputs = crate::htmltheme::data::ThemeInputs { snapshot: s, nav: &nav, coop: &coop, settings: UserSettings::default(), race: None, now: s.built_at };
         serde_json::to_value(ThemeFrame::build(&inputs)).unwrap()
     }
 

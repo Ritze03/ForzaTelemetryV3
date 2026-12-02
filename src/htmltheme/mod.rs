@@ -13,6 +13,8 @@
 
 pub mod cli;
 pub mod data;
+#[cfg(test)]
+mod doc_check;
 // The fake data source: the test mode (`--test-overlay`, `--screenshot`) and tests.
 pub mod fake;
 #[cfg(target_os = "linux")]
@@ -24,6 +26,7 @@ pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod screenshot;
 pub mod settings;
+pub mod statics;
 #[cfg(all(test, target_os = "linux"))]
 mod settings_live;
 pub mod testmode;
@@ -70,13 +73,17 @@ pub const MAX_THEME_BYTES: u64 = 256 * 1024 * 1024;
 /// time to unpack and to scan for the reload on change.
 pub const MAX_THEME_ENTRIES: usize = 10_000;
 
-/// The themes the app ships (`example` and `example-minimap`); embedded in the binary, see
+/// The themes the app ships (`example`, `example-minimap` and `example-data`); embedded in the binary, see
 /// [`install_example`].
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub const EXAMPLE_ID: &str = "example";
 /// The second shipped theme: it places the app's minimap (`forza.minimap`, I13).
 #[allow(dead_code)]
 pub const EXAMPLE_MINIMAP_ID: &str = "example-minimap";
+/// The third shipped theme: it asks for the data on request (roads, POIs, race lines, route,
+/// power curves, I18) and draws a map and a power curve with it.
+#[allow(dead_code)]
+pub const EXAMPLE_DATA_ID: &str = "example-data";
 
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 type EmbeddedFiles = &'static [(&'static str, &'static [u8])];
@@ -87,9 +94,18 @@ pub fn embedded_files(id: &str) -> Option<EmbeddedFiles> {
     match id {
         EXAMPLE_ID => Some(EXAMPLE_FILES),
         EXAMPLE_MINIMAP_ID => Some(EXAMPLE_MINIMAP_FILES),
+        EXAMPLE_DATA_ID => Some(EXAMPLE_DATA_FILES),
         _ => None,
     }
 }
+
+#[allow(dead_code)]
+const EXAMPLE_DATA_FILES: &[(&str, &[u8])] = &[
+    ("theme.json", include_bytes!("../../assets/themes/example-data/theme.json")),
+    ("index.html", include_bytes!("../../assets/themes/example-data/index.html")),
+    ("style.css", include_bytes!("../../assets/themes/example-data/style.css")),
+    ("example-data.js", include_bytes!("../../assets/themes/example-data/example-data.js")),
+];
 
 #[allow(dead_code)]
 const EXAMPLE_MINIMAP_FILES: &[(&str, &[u8])] = &[
@@ -306,7 +322,7 @@ pub fn install(source: &Path) -> Result<Installed, InstallError> {
     install_in(&crate::config::app_data_dir(), source)
 }
 
-/// Install or refresh one embedded theme (`example` or `example-minimap`), so it exists and
+/// Install or refresh one embedded theme (`example`, `example-minimap` or `example-data`), so it exists and
 /// matches this build.
 #[allow(dead_code)]
 fn install_embedded_in(base: &Path, files: EmbeddedFiles) -> Result<Installed, InstallError> {
@@ -318,12 +334,14 @@ fn install_embedded_in(base: &Path, files: EmbeddedFiles) -> Result<Installed, I
     finish(&themes, staging)
 }
 
-/// Install or refresh the embedded example themes (`example`, then `example-minimap`); the
-/// result is the first one's. A failure of the second is reported too (the first stays).
+/// Install or refresh the embedded example themes (`example`, then `example-minimap` and
+/// `example-data`); the result is the first one's. A failure of a later one is reported too (the
+/// first stays).
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn install_example_in(base: &Path) -> Result<Installed, InstallError> {
     let first = install_embedded_in(base, EXAMPLE_FILES)?;
     install_embedded_in(base, EXAMPLE_MINIMAP_FILES)?;
+    install_embedded_in(base, EXAMPLE_DATA_FILES)?;
     Ok(first)
 }
 
@@ -846,7 +864,7 @@ mod tests {
         let t = Tmp::new();
         let base = t.join("base");
         install_example_in(&base).unwrap();
-        for id in [EXAMPLE_ID, EXAMPLE_MINIMAP_ID] {
+        for id in [EXAMPLE_ID, EXAMPLE_MINIMAP_ID, EXAMPLE_DATA_ID] {
             let th = load_in(&base, id).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert!(th.overlay_path().is_file(), "{id}");
             // Every file of the repo folder is embedded, with the same bytes (and nothing else is).
@@ -863,12 +881,18 @@ mod tests {
         // Every file in the repo folder is embedded.
         let n = fs::read_dir(&src).unwrap().count();
         assert_eq!(n, EXAMPLE_MINIMAP_FILES.len());
+        // The data example asks for every kind of data on request, and installs from its folder.
+        let th = load_in(&base, EXAMPLE_DATA_ID).unwrap();
+        assert_eq!(th.manifest.data, manifest::DataKind::ALL);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes/example-data");
+        assert!(install_in(&t.join("base3"), &src).is_ok());
+        assert_eq!(fs::read_dir(&src).unwrap().count(), EXAMPLE_DATA_FILES.len());
         no_leftovers(&base);
     }
 
     #[test]
     fn example_has_no_external_resources() {
-        for (name, bytes) in EXAMPLE_FILES.iter().chain(EXAMPLE_MINIMAP_FILES) {
+        for (name, bytes) in EXAMPLE_FILES.iter().chain(EXAMPLE_MINIMAP_FILES).chain(EXAMPLE_DATA_FILES) {
             let s = std::str::from_utf8(bytes).unwrap();
             assert!(!s.contains("http://") && !s.contains("https://"), "{name} refers to the network");
         }

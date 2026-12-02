@@ -12,7 +12,7 @@
 //! contract (camelCase names, raw game units) should not change when that struct does.
 //!
 //! Layout rule: top-level objects are independent groups (`packet`, `extras`, `units`, `hud`,
-//! `nav`, `coop`, `session`, `car`), so a later group is one more field on [`ThemeFrame`]. Missing or unknown values are `null`, never a magic number; a NaN or
+//! `nav`, `race`, `coop`, `session`, `car`), so a later group is one more field on [`ThemeFrame`]. Missing or unknown values are `null`, never a magic number; a NaN or
 //! infinite float serialises as `null` (serde_json does that for floats).
 //!
 //! Never in a frame (D11): co-op join codes, room codes, addresses, player ids, file paths,
@@ -71,8 +71,32 @@ pub struct ThemeInputs<'a> {
     /// Co-op teammates, as the overlay already reads them (`render::coop_input`).
     pub coop: &'a CoopInput,
     pub settings: UserSettings,
+    /// The app's guess which race the car is in; `Some` only for a theme that asked for
+    /// `raceLines` (the guess needs the map data, which a theme that did not ask must not make the
+    /// app load). `None` = not worked out, the frame's `race` is `null`.
+    pub race: Option<RaceGuess>,
     /// Seconds on `hud_clock()`; event ages are `now − event time`.
     pub now: f64,
+}
+
+/// What the race selector (`maprender::RaceSel`) made of the packets so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaceGuess {
+    /// The route id of its pick (the same number as `raceLines.items[].id`).
+    pub route: Option<u32>,
+    /// The selector is sure of it (one route fits, or the rest are the same road to the finish).
+    pub certain: bool,
+}
+
+impl RaceGuess {
+    /// What a selector that followed the car over `races` has picked: its pick's route id, and
+    /// whether it is certain (no part of the line is left out as shared by several routes).
+    pub fn of(sel: &crate::maprender::RaceSel, races: &crate::maprender::data::RaceLayer) -> Self {
+        match sel.picked().first().and_then(|&i| races.lines.get(i).map(|l| (i, l.route))) {
+            Some((i, route)) => Self { route: Some(route), certain: sel.span(i).is_none() },
+            None => Self { route: None, certain: false },
+        }
+    }
 }
 
 // ---- the frame ---------------------------------------------------------------------------
@@ -91,6 +115,8 @@ pub struct ThemeFrame<'a> {
     pub language: &'static str,
     pub hud: Hud<'a>,
     pub nav: Nav<'a>,
+    /// `null` unless the theme asked for `raceLines`.
+    pub race: Option<Race>,
     pub coop: Coop<'a>,
     pub session: Session,
     pub car: Car<'a>,
@@ -114,6 +140,7 @@ impl<'a> ThemeFrame<'a> {
             },
             hud: Hud::build(s, i.now),
             nav: Nav::build(i.nav),
+            race: i.race.map(|r| Race { route: r.route, certain: r.certain }),
             coop: Coop::build(i.coop),
             session: Session::build(s, &u),
             car: Car::build(s),
@@ -409,7 +436,8 @@ impl<'a> Hud<'a> {
 
 // ---- navigation --------------------------------------------------------------------------
 
-/// Navigation status only; the route's shape is on-request data (a later step).
+/// Navigation status, plus where the car is on the route. The route's shape itself is on-request
+/// data (`route`, `statics::route_json`), sent once; `route_rev` and `progress` tie every frame to it.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Nav<'a> {
@@ -423,6 +451,28 @@ pub struct Nav<'a> {
     pub eta_seconds: Option<f32>,
     /// A teammate's destination is being followed: their name, else `null`.
     pub shared_by: Option<&'a str>,
+    /// The number of the route this frame's `progress` belongs to (`route.rev`); `null` without a route.
+    pub route_rev: Option<u64>,
+    /// Where the route still to be drawn starts; `null` without a route.
+    pub progress: Option<RouteProgress>,
+}
+
+#[derive(Serialize)]
+pub struct RouteProgress {
+    /// The route's point `points[segment]` ...
+    pub segment: u32,
+    /// ... and how far along towards the next one, 0 to 1.
+    pub t: f32,
+}
+
+/// The app's guess which race the car is in (`maprender::racesel`); the telemetry has no race id.
+#[derive(Serialize)]
+pub struct Race {
+    /// The route id (`raceLines.items[].id`) of the pick; `null` outside a race and when none fits.
+    pub route: Option<u32>,
+    /// `true` once the app is sure of it; `false` while it is a guess among routes that share
+    /// their first stretch, or when `route` is `null`.
+    pub certain: bool,
 }
 
 impl<'a> Nav<'a> {
@@ -449,6 +499,8 @@ impl<'a> Nav<'a> {
                 Some(DestSource::Shared { setter, .. }) => Some(setter.as_str()),
                 _ => None,
             },
+            route_rev: v.line.as_ref().map(|l| l.rev),
+            progress: has_route.then_some(RouteProgress { segment: v.progress.seg, t: v.progress.t }),
         }
     }
 }
@@ -637,7 +689,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    const DOC: &str = include_str!("../../docs/themes/data.md");
+    use crate::htmltheme::doc_check::{documented_rows, named_paths, paths, DOC};
 
     fn driving() -> ForzaPacket {
         ForzaPacket {
@@ -666,7 +718,7 @@ mod tests {
 
     fn frame_of(s: &HudSnapshot, settings: UserSettings) -> Value {
         let (nav, coop) = (NavView::default(), CoopInput { in_session: false, remotes: vec![], waypoints: vec![] });
-        let f = ThemeFrame::build(&ThemeInputs { snapshot: s, nav: &nav, coop: &coop, settings, now: 100.0 });
+        let f = ThemeFrame::build(&ThemeInputs { snapshot: s, nav: &nav, coop: &coop, settings, race: None, now: 100.0 });
         serde_json::to_value(&f).unwrap()
     }
 
@@ -795,7 +847,7 @@ mod tests {
         let mut s = snap(p);
         s.lap_delta = Some(f32::NAN);
         let (nav, coop) = (NavView::default(), CoopInput { in_session: false, remotes: vec![], waypoints: vec![] });
-        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), now: 1.0 });
+        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), race: None, now: 1.0 });
         // The real wire form (a string), not just the Value.
         let text = serde_json::to_string(&f).expect("NaN must not break serialisation");
         let v: Value = serde_json::from_str(&text).unwrap();
@@ -954,28 +1006,8 @@ mod tests {
             remotes: vec![(PlayerInfo { id: "x".into(), name: "Mate".into(), hue: 200.0 }, driving())],
             waypoints: vec![],
         };
-        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), now: 100.0 });
+        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), race: Some(RaceGuess { route: Some(9001), certain: true }), now: 100.0 });
         serde_json::to_value(&f).unwrap()
-    }
-
-    /// Every key path of `v`, in the doc's notation: `a.b`, arrays as `a.list[]` then
-    /// `a.list[].field`. Objects count too (the doc has a row for each).
-    fn paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
-        match v {
-            Value::Object(m) => {
-                for (k, child) in m {
-                    let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-                    out.insert(p.clone());
-                    paths(child, &p, out);
-                }
-            }
-            Value::Array(a) => {
-                for el in a {
-                    paths(el, &format!("{prefix}[]"), out);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn frame_paths() -> BTreeSet<String> {
@@ -992,26 +1024,6 @@ mod tests {
         assert_eq!(n, 88, "the wire packet has 88 fields; PacketJson must mirror ForzaPacket");
     }
 
-    /// The paths that have a row in the doc's field tables: the backticked paths in the FIRST
-    /// cell of a table row, `` | `packet.currentEngineRpm` | ... `` (a row for the four wheels
-    /// names the four paths in its first cell). Prose that names a path does not count as
-    /// documenting it: deleting its row must fail the test.
-    fn documented_rows() -> BTreeSet<String> {
-        let mut fenced = false;
-        let mut rows = BTreeSet::new();
-        for line in DOC.lines() {
-            if line.trim_start().starts_with("```") {
-                fenced = !fenced;
-            } else if !fenced {
-                if let Some(first_cell) = line.strip_prefix("| `").and_then(|r| r.split_once(" | ")).map(|(c, _)| c) {
-                    // `first_cell` starts after "| `": the split by backticks gives path, sep, path, ...
-                    rows.extend(first_cell.split('`').step_by(2).filter(|p| !p.is_empty()).map(str::to_string));
-                }
-            }
-        }
-        rows
-    }
-
     /// Phase B acceptance: a field sent to themes but missing from `docs/themes/data.md`
     /// fails here. Each field needs its own row in a field table (`` | `path` | ... ``); naming
     /// it somewhere in the prose is not enough.
@@ -1026,26 +1038,8 @@ mod tests {
     #[test]
     fn documented_paths_exist() {
         let real = frame_paths();
-        let roots = ["packet", "extras", "units", "hud", "nav", "coop", "session", "car"];
-        let mut fenced = false;
-        let mut stale = Vec::new();
-        for line in DOC.lines() {
-            if line.trim_start().starts_with("```") {
-                fenced = !fenced;
-                continue;
-            }
-            if fenced {
-                continue;
-            }
-            for (i, tok) in line.split('`').enumerate() {
-                let is_path = i % 2 == 1
-                    && roots.iter().any(|r| tok.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
-                    && tok.chars().all(|c| c.is_ascii_alphanumeric() || ".[]_".contains(c));
-                if is_path && !real.contains(tok) {
-                    stale.push(tok.to_string());
-                }
-            }
-        }
+        let roots = ["packet", "extras", "units", "hud", "nav", "race", "coop", "session", "car"];
+        let stale: Vec<String> = named_paths(&roots).into_iter().filter(|p| !real.contains(p)).collect();
         assert!(stale.is_empty(), "docs/themes/data.md names fields that are not in the frame: {stale:#?}");
     }
 
@@ -1075,7 +1069,7 @@ mod tests {
         assert_eq!(v["v"], 1);
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["car", "coop", "extras", "hud", "language", "nav", "packet", "session", "time", "units", "v"]);
+        assert_eq!(keys, ["car", "coop", "extras", "hud", "language", "nav", "packet", "race", "session", "time", "units", "v"]);
     }
 
     #[test]
@@ -1088,7 +1082,7 @@ mod tests {
         // The co-op player's id is where a room/join code could ride along in the roster.
         let info = PlayerInfo { id: "JOINCODE-correct-horse-battery".into(), name: "Mate".into(), hue: 120.0 };
         let coop = CoopInput { in_session: true, remotes: vec![(info, driving())], waypoints: vec![(1.0, 2.0, 3.0)] };
-        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), now: 1.0 });
+        let f = ThemeFrame::build(&ThemeInputs { snapshot: &s, nav: &nav, coop: &coop, settings: UserSettings::default(), race: None, now: 1.0 });
         let text = serde_json::to_string(&f).unwrap();
         assert!(text.contains("Mate"), "the player's name is meant to be there");
         assert!(text.contains("Acme Roadster"), "the car's name is meant to be there");

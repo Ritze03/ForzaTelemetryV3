@@ -14,13 +14,15 @@ use crate::i18n::tr;
 pub const MANIFEST_FILE: &str = "theme.json";
 pub const MAX_ID_LEN: usize = 64;
 
-/// Data a theme can ask for in `data` (D11). Anything else is a validation error.
+/// Data a theme can ask for in `data` (D11). Anything else is a validation error. The spelling
+/// (`roads`, `pois`, `raceLines`, `route`, `powerCurves`) is the one of the page's `forza.<kind>`
+/// members and of `forza.minimap`'s layer switches (`raceLines`, `route`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataKind {
     Roads,
     Pois,
     RaceLines,
-    RouteShape,
+    Route,
     PowerCurves,
 }
 
@@ -29,7 +31,7 @@ impl DataKind {
         DataKind::Roads,
         DataKind::Pois,
         DataKind::RaceLines,
-        DataKind::RouteShape,
+        DataKind::Route,
         DataKind::PowerCurves,
     ];
 
@@ -37,13 +39,13 @@ impl DataKind {
         match self {
             DataKind::Roads => "roads",
             DataKind::Pois => "pois",
-            DataKind::RaceLines => "race_lines",
-            DataKind::RouteShape => "route_shape",
-            DataKind::PowerCurves => "power_curves",
+            DataKind::RaceLines => "raceLines",
+            DataKind::Route => "route",
+            DataKind::PowerCurves => "powerCurves",
         }
     }
 
-    fn parse(s: &str) -> Option<DataKind> {
+    pub fn parse(s: &str) -> Option<DataKind> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
@@ -243,7 +245,7 @@ mod tests {
         let m = Manifest::parse(
             r#"{"id":"a","name":"A","version":"1.0","author":"Me","future":{"x":1},
                 "pages":{"overlay":"o/index.html","settings":"s.html"},
-                "data":["roads","pois","race_lines","route_shape","power_curves","roads"]}"#,
+                "data":["roads","pois","raceLines","route","powerCurves","roads"]}"#,
         )
         .unwrap();
         assert_eq!(m.data, DataKind::ALL.to_vec(), "all five kinds, duplicate dropped");
@@ -280,7 +282,15 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(e.contains("\"weather\"") && e.contains("power_curves"), "{e}");
+        assert!(e.contains("\"weather\"") && e.contains("powerCurves"), "{e}");
+        // The spellings of the first design (snake case) are not kinds: nothing was ever shipped with them.
+        for old in ["race_lines", "route_shape", "power_curves"] {
+            let s = format!(r#"{{"id":"a","name":"N","version":"1","pages":{{"overlay":"i.html"}},"data":["{old}"]}}"#);
+            assert!(Manifest::parse(&s).is_err(), "{old}");
+        }
+        // Case matters: the kinds are exact.
+        let s = r#"{"id":"a","name":"N","version":"1","pages":{"overlay":"i.html"},"data":["Roads"]}"#;
+        assert!(Manifest::parse(s).is_err());
     }
 
     #[test]

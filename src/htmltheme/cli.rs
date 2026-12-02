@@ -34,6 +34,8 @@ pub struct TestOpts {
     pub scenario: Scenario,
     /// `--settings FILE`: the theme's settings for this run (see [`HELP`]).
     pub settings: Option<PathBuf>,
+    /// `--real-map`: roads, POIs and race lines from the user's game files, not the sample.
+    pub real_map: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,6 +43,7 @@ pub struct ShotOpts {
     pub theme: Option<String>,
     pub scenario: Scenario,
     pub settings: Option<PathBuf>,
+    pub real_map: bool,
     pub file: PathBuf,
     /// Script time in seconds; `None` = a mid-point of the scenario (`screenshot::default_at`).
     pub at: Option<f64>,
@@ -71,6 +74,10 @@ Options:
                           --screenshot: a JSON object read from FILE.JSON instead of the
                           app's data folder. It is never written; with --test-overlay a
                           change of the file shows in the running theme
+  --real-map              For a theme that asks for roads, POIs or race lines (\"data\" in
+                          its theme.json): give it the real game files' data instead of the
+                          built-in sample, for --test-overlay and --screenshot. Needs the
+                          game installed; the first read takes a while
   --at <SECONDS>          --screenshot only: the time inside the scenario (default: a
                           mid-point where there is something to see)
   --size <WIDTHxHEIGHT>   --screenshot only: the picture size (default: 1920x1080)
@@ -121,6 +128,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
     let (mut install, mut test, mut shot) = (None::<PathBuf>, None::<Option<String>>, None::<PathBuf>);
     let (mut theme, mut scenario, mut at, mut size) = (None::<String>, None::<Scenario>, None::<f64>, None::<(u32, u32)>);
     let mut settings = None::<PathBuf>;
+    let mut real_map = false;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             return Err(format!("unknown argument \"{}\" (try --help)", arg.to_string_lossy()));
@@ -177,6 +185,14 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
                 }
                 once(&mut settings, PathBuf::from(v), name)?;
             }
+            "--real-map" => {
+                if inline.is_some() {
+                    return Err("--real-map takes no value".into());
+                }
+                if std::mem::replace(&mut real_map, true) {
+                    return Err("--real-map was given twice".into());
+                }
+            }
             "--at" => {
                 let v = value(inline, &mut args, "--at needs a number of seconds after it")?;
                 let s = v.to_string_lossy();
@@ -193,7 +209,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
 
     let mode_given = test.is_some() || shot.is_some();
     if let Some(path) = install {
-        if mode_given || theme.is_some() || scenario.is_some() || at.is_some() || size.is_some() || settings.is_some() {
+        if mode_given || theme.is_some() || scenario.is_some() || at.is_some() || size.is_some() || settings.is_some() || real_map {
             return Err("--install-theme cannot be combined with other options".into());
         }
         return Ok(Cli::InstallTheme(path));
@@ -202,7 +218,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
         return Err("--test-overlay and --screenshot cannot be used together".into());
     }
     if !mode_given {
-        for (flag, given) in [("--theme", theme.is_some()), ("--scenario", scenario.is_some()), ("--settings", settings.is_some()), ("--at", at.is_some()), ("--size", size.is_some())] {
+        for (flag, given) in [("--theme", theme.is_some()), ("--scenario", scenario.is_some()), ("--settings", settings.is_some()), ("--real-map", real_map), ("--at", at.is_some()), ("--size", size.is_some())] {
             if given {
                 let needs = if flag == "--at" || flag == "--size" { "--screenshot" } else { "--test-overlay or --screenshot" };
                 return Err(format!("{flag} needs {needs}"));
@@ -219,9 +235,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
             if positional.is_some() && theme.is_some() {
                 return Err("the theme was given twice (after --test-overlay and with --theme)".into());
             }
-            Ok(Cli::TestOverlay(TestOpts { theme: positional.or(theme), scenario, settings }))
+            Ok(Cli::TestOverlay(TestOpts { theme: positional.or(theme), scenario, settings, real_map }))
         }
-        (None, Some(file)) => Ok(Cli::Screenshot(ShotOpts { theme, scenario, settings, file, at, size: size.unwrap_or(DEFAULT_SIZE) })),
+        (None, Some(file)) => Ok(Cli::Screenshot(ShotOpts { theme, scenario, settings, real_map, file, at, size: size.unwrap_or(DEFAULT_SIZE) })),
         _ => unreachable!("both and neither are handled above"),
     }
 }
@@ -292,6 +308,7 @@ fn start_test_mode(o: TestOpts) {
                 theme.dir.as_ref().map(|d| format!(" from {}", d.display())).unwrap_or_default(),
                 o.scenario.name()
             );
+            super::testmode::set_real_map(o.real_map);
             super::testmode::start(o.scenario, theme);
         }
         Err(e) => {
@@ -303,6 +320,7 @@ fn start_test_mode(o: TestOpts) {
 
 #[cfg(target_os = "linux")]
 fn screenshot(o: ShotOpts) {
+    super::testmode::set_real_map(o.real_map);
     let opts = super::screenshot::Opts { theme: o.theme, scenario: o.scenario, file: o.file, at: o.at, size: o.size };
     match o.settings.as_deref().map_or(Ok(()), use_settings_file).and_then(|()| super::screenshot::run(&opts)) {
         Ok(done) => {
@@ -353,7 +371,7 @@ mod tests {
 
     #[test]
     fn test_overlay_takes_an_optional_theme() {
-        let t = |theme: Option<&str>, scenario| Ok(Cli::TestOverlay(TestOpts { theme: theme.map(String::from), scenario, settings: None }));
+        let t = |theme: Option<&str>, scenario| Ok(Cli::TestOverlay(TestOpts { theme: theme.map(String::from), scenario, settings: None, real_map: false }));
         assert_eq!(p(&["--test-overlay"]), t(None, Scenario::All));
         assert_eq!(p(&["--test-overlay", "mine"]), t(Some("mine"), Scenario::All));
         assert_eq!(p(&["--test-overlay", "./my theme"]), t(Some("./my theme"), Scenario::All));
@@ -380,7 +398,7 @@ mod tests {
     #[test]
     fn screenshot_options() {
         let want = |theme: Option<&str>, scenario, at, size| {
-            Ok(Cli::Screenshot(ShotOpts { theme: theme.map(String::from), scenario, settings: None, file: "o.png".into(), at, size }))
+            Ok(Cli::Screenshot(ShotOpts { theme: theme.map(String::from), scenario, settings: None, real_map: false, file: "o.png".into(), at, size }))
         };
         assert_eq!(p(&["--screenshot", "o.png"]), want(None, Scenario::All, None, (1920, 1080)));
         assert_eq!(
@@ -402,9 +420,20 @@ mod tests {
     }
 
     #[test]
+    fn real_map_belongs_to_the_test_modes() {
+        assert!(matches!(p(&["--test-overlay", "--real-map"]), Ok(Cli::TestOverlay(TestOpts { real_map: true, .. }))));
+        assert!(matches!(p(&["--screenshot", "o.png", "--real-map"]), Ok(Cli::Screenshot(ShotOpts { real_map: true, .. }))));
+        assert!(matches!(p(&["--test-overlay"]), Ok(Cli::TestOverlay(TestOpts { real_map: false, .. }))));
+        assert_eq!(err(&["--real-map"]), "--real-map needs --test-overlay or --screenshot");
+        assert!(err(&["--install-theme", "x", "--real-map"]).contains("cannot be combined"));
+        assert!(err(&["--test-overlay", "--real-map=1"]).contains("takes no value"));
+        assert!(err(&["--test-overlay", "--real-map", "--real-map"]).contains("twice"));
+    }
+
+    #[test]
     fn settings_file_belongs_to_the_test_modes() {
         let f = Some(PathBuf::from("s.json"));
-        assert_eq!(p(&["--test-overlay", "--settings", "s.json"]), Ok(Cli::TestOverlay(TestOpts { theme: None, scenario: Scenario::All, settings: f.clone() })));
+        assert_eq!(p(&["--test-overlay", "--settings", "s.json"]), Ok(Cli::TestOverlay(TestOpts { theme: None, scenario: Scenario::All, settings: f.clone(), real_map: false })));
         assert!(matches!(p(&["--screenshot", "o.png", "--settings=s.json"]), Ok(Cli::Screenshot(ShotOpts { settings, .. })) if settings == f));
         assert_eq!(err(&["--settings", "s.json"]), "--settings needs --test-overlay or --screenshot");
         assert!(err(&["--install-theme", "x", "--settings", "s.json"]).contains("cannot be combined"));
@@ -454,7 +483,7 @@ mod tests {
     #[test]
     fn help_wins_and_lists_everything() {
         assert_eq!(p(&["--scenario", "bogus", "--help"]), Ok(Cli::Help));
-        for flag in ["--install-theme", "--test-overlay", "--screenshot", "--theme", "--scenario", "--settings", "--at", "--size", "--help"] {
+        for flag in ["--install-theme", "--test-overlay", "--screenshot", "--theme", "--scenario", "--settings", "--real-map", "--at", "--size", "--help"] {
             assert!(HELP.contains(flag), "{flag}");
         }
         for n in Scenario::NAMES {

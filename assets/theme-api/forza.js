@@ -1,4 +1,4 @@
-// The `forza` script API of an overlay theme page (API version 1.2).
+// The `forza` script API of an overlay theme page (API version 1.3).
 //
 // The helper (`crates/forza-web`) evaluates this file in every theme page's JavaScript context
 // as soon as the context exists, before any script of the page runs. The file is ONE function
@@ -262,6 +262,47 @@
     };
   }
 
+  // ---- data on request --------------------------------------------------------------------
+
+  // The kinds a theme can ask for in `theme.json` "data": the app sends each one once after the
+  // page loaded, and again only when its content changed. A kind the theme did not ask for is
+  // never sent: its member stays null for ever. The names are the manifest's, spelled the same as
+  // the members of `forza` ("raceLines" -> forza.raceLines).
+  const REQUESTABLE = ["roads", "pois", "raceLines", "route", "powerCurves"];
+  const requested = Object.create(null); // kind -> latest value (an object), absent until delivered
+  const requestedListeners = Object.create(null); // kind -> [callbacks]
+  for (let i = 0; i < REQUESTABLE.length; i++) requestedListeners[REQUESTABLE[i]] = [];
+
+  // A delivery from the app: `json` is the text of the kind's object. The value replaces the old
+  // one as a whole (top level frozen; the arrays inside are the page's to read, not to change).
+  function applyRequested(kind, json) {
+    const value = freeze(parse(json));
+    requested[kind] = value;
+    const snapshot = requestedListeners[kind].slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      try {
+        snapshot[i](value);
+      } catch (e) {
+        logError(e);
+      }
+    }
+  }
+
+  // onRequested(kind, cb): cb(value) for every delivery from now on, not for the current value
+  // (read forza.<kind> for that). Throws for a name that is not a kind. Returns unsubscribe().
+  function onRequested(kind, cb) {
+    if (typeof kind !== "string" || !hasOwn.call(requestedListeners, kind)) {
+      throw new TypeError("forza.onRequested: the kind must be one of " + REQUESTABLE.join(", "));
+    }
+    if (typeof cb !== "function") throw new TypeError("forza.onRequested: callback must be a function");
+    const list = requestedListeners[kind];
+    list.push(cb);
+    return function unsubscribe() {
+      const i = list.indexOf(cb);
+      if (i >= 0) list.splice(i, 1);
+    };
+  }
+
   // ---- layout reporter (a settings page shown in the app) ---------------------------------
 
   // The app shows the settings page in a card and sizes the card to the page. For that it needs
@@ -382,11 +423,29 @@
   // ---- the API ----------------------------------------------------------------------------
 
   const forza = {
-    version: "1.2",
+    version: "1.3",
     // The latest data object, or null before the first one arrived.
     get data() {
       return data;
     },
+    // Data on request (version 1.3): the latest delivery of each kind, or null until the app has
+    // delivered it, and null for ever for a kind the theme's manifest did not ask for.
+    get roads() {
+      return requested.roads || null;
+    },
+    get pois() {
+      return requested.pois || null;
+    },
+    get raceLines() {
+      return requested.raceLines || null;
+    },
+    get route() {
+      return requested.route || null;
+    },
+    get powerCurves() {
+      return requested.powerCurves || null;
+    },
+    onRequested: onRequested,
     // forza.onData(cb): cb(dataObject) for every data object that arrives from now on (not for
     // the current one: read forza.data for that). Returns a function that unsubscribes.
     onData: function (cb) {
@@ -416,6 +475,12 @@
   Object.defineProperty(globalThis, "forza", { value: forza, enumerable: true });
 
   return function deliver(kind, json) {
+    // "static:<kind>": a delivery of data on request (the helper only passes the five kinds on).
+    if (kind.length > 7 && kind.slice(0, 7) === "static:") {
+      const k = kind.slice(7);
+      if (hasOwn.call(requestedListeners, k)) applyRequested(k, json);
+      return;
+    }
     const h = handlers[kind];
     if (h) h(json);
   };

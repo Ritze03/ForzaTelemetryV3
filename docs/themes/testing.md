@@ -25,7 +25,7 @@ forza-telemetry --test-overlay example-minimap # the built-in theme that places 
 
 - **`theme`** is either the **id of an installed theme**, or the **path of a theme folder**
   (anything that contains a `/`, or is `.` or `..`). With no theme, the example
-  theme is used. The two themes the app ships, `example` and `example-minimap`, can be run by
+  theme is used. The three themes the app ships, `example`, `example-minimap` and `example-data`, can be run by
   their id even when they are not installed. A folder is run **as it is**: nothing is installed or copied into the app's
   themes folder.
 - The app opens as usual, plus the overlay with your theme, shown at once. You do not need the
@@ -185,6 +185,32 @@ forza-telemetry --screenshot big.png --size 3840x2160
 - Like the test mode, it **saves no setting, config or theme data** (a minimap in the picture may
   build the same map caches as the test mode). It prints your
   page's `console` messages to the terminal too.
+
+## Data on request in the test mode and in screenshots
+
+A theme that lists roads, points of interest, race lines, a route or a power curve in `data`
+([manifest](manifest.md)) gets them here too, without the game: **always the built-in sample**,
+and `"source": "sample"` in each says so. The sample is a small made-up map around the fake car
+(about a dozen roads of every type, nine points of interest, one race line that is the fake
+track), the fake game's navigation route, and the fake car's power curve. It is the same on every
+machine, so a screenshot of your theme is the same everywhere.
+
+- **`--real-map`** (with `--test-overlay` or `--screenshot`) gives the theme the user's **real
+  game data** for `roads`, `pois` and `raceLines` instead (`"source": "game"`; the app must have
+  the game installed, and the first read takes a few seconds). Use it to check that a
+  theme copes with the size of the real thing: about 1 500 road lines (40 000 points), 5 600 points of interest and 176 race lines (3.7 MB of text). The
+  route and the power curve stay the fake ones. Without an install the lists are empty and
+  `"source"` is `"none"`.
+- The fake route changes while the scenario plays (free roam: a route from 1 s, gone at 13 s,
+  another one from a teammate at 16 s), so a theme can watch `forza.route` change. The race
+  lines' `data.race.route` follows the fake car on the sample race line.
+- `--screenshot` sends the kinds before the data frame, so they are all in the picture.
+- The shipped theme `example-data` shows all five:
+  `forza-telemetry --screenshot map.png --theme example-data --scenario freeroam --at 3`.
+
+*Why the sample by default:* a theme author needs the same picture on every machine and must be
+able to work without the game; the real data is big and differs from machine to machine. It also
+keeps the shipped example's screenshot unchanged.
 
 ## When something goes wrong
 

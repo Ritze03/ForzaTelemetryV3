@@ -353,6 +353,13 @@ pub fn handle(state: &Arc<State>, cmd: Cmd) {
                 });
             }
         }
+        Cmd::Static { kind, json } => {
+            // In order, once, whatever the pause (like the settings: a hidden page must be right
+            // when it is shown). The renderer takes the kind from the message's name.
+            post_ui(move || {
+                send_to_renderer(&format!("static:{kind}"), &json);
+            });
+        }
         Cmd::Resize(w, h, scale) => {
             let old = std::mem::replace(&mut *state.size.lock().unwrap(), (w, h, scale));
             *state.resize_pending.lock().unwrap() = Some(ctl::picture_size(w, h, scale));

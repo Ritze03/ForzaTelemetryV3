@@ -1,12 +1,15 @@
 # The `forza` script API
 
 Every overlay page gets one global object, **`forza`**, before any of its own scripts run. This
-page lists all of it. API version: **1.2** (`forza.version`).
+page lists all of it. API version: **1.3** (`forza.version`).
 
 ```
-forza.version                         "1.2"
+forza.version                         "1.3"
 forza.data                            the latest data object (null before the first)
 forza.onData(callback)                called for each new data object; returns unsubscribe()
+forza.roads  forza.pois  forza.raceLines  forza.route  forza.powerCurves
+                                      data on request (theme.json "data"); null until it arrived
+forza.onRequested(kind, callback)     called for each delivery of a kind; returns unsubscribe()
 forza.call(name, payload)             send a message to the app; a Promise of the answer
 forza.minimap.set(placement)          put the app's minimap on your page; a Promise
 forza.minimap.clear()                 take it away; a Promise
@@ -19,8 +22,9 @@ forza.settings.onChange(callback)     called after every change; returns unsubsc
 ```
 
 `forza` is frozen: it cannot be replaced or extended, and nothing else the app uses is reachable
-from the page. Version 1.1 **added** `forza.minimap` and version 1.2 **added** `forza.settings`;
-a theme written for 1.0 or 1.1 works unchanged.
+from the page. Version 1.1 **added** `forza.minimap`, version 1.2 **added** `forza.settings` and
+version 1.3 **added** the data on request (`forza.roads` and the others, `forza.onRequested`); a
+theme written for an older version works unchanged.
 
 ## `forza.data` and `forza.onData`
 
@@ -35,6 +39,50 @@ function render(d) { speed.textContent = Math.round(d?.extras?.speed ?? 0); }
 render(forza.data);
 forza.onData(render);
 ```
+
+## Data on request
+
+Big or rarely changing data is not in `forza.data`. A theme lists what it wants in
+[`theme.json`](manifest.md#themejson) (`"data": ["roads", "route"]`) and gets each kind **once**
+after the page has loaded, and again **only when its content changed** (a new route, the game
+data read again, a longer power curve). After the page reloads it gets everything again, once.
+What each kind holds is in [Data on request](data.md#data-on-request).
+
+- **`forza.roads`, `forza.pois`, `forza.raceLines`, `forza.route`, `forza.powerCurves`**: the
+  latest delivery of that kind (a frozen object), or `null` until it arrived. A kind that the
+  manifest does not list stays `null` **for ever**: the app does not send it, and no call
+  returns it.
+- **`forza.onRequested(kind, callback)`**: calls `callback(value)` for every delivery from now
+  on (not for the current one: read `forza.<kind>` first) and returns a function that stops it.
+  `kind` must be one of the five names, else it throws a `TypeError`. A callback that throws is
+  reported in the console and does not stop the others.
+- Do not expect a delivery with every frame: keep what you got and draw from it. Draw again when
+  a kind arrives, because the kinds arrive some time after the first `forza.data` and in no fixed
+  order.
+- Use `forza.data.nav.routeRev` and `forza.data.nav.progress` to draw how far the car is along
+  `forza.route`, and `forza.data.race.route` to know which of `forza.raceLines.items` the car is
+  in.
+
+```js
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
+function draw(d) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!forza.route?.points || !d) return;
+  ctx.beginPath();
+  const p = forza.route.points;                  // [x0, z0, x1, z1, ...] in metres
+  for (let i = 0; i < p.length; i += 2) {
+    const x = canvas.width / 2 + (p[i] - d.packet.positionX) * 0.25;   // the car in the middle
+    const y = canvas.height / 2 - (p[i + 1] - d.packet.positionZ) * 0.25;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = "#ff4fd8"; ctx.lineWidth = 4; ctx.stroke();
+}
+forza.onData(draw);                              // 60 times a second
+forza.onRequested("route", () => draw(forza.data));
+```
+
+The shipped theme `example-data` (`forza-telemetry --test-overlay example-data`) draws a map with
+the roads, points of interest, race lines and route, and the power curve, from all five kinds.
 
 ## `forza.call(name, payload)`
 
