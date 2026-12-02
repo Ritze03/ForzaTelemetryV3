@@ -1642,6 +1642,8 @@ fn de(s: &str) -> Option<&'static str> {
         "the theme is larger than {n} MiB when unpacked, which is the limit" => "das Theme ist entpackt größer als {n} MiB, das ist die Grenze",
         "the theme has more than {n} files and folders, which is the limit" => "das Theme hat mehr als {n} Dateien und Ordner, das ist die Grenze",
         "is \"{id}\" but the theme is installed in the folder \"{folder}\"" => "ist \"{id}\", aber das Theme ist im Ordner \"{folder}\" installiert",
+        "is already used by the theme in \"{path}\", which is used instead" => "wird schon vom Theme in \"{path}\" verwendet, das stattdessen benutzt wird",
+        "the folder \"{path}\" holds other themes and is in the way of this theme's folder" => "der Ordner \"{path}\" enthält andere Themes und steht dem Ordner dieses Themes im Weg",
         "there is no {file} in the theme folder" => "im Theme-Ordner gibt es keine {file}",
         "{file} cannot be read" => "{file} kann nicht gelesen werden",
         "{file} is not valid" => "{file} ist ungültig",

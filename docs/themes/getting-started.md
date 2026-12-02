@@ -483,7 +483,7 @@ settings are kept in a place of their own and are never touched. A `.zip` of the
 same way (`theme.json` at its top or inside one top-level folder). If the theme is refused, the
 message names the file or field at fault and the old install stays; every case is listed in
 [Theme folders](manifest.md#when-an-install-is-refused). You can also copy the folder into the
-themes folder by hand (the app's **Open themes folder** button opens it).
+themes folder by hand, also into a subfolder of it (the app's **Open themes folder** button opens it).
 
 ## Use it in the app
 

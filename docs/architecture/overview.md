@@ -345,7 +345,7 @@ might produce.
 
 | File | What it does |
 | --- | --- |
-| `mod.rs` | The theme store at `<app data>/themes/<id>/`: `Theme`, `ThemeState` / `ThemeStatus`, validation, install from a folder or a `.zip` (size 256 MiB, 10 000 entries, no symbolic links), the embedded example themes. Not `src/theme.rs` (the app's own Graphite colours). |
+| `mod.rs` | The theme store at `<app data>/themes/<id>/` (also in grouping subfolders, up to four levels, D114): `Theme`, `ThemeState` / `ThemeStatus`, validation, install from a folder or a `.zip` (size 256 MiB, 10 000 entries, no symbolic links), the embedded example themes. Not `src/theme.rs` (the app's own Graphite colours). |
 | `manifest.rs` | `theme.json`: `Manifest`, `DataKind`, every refusal with its message (`ManifestError`). Format: `docs/themes/manifest.md`. |
 | `host.rs` | The helper as the app sees it: `Host` (one `forza-web` process: shared-memory file, profile folder, `theme-read` / `theme-write` threads, the page-call answers), `Supervisor` (which theme runs, restart with backoff, give up after three failures, `ThemeState` for the UI). Everything the helper says is untrusted text. |
 | `data.rs` | `ThemeFrame`: the JSON object a theme receives per packet (`forza.data`); documentation-completeness tests against `docs/themes/data.md`. |

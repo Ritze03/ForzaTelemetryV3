@@ -146,7 +146,11 @@ For a `.zip`, `theme.json` may be at the top of the zip or inside **one** top-le
 
 `--install-theme` cannot be combined with other options. You can also copy a theme folder into the
 themes folder by hand; the Overlay tab's Theme page has an **Open themes folder** button and a
-**Refresh** button that reads the list again.
+**Refresh** button that reads the list again. The folder may also sit inside a subfolder of the
+themes folder (`themes/my-pack/trip/theme.json`, up to four levels deep): a folder with a
+`theme.json` is a theme (its own subfolders are not searched), a folder without one is searched for
+themes. The folder that holds the `theme.json` must still be named like its `id`. If two folders
+have the same name the one nearest the top is used and the other is listed as unusable.
 
 Run `forza-telemetry --help` to list all flags. A theme **run by path** with `--test-overlay` or
 `--screenshot` is read as it is on disk and **not** checked for symbolic links and the size limits;
@@ -156,7 +160,7 @@ install it once to run those checks.
 
 | What | Where |
 |---|---|
-| Installed themes | `<app data>/themes/<id>/` |
+| Installed themes | `<app data>/themes/<id>/`, or `<app data>/themes/<any folders>/<id>/` |
 | A theme's saved settings | `<app data>/theme-settings/<id>.json` |
 | The Chromium runtime | `<app data>/web-runtime/` |
 

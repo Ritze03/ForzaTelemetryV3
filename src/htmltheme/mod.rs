@@ -198,24 +198,68 @@ fn load_dir(dir: &Path, folder: &str) -> Result<Manifest, ManifestError> {
     Ok(m)
 }
 
-/// All installed themes, sorted by folder name. Folders starting with "." (a half-finished
-/// install) and plain files are not themes and are skipped.
+/// How deep below the themes folder a theme may sit: a direct child is level 1.
+// ponytail: a small fixed cap instead of a config option; it bounds the scan (and any symlink
+// loop) and four levels of grouping folders is already more than a pack needs.
+const MAX_SCAN_DEPTH: usize = 4;
+
+/// Collect the theme folders (those holding a `theme.json`) below `dir`, whose children are at
+/// `depth`. A folder with a `theme.json` is a theme and is not entered (its subfolders are its own
+/// assets); one without is a grouping folder and is entered. Folders starting with "." (a
+/// half-finished install), plain files and symbolic links to folders without a `theme.json` of
+/// their own are skipped, so a link cannot lead the scan out of the themes folder.
+fn walk(dir: &Path, depth: usize, out: &mut Vec<(usize, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        if e.file_name().to_str().is_none_or(|n| n.starts_with('.')) || !path.is_dir() {
+            continue;
+        }
+        if path.join(MANIFEST_FILE).exists() {
+            out.push((depth, path));
+        } else if depth < MAX_SCAN_DEPTH && !e.file_type().is_ok_and(|t| t.is_symlink()) {
+            walk(&path, depth + 1, out);
+        }
+    }
+}
+
+/// Every theme folder under the themes folder, top level first, then by path. The first of
+/// several with one folder name is the one that is used ([`list_in`], [`load_in`]).
+fn theme_dirs(themes: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk(themes, 1, &mut found);
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn folder_name(dir: &Path) -> Option<&str> {
+    dir.file_name().and_then(|n| n.to_str())
+}
+
+/// All installed themes, sorted by folder name (a stable sort: of two with one name the used one
+/// comes first). Themes may sit in grouping folders up to [`MAX_SCAN_DEPTH`] levels deep. When
+/// two folders have the same name only the first (top level before nested) is the theme; the
+/// others are listed as invalid.
 #[allow(dead_code)] // used by the Theme page / test mode (plan steps I8, I12)
 pub fn list_in(base: &Path) -> Vec<InstalledTheme> {
-    let Ok(rd) = fs::read_dir(themes_dir_in(base)) else { return Vec::new() };
-    let mut out: Vec<InstalledTheme> = rd
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| {
-            let folder = e.file_name().into_string().ok()?;
-            if folder.starts_with('.') {
-                return None;
+    let themes = themes_dir_in(base);
+    let mut used: Vec<(String, PathBuf)> = Vec::new();
+    let mut out: Vec<InstalledTheme> = Vec::new();
+    for dir in theme_dirs(&themes) {
+        let Some(folder) = folder_name(&dir).map(str::to_owned) else { continue };
+        let manifest = match used.iter().find(|(f, _)| *f == folder) {
+            Some((_, first)) => Err(ManifestError::Field {
+                field: "id".into(),
+                problem: tr("is already used by the theme in \"{path}\", which is used instead")
+                    .replace("{path}", &first.strip_prefix(&themes).unwrap_or(first).display().to_string()),
+            }),
+            None => {
+                used.push((folder.clone(), dir.clone()));
+                load_dir(&dir, &folder)
             }
-            let dir = e.path();
-            let manifest = load_dir(&dir, &folder);
-            Some(InstalledTheme { folder, dir, manifest })
-        })
-        .collect();
+        };
+        out.push(InstalledTheme { folder, dir, manifest });
+    }
     out.sort_by(|a, b| a.folder.cmp(&b.folder));
     out
 }
@@ -225,12 +269,19 @@ pub fn list() -> Vec<InstalledTheme> {
     list_in(&crate::config::app_data_dir())
 }
 
+/// The folder of the theme `id`: `<themes>/<id>` when it is a theme, else the first theme folder
+/// of that name below a grouping folder (the same one [`list_in`] uses).
+fn find_dir(themes: &Path, id: &str) -> Option<PathBuf> {
+    let direct = themes.join(id);
+    if direct.join(MANIFEST_FILE).exists() {
+        return Some(direct);
+    }
+    theme_dirs(themes).into_iter().find(|d| folder_name(d) == Some(id))
+}
+
 pub fn load_in(base: &Path, id: &str) -> Result<Theme, LoadError> {
     manifest::check_id(id).map_err(LoadError::Invalid)?;
-    let dir = themes_dir_in(base).join(id);
-    if !dir.is_dir() {
-        return Err(LoadError::NotInstalled(id.to_string()));
-    }
+    let dir = find_dir(&themes_dir_in(base), id).ok_or_else(|| LoadError::NotInstalled(id.to_string()))?;
     let manifest = load_dir(&dir, id).map_err(LoadError::Invalid)?;
     Ok(Theme { dir, manifest })
 }
@@ -383,7 +434,23 @@ impl Drop for Staging {
 /// first and put back if the swap fails, so a failure never leaves half a theme.
 fn finish(themes: &Path, staging: Staging) -> Result<Installed, InstallError> {
     let manifest = Manifest::load(&staging.path)?;
-    let target = themes.join(&manifest.id);
+    // An installed theme of this id is replaced where it is (also inside a grouping folder), so an
+    // update never leaves a second copy that shadows it or is shadowed by it.
+    let target = match find_dir(themes, &manifest.id) {
+        Some(dir) => dir,
+        None => {
+            let top = themes.join(&manifest.id);
+            let mut inside = Vec::new();
+            walk(&top, 2, &mut inside);
+            if !inside.is_empty() {
+                // A grouping folder of that name: replacing it would delete the themes in it.
+                return Err(InstallError::Source(
+                    tr("the folder \"{path}\" holds other themes and is in the way of this theme's folder").replace("{path}", &top.display().to_string()),
+                ));
+            }
+            top
+        }
+    };
     let replaced = target.exists();
     if replaced {
         let old = themes.join(unique("old"));
@@ -699,6 +766,145 @@ mod tests {
         assert!(install_in(&base, &d).is_err());
         assert!(base.join("themes/t1/index.html").is_file());
         no_leftovers(&base);
+    }
+
+    /// A theme `id` in `<base>/themes/<rel>/` (the folder is named after the id).
+    fn put_theme(base: &Path, rel: &str, id: &str) -> PathBuf {
+        let d = themes_dir_in(base).join(rel);
+        write(&d, "theme.json", &MANIFEST.replace("t1", id));
+        write(&d, "index.html", "<html></html>");
+        d
+    }
+
+    #[test]
+    fn nested_theme_is_listed_and_loaded() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        put_theme(&base, "pack/deeper/cool", "cool");
+        put_theme(&base, "top", "top");
+        let listed = list_in(&base);
+        assert_eq!(listed.iter().map(|l| l.folder.as_str()).collect::<Vec<_>>(), ["cool", "top"]);
+        assert!(listed.iter().all(|l| l.manifest.is_ok()));
+        let th = load_in(&base, "cool").unwrap();
+        assert_eq!(th.dir, themes_dir_in(&base).join("pack/deeper/cool"));
+        assert!(th.overlay_path().is_file());
+        assert!(matches!(load_in(&base, "pack"), Err(LoadError::NotInstalled(_))));
+    }
+
+    #[test]
+    fn a_themes_own_subfolders_and_dot_folders_are_not_themes() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        let d = put_theme(&base, "pack/cool", "cool");
+        // A stray theme.json among the theme's own assets, and a half-finished install.
+        write(&d, "assets/inner/theme.json", &MANIFEST.replace("t1", "inner"));
+        put_theme(&base, "pack/.installing-1/x", "x");
+        put_theme(&base, ".hidden/y", "y");
+        let listed = list_in(&base);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].folder, "cool");
+        assert!(matches!(load_in(&base, "inner"), Err(LoadError::NotInstalled(_))));
+        assert!(matches!(load_in(&base, "x"), Err(LoadError::NotInstalled(_))));
+    }
+
+    #[test]
+    fn a_folder_without_theme_json_is_a_grouping_folder_not_an_invalid_theme() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        fs::create_dir_all(themes_dir_in(&base).join("empty/also-empty")).unwrap();
+        write(&themes_dir_in(&base), "plain-file.txt", "x");
+        assert!(list_in(&base).is_empty());
+        // A folder with a broken theme.json still is an (invalid) theme.
+        write(&themes_dir_in(&base), "broken/theme.json", "{ nope");
+        let listed = list_in(&base);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].manifest.is_err());
+    }
+
+    #[test]
+    fn duplicate_id_top_level_wins_and_the_other_is_invalid() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        let nested = put_theme(&base, "pack/dup", "dup");
+        let top = put_theme(&base, "dup", "dup");
+        let listed = list_in(&base);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].dir, top);
+        assert!(listed[0].manifest.is_ok());
+        assert_eq!(listed[1].dir, nested);
+        let why = listed[1].manifest.as_ref().unwrap_err().to_string();
+        assert!(why.contains("already used") && why.contains("dup"), "{why}");
+        assert_eq!(load_in(&base, "dup").unwrap().dir, top);
+
+        // Two nested ones: the first path wins, in both.
+        let base2 = t.join("base2");
+        put_theme(&base2, "b/dup", "dup");
+        let a = put_theme(&base2, "a/dup", "dup");
+        let listed = list_in(&base2);
+        assert_eq!(listed[0].dir, a);
+        assert!(listed[0].manifest.is_ok() && listed[1].manifest.is_err());
+        assert_eq!(load_in(&base2, "dup").unwrap().dir, a);
+
+        // A top-level folder named like a pack, with the theme of that name inside, is no theme
+        // itself, so the nested one is used.
+        let base3 = t.join("base3");
+        let inner = put_theme(&base3, "same/same", "same");
+        assert_eq!(load_in(&base3, "same").unwrap().dir, inner);
+        assert_eq!(list_in(&base3).len(), 1);
+    }
+
+    #[test]
+    fn scan_depth_is_capped() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        let ok = (1..MAX_SCAN_DEPTH).map(|i| format!("g{i}")).collect::<Vec<_>>().join("/");
+        put_theme(&base, &format!("{ok}/at-cap"), "at-cap");
+        put_theme(&base, &format!("{ok}/g/too-deep"), "too-deep");
+        let listed = list_in(&base);
+        assert_eq!(listed.iter().map(|l| l.folder.as_str()).collect::<Vec<_>>(), ["at-cap"]);
+        assert!(load_in(&base, "at-cap").is_ok());
+        assert!(matches!(load_in(&base, "too-deep"), Err(LoadError::NotInstalled(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_grouping_folder_is_not_followed() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        put_theme(&t.0, "outside/out", "out");
+        fs::create_dir_all(themes_dir_in(&base)).unwrap();
+        std::os::unix::fs::symlink(themes_dir_in(&t.0).join("outside"), themes_dir_in(&base).join("link")).unwrap();
+        // A link back to the themes folder itself must not loop either.
+        std::os::unix::fs::symlink(themes_dir_in(&base), themes_dir_in(&base).join("loop")).unwrap();
+        assert!(list_in(&base).is_empty());
+        // A link to a theme folder (a developer's checkout) still works.
+        std::os::unix::fs::symlink(themes_dir_in(&t.0).join("outside/out"), themes_dir_in(&base).join("out")).unwrap();
+        assert_eq!(list_in(&base).len(), 1);
+        assert!(load_in(&base, "out").is_ok());
+    }
+
+    #[test]
+    fn reinstall_replaces_a_nested_theme_where_it_is() {
+        let t = Tmp::new();
+        let base = t.join("base");
+        let nested = put_theme(&base, "pack/t1", "t1");
+        let d = theme_folder(&t, "src");
+        write(&d, "new.txt", "n");
+        let r = install_in(&base, &d).unwrap();
+        assert!(r.replaced);
+        assert_eq!(r.dir, nested);
+        assert!(nested.join("new.txt").is_file());
+        assert!(!themes_dir_in(&base).join("t1").exists(), "no second copy at the top level");
+        assert_eq!(list_in(&base).len(), 1);
+        no_leftovers(&base);
+        // The pack folder itself is never replaced: a grouping folder named like the new id is
+        // in the way, not overwritten.
+        let base2 = t.join("base2");
+        put_theme(&base2, "t1/other", "other");
+        let e = err(install_in(&base2, &d));
+        assert!(e.contains("holds other themes"), "{e}");
+        assert!(themes_dir_in(&base2).join("t1/other/theme.json").is_file());
+        no_leftovers(&base2);
     }
 
     #[cfg(unix)]

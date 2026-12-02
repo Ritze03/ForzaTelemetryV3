@@ -7,6 +7,8 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ## 2026-12-02
 
 ### Added
+- **Themes in subfolders**: themes inside subfolders of the themes folder are found too, so
+  you can keep them sorted in folders.
 - **Install themes**: a theme can now be installed from the Overlay tab, from a .zip file or a folder.
 - **Overlay tab**: the settings are now grouped by who draws the HUD, the built-in HUD or a theme, and only the settings in use are shown.
 - **Theme page**: the theme list now sits on its own line below its name, and the note about network access shows when you hover the switch.

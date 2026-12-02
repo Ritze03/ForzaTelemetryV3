@@ -96,7 +96,7 @@ In short: the overlay thread owns a `WebHub` and a `Supervisor` (`src/htmltheme/
 | Where | JSON | Meaning |
 |---|---|---|
 | `OverlayConfig::renderer` (`config.rs`) | `overlay.renderer`: `"Internal"` (default) or `"Html"` | Which renderer draws the HUD. `Internal` never starts a helper. |
-| `OverlayConfig::theme` | `overlay.theme`: a theme id, default `"example"` (`DEFAULT_THEME_ID`) | Which installed theme (`<app data>/themes/<id>/`). |
+| `OverlayConfig::theme` | `overlay.theme`: a theme id, default `"example"` (`DEFAULT_THEME_ID`) | Which installed theme (`<app data>/themes/<id>/`, or the folder of that name in a subfolder, D114). |
 | `AppConfig::theme_network` | top-level `theme_network`: array of theme ids | The themes the user allowed to use the network (D15). |
 
 Old configs load unchanged (all three have `serde(default)`; tested in
@@ -215,7 +215,7 @@ way has the same checks: the **Install theme…** / **Install from folder…** b
 see the "Install theme…" row in `overlay.md` for the flow, the non-blocking rule and the why), a
 `.zip` or folder **dropped on the window** while the Theme page is shown (X11 and Windows only:
 winit 0.30 has no file drop on Wayland), and `--install-theme <folder or .zip>` on the command line.
-Copying a folder into `<app data>/themes/` by hand also works (**Refresh**).
+Copying a folder into `<app data>/themes/` by hand also works (**Refresh**), also into a subfolder of it (D114, below).
 
 What `install_in` does, found by reading it for D113 and unchanged: it validates, copies into a
 staging folder next to the themes (`.installing-…`, same filesystem), validates the staged copy and
@@ -232,6 +232,41 @@ file or folder, with the same caps. The folder name is the manifest `id`, which 
 lower-case letters, digits and `-`/`_`, so a hostile id cannot name a path either. Nothing in the
 install runs the theme's JavaScript; it runs only when the theme is chosen and the overlay draws it,
 with the network off unless the user switches it on for that id (a new install never does).
+
+### Themes in subfolders of the themes folder (D114, 2026-12-02)
+
+The user asked: "Make the program search subfolders in the theme directory aswell." A theme may
+sit in a grouping folder (`themes/my-pack/cool/theme.json`, up to four levels below `themes/`) and
+works everywhere a top-level one does: the picker, loading, the overlay, test mode, the settings
+page. One scan (`walk` / `theme_dirs` in `htmltheme/mod.rs`, std only) feeds both `list_in` and
+`load_in`, so the list and a lookup by id always agree; everything else already takes the `Theme`
+(with its `dir`) from `load` / `resolve`, so no other code builds `themes/<id>` itself.
+
+- **A folder with a `theme.json` is a theme and is not entered; a folder without one is a grouping
+  folder and is entered.** *Why:* a theme's own subfolders are its assets, and a stray
+  `theme.json` in them (a bundled sample, a vendored library) must not turn up as a second theme.
+  This changes one thing: a direct child with no `theme.json` used to be listed as an invalid
+  theme ("there is no theme.json…"); it is now a grouping folder and, when it holds no theme,
+  silently yields nothing.
+- **The id rule is unchanged:** the manifest `id` must equal the name of the folder that holds the
+  `theme.json`, wherever that folder is. (The saved settings, network permission and `overlay.theme`
+  all key on the id alone, so nothing about the path leaks into them.)
+- **Duplicate ids: the top level wins, then the first path in sorted order.** The others are listed
+  as invalid ("is already used by the theme in …, which is used instead") and cannot be chosen.
+  *Why:* two themes behind one id cannot both be what `overlay.theme` means, and a rule that only
+  looks at the path order makes the result the same on every start and the same in the list and in
+  `load_in` (which tries `themes/<id>` first, as a fast path that is also the top-level-wins rule).
+- **Skipped at every level:** folders starting with "." (a half-finished install), plain files, and
+  symbolic links to a folder without a `theme.json` of their own (not followed, so a link cannot
+  lead the scan out of the themes folder or loop). A symlinked *theme* folder (a developer's
+  checkout linked in) still works, as before. The depth cap (`MAX_SCAN_DEPTH` = 4; a direct child is
+  level 1) bounds the scan.
+- **Install still puts a new theme at the top level, but an existing theme of the same id is
+  replaced where it is** (`finish`, via `find_dir`). *Why:* installing an update over a theme the
+  user had filed in a pack must not create a second copy that shadows it (top level wins) or that
+  the list marks invalid. If a *grouping* folder at the top level already has the new theme's id as
+  its name and holds other themes, the install is refused ("the folder … holds other themes and is
+  in the way…"): replacing it would delete them.
 
 ### The shipped themes
 

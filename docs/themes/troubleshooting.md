@@ -75,7 +75,8 @@ a reload:
 
 ## My theme is not in the list
 
-- It has to be in the **themes folder**: `<app data>/themes/<id>/theme.json`. The Theme page's
+- It has to be in the **themes folder**: `<app data>/themes/<id>/theme.json`, or in a subfolder of
+  it (`themes/my-pack/<id>/theme.json`; the folder holding `theme.json` is named like the `id`). The Theme page's
   **Open themes folder** button opens it; **Refresh** reads the list again.
 - Install it with the Theme page's **Install theme…** (a `.zip`) or **Install from folder…** button,
   or with `forza-telemetry --install-theme ./my-theme`, instead of copying: both check it and tell
