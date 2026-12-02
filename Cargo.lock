@@ -1935,6 +1935,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "bzip2",
+ "calloop 0.14.5",
  "csv",
  "dirs",
  "eframe",
@@ -1976,6 +1977,7 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

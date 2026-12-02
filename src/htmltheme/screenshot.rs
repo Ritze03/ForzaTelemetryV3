@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
+use super::calloop::{channel, EventLoop};
 
 use super::data::{ThemeFrame, UserSettings};
 use super::fake::{self, Scenario};

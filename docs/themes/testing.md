@@ -212,6 +212,15 @@ machine, so a screenshot of your theme is the same everywhere.
 able to work without the game; the real data is big and differs from machine to machine. It also
 keeps the shipped example's screenshot unchanged.
 
+## On Windows (experimental)
+
+The flags work in a console on Windows too: `forza-telemetry.exe --help`, `--install-theme`,
+`--test-overlay`, `--screenshot` (the app is a window program, so it joins the console it was
+started from to print; if you start it from a shortcut there is nothing to print to). The
+`--test-overlay` and `--screenshot` flags need the `forza-web.exe` helper next to the app and the
+Chromium runtime (the Theme page installs it); Windows support is **untested**, so expect rough
+edges and tell us what you see. Details: `docs/features/themes.md`, "Windows (I19)".
+
 ## When something goes wrong
 
 Every problem prints one clear line, and nothing is left half-done: no partly written PNG, no

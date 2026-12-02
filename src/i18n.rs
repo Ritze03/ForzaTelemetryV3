@@ -1513,7 +1513,7 @@ fn de(s: &str) -> Option<&'static str> {
             => "Der Testmodus wurde mit einem Fehler beendet. Starte die App in einem Terminal, um den Grund zu sehen.",
         "by" => "von",
         "Test mode could not be started:" => "Der Testmodus konnte nicht gestartet werden:",
-        "HTML themes are not available on this system yet." => "HTML-Themes sind auf diesem System noch nicht verfügbar.",
+        "HTML themes are experimental and untested on Windows." => "HTML-Themes sind unter Windows experimentell und ungetestet.",
         "The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."
             => "Die HUD-Seiten (Fahranzeige, Rennen / Drift, Benachrichtigungen) gehören zum internen Renderer.",
         "The built-in HUD is drawn. Choose HTML Renderer to draw the HUD with a theme."

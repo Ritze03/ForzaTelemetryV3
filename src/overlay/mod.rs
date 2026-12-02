@@ -26,7 +26,7 @@ mod pacing;
 mod render;
 #[cfg(target_os = "linux")]
 mod wayland;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod web;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -194,7 +194,6 @@ pub struct OverlayOptions {
     pub coop: Option<crate::coop::CoopReader>,
     /// Where the overlay thread publishes what its HTML theme is doing (`OverlayHandle::theme_status`
     /// hands the same handle out). One per spawn; both backends of an `Auto` spawn share it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the Windows overlay has no HTML theme
     pub theme_status: crate::htmltheme::ThemeStatus,
 }
 

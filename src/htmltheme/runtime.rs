@@ -36,20 +36,41 @@ use sha2::{Digest, Sha256};
 
 /// The CEF release the helper is built against; the runtime must be exactly this one.
 pub const CEF_VERSION: &str = "158.0.6";
-const ARCHIVE_URL: &str = "https://cef-builds.spotifycdn.com/cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2";
-const ARCHIVE_SIZE: u64 = 339_902_305;
+
+// Linux: the `linux64_minimal` archive.
+const LINUX_URL: &str = "https://cef-builds.spotifycdn.com/cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2";
+const LINUX_SIZE: u64 = 339_902_305;
 /// SHA-256 of the archive, computed from the archive downloaded in the spike (whose SHA-1,
 /// `ec558d6b418d5e31c8ee630f53c3983128d1cbe0`, equals the one in the CEF build index).
-const ARCHIVE_SHA256: &str = "c0bac72cf0bc15e49940d5e59768c6c83f5a0b883e7ae01b025bf3bb6963db07";
+const LINUX_SHA256: &str = "c0bac72cf0bc15e49940d5e59768c6c83f5a0b883e7ae01b025bf3bb6963db07";
 /// Free space needed on top of the archive itself: the unstripped `libcef.so` (1.49 GB) plus the
 /// small files, with room for the stripped copy being written. Measured peak: see the docs.
-const UNPACK_PEAK_BYTES: u64 = 1_600_000_000;
+const LINUX_UNPACK_PEAK_BYTES: u64 = 1_600_000_000;
+
+// Windows (I19): the `windows64_minimal` archive of the SAME build. Downloaded once and read, not
+// run (nobody could run it): its SHA-1, `2abb78fcd3b07ea0fb2014e3867a0902f19f1731`, equals the
+// `<archive>.sha1` the CEF server publishes next to it. Its `libcef.dll` carries no debug info (a
+// 302 MB file; the symbols are not in the minimal archive), so there is nothing to strip.
+const WINDOWS_URL: &str = "https://cef-builds.spotifycdn.com/cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_windows64_minimal.tar.bz2";
+const WINDOWS_SIZE: u64 = 180_965_986;
+const WINDOWS_SHA256: &str = "1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a";
+/// What the kept files add up to (349 MB) with room: no strip step, so no second copy of the library.
+const WINDOWS_UNPACK_PEAK_BYTES: u64 = 400_000_000;
+
+/// The pins of this platform. (Both sets are always compiled so a test on either platform can check
+/// both.)
+const ARCHIVE_URL: &str = if cfg!(windows) { WINDOWS_URL } else { LINUX_URL };
+const ARCHIVE_SIZE: u64 = if cfg!(windows) { WINDOWS_SIZE } else { LINUX_SIZE };
+const ARCHIVE_SHA256: &str = if cfg!(windows) { WINDOWS_SHA256 } else { LINUX_SHA256 };
+const UNPACK_PEAK_BYTES: u64 = if cfg!(windows) { WINDOWS_UNPACK_PEAK_BYTES } else { LINUX_UNPACK_PEAK_BYTES };
+/// The runtime's main library: what `host::find_runtime` and `status` look for.
+pub const LIB_NAME: &str = if cfg!(windows) { "libcef.dll" } else { "libcef.so" };
 
 /// Which files of the archive the helper needs, and where they go in the runtime folder (the
 /// layout the helper is started with: everything flat, `locales/` below). Tested one by one in
 /// the spike; `chrome-sandbox` is kept for the sandbox step (I23), the rest (swiftshader, the 200 %
 /// pak, 219 other locales, `include/`, ...) is skipped without being written.
-const NEEDED: &[(&str, &str, bool)] = &[
+const LINUX_NEEDED: &[(&str, &str, bool)] = &[
     ("Release/libcef.so", "libcef.so", true),
     ("Release/chrome-sandbox", "chrome-sandbox", true),
     ("Release/v8_context_snapshot.bin", "v8_context_snapshot.bin", false),
@@ -58,6 +79,23 @@ const NEEDED: &[(&str, &str, bool)] = &[
     ("Resources/chrome_100_percent.pak", "chrome_100_percent.pak", false),
     ("Resources/locales/en-US.pak", "locales/en-US.pak", false),
 ];
+
+/// Windows: the same set by the same rule (what the README of the archive calls required, plus the
+/// resource files), `chrome_elf.dll` instead of `chrome-sandbox`, and `d3dcompiler_47.dll` (the
+/// README advises the bundled one over the system's, for the day someone runs the helper with the
+/// GPU on). Skipped, as on Linux: SwANGLE (`vk_swiftshader.dll`, `vulkan-1.dll`), the 200 % pak,
+/// `dxcompiler.dll` (WebGPU), the other locales, `libcef.lib`, `bootstrap*.exe`, the headers.
+const WINDOWS_NEEDED: &[(&str, &str, bool)] = &[
+    ("Release/libcef.dll", "libcef.dll", true),
+    ("Release/chrome_elf.dll", "chrome_elf.dll", true),
+    ("Release/d3dcompiler_47.dll", "d3dcompiler_47.dll", true),
+    ("Release/v8_context_snapshot.bin", "v8_context_snapshot.bin", false),
+    ("Resources/icudtl.dat", "icudtl.dat", false),
+    ("Resources/resources.pak", "resources.pak", false),
+    ("Resources/chrome_100_percent.pak", "chrome_100_percent.pak", false),
+    ("Resources/locales/en-US.pak", "locales/en-US.pak", false),
+];
+const NEEDED: &[(&str, &str, bool)] = if cfg!(windows) { WINDOWS_NEEDED } else { LINUX_NEEDED };
 
 /// Written last into the runtime folder; its presence (with the right version) is what "Ready" means.
 pub const MARKER: &str = "forza-runtime.json";
@@ -207,7 +245,7 @@ fn status_for(base: &Path, version: &str) -> Status {
     if dir.exists() {
         return match read_marker(&dir) {
             Some(m) if m.version != version => Status::WrongVersion { found: m.version },
-            Some(m) if dir.join("libcef.so").is_file() || !cfg!(target_os = "linux") => Status::Ready { version: m.version },
+            Some(m) if dir.join(LIB_NAME).is_file() || !cfg!(any(target_os = "linux", windows)) => Status::Ready { version: m.version },
             _ => Status::Partial,
         };
     }
@@ -952,9 +990,24 @@ mod tests {
         assert_eq!(v.split_once('+').map(|(_, c)| c), Some(CEF_VERSION), "Cargo.lock has cef {v}");
         let toml = include_str!("../../crates/forza-web/Cargo.toml");
         assert!(toml.contains("cef = { version = \"="), "the helper pins an exact cef version");
-        assert!(ARCHIVE_URL.starts_with("https://") && ARCHIVE_URL.contains(&format!("cef_binary_{CEF_VERSION}+")) && ARCHIVE_URL.ends_with("_linux64_minimal.tar.bz2"));
-        assert_eq!(ARCHIVE_SHA256.len(), 64);
-        assert!(ARCHIVE_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Both platforms' pins, whichever this build is for.
+        for (url, suffix, sha, size, needed, lib) in [
+            (LINUX_URL, "_linux64_minimal.tar.bz2", LINUX_SHA256, LINUX_SIZE, LINUX_NEEDED, "libcef.so"),
+            (WINDOWS_URL, "_windows64_minimal.tar.bz2", WINDOWS_SHA256, WINDOWS_SIZE, WINDOWS_NEEDED, "libcef.dll"),
+        ] {
+            assert!(url.starts_with("https://cef-builds.spotifycdn.com/") && url.contains(&format!("cef_binary_{CEF_VERSION}+")) && url.ends_with(suffix), "{url}");
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(size > 100_000_000 && size < 1_000_000_000);
+            assert!(needed.iter().any(|(a, d, _)| *a == format!("Release/{lib}") && *d == lib), "{lib} must be kept");
+            assert!(needed.iter().any(|(_, d, _)| *d == "locales/en-US.pak") && needed.iter().any(|(_, d, _)| *d == "icudtl.dat"));
+            assert!(needed.iter().all(|(a, d, _)| a.starts_with("Release/") || a.starts_with("Resources/") && !d.starts_with('/') && !d.contains("..")));
+        }
+        // The same build: both URLs name the same CEF + Chromium version.
+        let stem = |u: &str| u.split_once("cef_binary_").and_then(|(_, r)| r.split_once('_')).map(|(v, _)| v.to_string());
+        assert_eq!(stem(LINUX_URL), stem(WINDOWS_URL));
+        assert_ne!(LINUX_SHA256, WINDOWS_SHA256);
+        assert_eq!((ARCHIVE_URL, ARCHIVE_SIZE, ARCHIVE_SHA256, LIB_NAME), if cfg!(windows) { (WINDOWS_URL, WINDOWS_SIZE, WINDOWS_SHA256, "libcef.dll") } else { (LINUX_URL, LINUX_SIZE, LINUX_SHA256, "libcef.so") });
     }
 
     #[test]

@@ -1231,7 +1231,6 @@ impl ForzaApp {
 
     /// What the overlay's HTML theme is doing (the Theme page shows it); `Off` without an overlay.
     pub fn theme_state(&self) -> crate::htmltheme::ThemeState {
-        #[cfg(target_os = "linux")]
         if let Some(h) = &self.overlay.handle {
             return h.theme_status().lock().map(|g| g.clone()).unwrap_or_default();
         }

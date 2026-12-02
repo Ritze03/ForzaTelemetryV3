@@ -8,7 +8,8 @@
 use std::cell::RefCell;
 use std::ffi::c_int;
 use std::io::Write;
-use std::os::fd::{FromRawFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -32,18 +33,18 @@ pub enum Msg {
 /// never interleaved with another; the queue is bounded and a full queue drops the line, so
 /// Chromium's threads never wait for the app. Frame notices are coalesced: at most one is queued.
 pub enum Out {
+    /// Linux only (the Windows helper has theme mode only).
+    #[cfg(unix)]
     Bytes(RawFd),
     Lines { tx: SyncSender<Msg>, frame_queued: Arc<AtomicBool> },
 }
 
 impl Out {
-    /// `fd` is a private copy of the original stdout (close-on-exec, so no Chromium child has it).
-    pub fn lines(fd: RawFd) -> Self {
+    /// `file` is a private copy of the original stdout (not inheritable, so no Chromium child has it).
+    pub fn lines(file: std::fs::File) -> Self {
         let (tx, rx) = sync_channel(1024);
         let frame_queued = Arc::new(AtomicBool::new(false));
         let q = frame_queued.clone();
-        // SAFETY: `fd` is ours alone (a dup made at start-up) and is handed to the file.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
         std::thread::spawn(move || writer(rx, file, q));
         Out::Lines { tx, frame_queued }
     }
@@ -52,6 +53,7 @@ impl Out {
     pub fn frame(&self) {
         match self {
             // SAFETY: a one-byte write to a valid fd; EAGAIN (pipe full: the app is behind) is fine.
+            #[cfg(unix)]
             Out::Bytes(fd) => unsafe {
                 if *fd >= 0 {
                     libc::write(*fd, [1u8].as_ptr().cast(), 1);
@@ -67,8 +69,12 @@ impl Out {
 
     /// One message line (no-op in phase A mode, where the pipe is not a protocol).
     pub fn line(&self, line: String) {
-        if let Out::Lines { tx, .. } = self {
-            let _ = tx.try_send(Msg::Line(line));
+        match self {
+            Out::Lines { tx, .. } => {
+                let _ = tx.try_send(Msg::Line(line));
+            }
+            #[cfg(unix)]
+            Out::Bytes(_) => {}
         }
     }
 }
@@ -756,7 +762,7 @@ wrap_display_handler! {
 
         // The cursor the page wants, as one of a few names (the app draws its own pointer). A line
         // goes out only when it changes. Handled (1): CEF has no window to set it on anyway.
-        fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: std::ffi::c_ulong, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> c_int {
+        fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: sys::cef_cursor_handle_t, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> c_int {
             let name = cursor_name(type_);
             let mut cur = self.state.cursor.lock().unwrap();
             if *cur != name {

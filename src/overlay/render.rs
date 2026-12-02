@@ -53,9 +53,7 @@ pub struct Renderer {
     /// What draws the minimap an HTML theme placed ([`Renderer::frame_theme_map`]): its own HUD
     /// state and co-op layer (eased view, trails), so the built-in HUD's are never touched. The
     /// map image, the icons and the 3D objects above are shared: one season map in the GPU.
-    #[cfg(target_os = "linux")]
     theme_hud: Hud,
-    #[cfg(target_os = "linux")]
     theme_layer: CoopLayer,
 }
 
@@ -80,9 +78,7 @@ impl Renderer {
             terrain_fn: crate::maprender::store::terrain,
             mesh_fn: crate::maprender::store::road_mesh,
             nav_fn: crate::nav::view,
-            #[cfg(target_os = "linux")]
             theme_hud: Hud::default(),
-            #[cfg(target_os = "linux")]
             theme_layer: CoopLayer::default(),
         })
     }
@@ -155,7 +151,6 @@ impl Renderer {
     /// (`m.snap.cfg`, see `hud::placement`) and the inputs the theme's own data frame was built from
     /// (`m.nav`, `m.coop`: in test mode the fake ones). Needs the context current with the window
     /// surface bound; leaves GL state as `egui_glow` does (the caller resets what it needs).
-    #[cfg(target_os = "linux")]
     pub fn frame_theme_map(&mut self, size: [u32; 2], m: ThemeMap, clear: bool) -> MapOut {
         let want3d = minimap::wants_3d(&m.snap.cfg);
         if !want3d {
@@ -180,7 +175,6 @@ impl Renderer {
 
     /// The theme took its minimap away (or the theme went): give the GPU its 3D objects back and
     /// forget the eased view and the trails of that minimap.
-    #[cfg(target_os = "linux")]
     pub fn theme_map_off(&mut self) {
         self.gl3d.destroy(self.painter.gl());
         self.theme_hud = Hud::default();
@@ -190,7 +184,6 @@ impl Renderer {
 
 /// What [`Renderer::frame_theme_map`] draws: the config-carrying snapshot, the rectangle on the
 /// surface (px), the alpha of the whole map and the navigation / co-op state to draw.
-#[cfg(target_os = "linux")]
 pub struct ThemeMap<'a> {
     pub snap: &'a HudSnapshot,
     pub rect: Rect,
@@ -200,7 +193,6 @@ pub struct ThemeMap<'a> {
 }
 
 /// What a themed minimap pass reports.
-#[cfg(target_os = "linux")]
 pub struct MapOut {
     /// The view still eases, or the 3D inputs are still arriving: more frames are wanted even
     /// when no packet comes.

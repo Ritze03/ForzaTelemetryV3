@@ -8,28 +8,29 @@
 //! Per-theme settings live apart, in `<app data>/theme-settings/<id>.json`, so that updating
 //! a theme keeps them. Nothing in this module ever touches that folder.
 
-// The HTML overlay (helper, data frame) exists on Linux only, so on Windows the data code is unused.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 pub mod cli;
 pub mod data;
 #[cfg(test)]
 mod doc_check;
 // The fake data source: the test mode (`--test-overlay`, `--screenshot`) and tests.
 pub mod fake;
-#[cfg(target_os = "linux")]
 pub mod host;
 pub mod manifest;
-#[cfg(target_os = "linux")]
 pub mod page;
 pub mod runtime;
-#[cfg(target_os = "linux")]
 pub mod screenshot;
 pub mod settings;
 pub mod statics;
 #[cfg(all(test, target_os = "linux"))]
 mod settings_live;
 pub mod testmode;
+
+/// The event-loop crate the helper's channels and the page / screenshot loops use: Linux gets it
+/// re-exported by the overlay's toolkit (one instance in the build), Windows depends on it directly.
+#[cfg(target_os = "linux")]
+pub(crate) use smithay_client_toolkit::reexports::calloop;
+#[cfg(target_os = "windows")]
+pub(crate) use ::calloop;
 
 use std::fmt;
 use std::fs::{self, File};

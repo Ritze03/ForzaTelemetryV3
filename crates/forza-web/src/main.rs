@@ -18,6 +18,11 @@
 //! The same binary is also CEF's sub-process (`--type=renderer`, `--type=gpu-process`, ...):
 //! on Linux CEF re-executes the browser executable for them, `execute_process` handles that.
 
+// Windows (release): a GUI-subsystem program, so no console window can ever appear for the helper
+// or for the Chromium processes that run this same executable. The control channel is the stdin /
+// stdout pipes the app gave it, which work without a console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod browser;
 mod ctl;
 #[allow(dead_code)] // the reader half is the app's
@@ -310,41 +315,72 @@ fn main() -> std::process::ExitCode {
     };
     let theme_mode = theme_cfg.is_some();
 
-    // Our stdout is the channel to the app: keep a private close-on-exec copy (no Chromium child
-    // inherits it) and send everything else (CEF logging, panics, children) to stderr. Phase A:
-    // a non-blocking byte pipe. Theme mode: JSON lines written by a thread (blocking).
-    // SAFETY: plain fd juggling at start-up, before any thread exists.
-    let notify_fd = unsafe {
-        let fd = libc::dup(1);
-        if fd >= 0 {
-            if !theme_mode {
-                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+    // Our stdout is the channel to the app: keep a private copy that no Chromium child inherits and
+    // send everything else (CEF logging, panics, children) to stderr. Linux phase A: a non-blocking
+    // byte pipe. Theme mode: JSON lines written by a thread (blocking). Windows: theme mode only.
+    #[cfg(windows)]
+    if !theme_mode {
+        eprintln!("forza-web: on Windows only theme mode (--forza-theme-dir) is available");
+        return std::process::ExitCode::from(2);
+    }
+    #[cfg(unix)]
+    let out = {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain fd juggling at start-up, before any thread exists.
+        let notify_fd = unsafe {
+            let fd = libc::dup(1);
+            if fd >= 0 {
+                if !theme_mode {
+                    libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+                }
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        libc::dup2(2, 1);
-        fd
+            libc::dup2(2, 1);
+            fd
+        };
+        // SAFETY: `notify_fd` is ours alone (the dup made above) and is handed to the file.
+        if theme_mode && notify_fd >= 0 { browser::Out::lines(unsafe { std::fs::File::from_raw_fd(notify_fd) }) } else { browser::Out::Bytes(notify_fd) }
     };
-    let out = if theme_mode && notify_fd >= 0 { browser::Out::lines(notify_fd) } else { browser::Out::Bytes(notify_fd) };
+    #[cfg(windows)]
+    let out = match take_stdout() {
+        Some(file) => browser::Out::lines(file),
+        None => {
+            eprintln!("forza-web: no usable stdout pipe to the app");
+            return std::process::ExitCode::from(3);
+        }
+    };
 
-    let file = match std::fs::OpenOptions::new().read(true).write(true).open(&opts.shm) {
-        Ok(f) => f,
+    // The shared memory the app made: Linux a file in /dev/shm (unlinked once both sides have it
+    // mapped, so nothing stays whatever happens to either process), Windows a named file mapping
+    // (gone when the last handle closes).
+    #[cfg(unix)]
+    let mut map = {
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(&opts.shm) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("forza-web: can't open shared memory {}: {e}", opts.shm.display());
+                return std::process::ExitCode::from(3);
+            }
+        };
+        // SAFETY: the app created the file with `proto::FILE_SIZE` bytes and keeps it until we exit.
+        let map = match unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) } {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("forza-web: can't map shared memory: {e}");
+                return std::process::ExitCode::from(3);
+            }
+        };
+        let _ = std::fs::remove_file(&opts.shm);
+        map
+    };
+    #[cfg(windows)]
+    let mut map = match proto::win::Mapping::open(&opts.shm.to_string_lossy()) {
+        Ok(m) => m,
         Err(e) => {
             eprintln!("forza-web: can't open shared memory {}: {e}", opts.shm.display());
             return std::process::ExitCode::from(3);
         }
     };
-    // SAFETY: the app created the file with `proto::FILE_SIZE` bytes and keeps it until we exit.
-    let mut map = match unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) } {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("forza-web: can't map shared memory: {e}");
-            return std::process::ExitCode::from(3);
-        }
-    };
-    // Both sides have it mapped now: unlink the name so nothing is left in /dev/shm whatever
-    // happens to either process (a crash, a SIGKILL of the app).
-    let _ = std::fs::remove_file(&opts.shm);
     // SAFETY: the mapping lives until the end of main, after CEF has shut down.
     let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
     shm.init(std::process::id());
@@ -471,4 +507,33 @@ fn main() -> std::process::ExitCode {
         let _ = std::fs::remove_dir_all(&opts.profile);
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Windows: a private, non-inheritable copy of the stdout pipe (the channel to the app); the
+/// process's own stdout becomes stderr, so what Chromium or a panic prints never lands in the
+/// protocol, and the original handle is closed so the copy is the only one holding the pipe.
+#[cfg(windows)]
+fn take_stdout() -> Option<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain handle calls at start-up, before any thread exists; the duplicate is ours alone.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let me = GetCurrentProcess();
+        let mut dup: HANDLE = std::ptr::null_mut();
+        if DuplicateHandle(me, out, me, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 || dup.is_null() {
+            return None;
+        }
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        SetStdHandle(STD_OUTPUT_HANDLE, err);
+        if err != out {
+            CloseHandle(out);
+        }
+        Some(std::fs::File::from_raw_handle(dup))
+    }
 }

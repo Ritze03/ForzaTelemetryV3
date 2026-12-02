@@ -18,7 +18,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
+use super::calloop::{channel, EventLoop};
 
 pub use super::host::Layout;
 use super::host::{Host, HostEvent, Page, PageCursor, PageFrame, READY_TIMEOUT};

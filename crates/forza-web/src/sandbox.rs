@@ -13,7 +13,14 @@
 //! the new namespace (Ubuntu 23.10+'s AppArmor restriction) fails there. Nothing is installed or
 //! changed on the machine.
 
+//! **Windows:** Chromium's sandbox there needs the "bootstrap" build model of CEF 158 (the helper
+//! built as a client DLL that `bootstrap.exe` loads, with the sandbox linked in); the helper is a
+//! plain executable, so there it runs **without** the sandbox and says so in `ready` (`off` + the
+//! reason), which the app shows on the Theme page. `docs/features/themes.md`, "Windows (I19)".
+
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +28,7 @@ pub enum Kind {
     /// Unprivileged user namespaces (+ pid / net namespaces, seccomp-bpf on top).
     Namespace,
     /// A root-owned setuid `chrome-sandbox` next to the helper binary.
+    #[cfg_attr(windows, allow(dead_code))] // Linux only
     Setuid,
     Off,
 }
@@ -42,6 +50,7 @@ pub struct Decision {
 }
 
 impl Decision {
+    #[cfg_attr(windows, allow(dead_code))] // Linux only
     fn on(kind: Kind) -> Self {
         Self { kind, why: String::new() }
     }
@@ -56,22 +65,30 @@ pub fn decide(flags: &[String]) -> Decision {
     if flags.iter().any(|f| f == "no-sandbox") {
         return Decision::off("the no-sandbox flag was given (FORZA_WEB_FLAGS)");
     }
-    // Chromium refuses a sandbox for root (and exits); nothing to probe.
-    if unsafe { libc::geteuid() } == 0 {
-        return Decision::off("the helper runs as root, which Chromium does not sandbox");
+    #[cfg(windows)]
+    {
+        Decision::off("on Windows the helper is a plain executable, and Chromium's sandbox there needs the bootstrap build of it (not built yet)")
     }
-    let ns = match probe_userns() {
-        Ok(()) => return Decision::on(Kind::Namespace),
-        Err(e) => e,
-    };
-    if setuid_helper_usable() {
-        return Decision::on(Kind::Setuid);
+    #[cfg(unix)]
+    {
+        // Chromium refuses a sandbox for root (and exits); nothing to probe.
+        if unsafe { libc::geteuid() } == 0 {
+            return Decision::off("the helper runs as root, which Chromium does not sandbox");
+        }
+        let ns = match probe_userns() {
+            Ok(()) => return Decision::on(Kind::Namespace),
+            Err(e) => e,
+        };
+        if setuid_helper_usable() {
+            return Decision::on(Kind::Setuid);
+        }
+        Decision::off(format!(
+            "unprivileged user namespaces are not available here ({ns}) and there is no setuid chrome-sandbox next to the helper"
+        ))
     }
-    Decision::off(format!(
-        "unprivileged user namespaces are not available here ({ns}) and there is no setuid chrome-sandbox next to the helper"
-    ))
 }
 
+#[cfg(unix)]
 /// `chrome-sandbox` next to our own executable, as Chromium wants it: root-owned, setuid, others
 /// may execute (`SetuidSandboxHost`, 4755). Never created by us: that needs root.
 fn setuid_helper_usable() -> bool {
@@ -79,10 +96,12 @@ fn setuid_helper_usable() -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o4001 == 0o4001)
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+#[cfg(unix)]
 /// Write `text` to `path` with raw syscalls (the forked child must not allocate).
 unsafe fn put(path: &CString, text: &[u8]) -> bool {
     let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
@@ -94,6 +113,7 @@ unsafe fn put(path: &CString, text: &[u8]) -> bool {
     ok
 }
 
+#[cfg(unix)]
 /// The user-namespace probe. `Err` says which step failed, with the OS error.
 fn probe_userns() -> Result<(), String> {
     // Everything the child needs is built before the fork: it may only make plain syscalls.

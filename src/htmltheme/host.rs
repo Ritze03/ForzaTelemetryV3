@@ -18,8 +18,10 @@
 //! command.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -27,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use super::calloop::channel::Sender;
 
 use super::manifest::DataKind;
 use super::settings::{self, Settings};
@@ -218,7 +220,9 @@ pub fn find_helper() -> Result<PathBuf, String> {
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let dir = exe.parent().ok_or("no exe dir")?;
-    [dir.join("forza-web"), dir.join("../release/forza-web")]
+    // `forza-web.exe` on Windows (`EXE_SUFFIX`).
+    let name = format!("forza-web{}", std::env::consts::EXE_SUFFIX);
+    [dir.join(&name), dir.join("../release").join(&name)]
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| helper_not_found(&exe))
@@ -262,10 +266,11 @@ fn resolve_runtime(explicit: Option<PathBuf>, base: &std::path::Path) -> Result<
             };
         }
     };
-    if dir.join("libcef.so").is_file() {
+    if dir.join(runtime::LIB_NAME).is_file() {
         Ok(dir)
     } else {
-        Err(tr("the Chromium runtime is missing (no libcef.so in {dir})").replace("{dir}", &dir.display().to_string()))
+        // The translated sentence names `libcef.so`; on Windows the file is `libcef.dll`.
+        Err(tr("the Chromium runtime is missing (no libcef.so in {dir})").replace("libcef.so", runtime::LIB_NAME).replace("{dir}", &dir.display().to_string()))
     }
 }
 
@@ -273,16 +278,21 @@ fn resolve_runtime(explicit: Option<PathBuf>, base: &std::path::Path) -> Result<
 /// `disable-gpu`. *Why the default:* it halves the helper's CPU and keeps it off the GPU the game
 /// is using (measured in the spike, "Flags and settings the helper ends up with").
 ///
-/// `ozone-platform=headless` is added unless `FORZA_WEB_FLAGS` names a platform itself: the helper
+/// On Linux `ozone-platform=headless` is added unless `FORZA_WEB_FLAGS` names a platform itself: the helper
 /// draws offscreen and needs no display connection (the screenshot mode has none to give). *Why for
 /// the overlay too (I23):* with the Wayland platform Chromium leaves the **GPU process without its
 /// seccomp filter** (measured: `Seccomp: 0`, against `2` with the headless platform), so the
 /// default keeps every process of the helper inside the sandbox. Picture and CPU are the same
 /// (spike: "no effect"; I23: same pixels in headless sway).
 fn chromium_flags() -> String {
-    with_headless_ozone(std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string()))
+    let flags = std::env::var("FORZA_WEB_FLAGS").unwrap_or_else(|_| "disable-gpu".to_string());
+    // Windows has no ozone platform to choose (Chromium draws with its own, windowless here).
+    #[cfg(target_os = "linux")]
+    let flags = with_headless_ozone(flags);
+    flags
 }
 
+#[cfg(target_os = "linux")]
 fn with_headless_ozone(flags: String) -> String {
     if flags.split(',').any(|f| f.starts_with("ozone-platform=")) {
         flags
@@ -301,9 +311,118 @@ fn profile_root() -> PathBuf {
     crate::config::app_data_dir().join("web-profile")
 }
 
+#[cfg(unix)]
 pub(super) fn pid_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists. EPERM = it exists, but is not ours.
     unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// Windows: the process can be opened and has not exited (a reused pid reads as alive, which only
+/// costs a stale folder, like on Linux). Access denied = it exists, but is not ours.
+#[cfg(windows)]
+pub(super) fn pid_alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: plain calls; the handle is closed again.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        !ok || code == STILL_ACTIVE
+    }
+}
+
+/// Windows: one job object for every helper this process starts, set to kill all its processes when
+/// the last handle closes (which is when the app ends, however it ends). Chromium's own child
+/// processes join their parent's job, so none can outlive the app: the Windows counterpart of the
+/// helper noticing its stdin close, for the case that nobody gets to say `quit` (a crash, a kill).
+#[cfg(windows)]
+fn assign_to_kill_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // The handle is kept for the life of the process (an address, so the static is `Send`); 0 = could not be made.
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| {
+        // SAFETY: plain calls; `info` is a zeroed plain-data struct of the size passed.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size) == 0 {
+                return 0;
+            }
+            job as usize
+        }
+    });
+    if job == 0 {
+        eprintln!("overlay: theme helper: no job object, the helper is not tied to the app's lifetime (it still ends when its stdin closes)");
+        return;
+    }
+    // SAFETY: the job handle is valid for the process's life; the child handle is held by `child`.
+    if unsafe { AssignProcessToJobObject(job as *mut std::ffi::c_void, child.as_raw_handle()) } == 0 {
+        eprintln!("overlay: theme helper: could not put the helper in the job object: {}", io::Error::last_os_error());
+    }
+}
+
+/// The shared memory of one helper, as the app holds it: on Linux a file in `/dev/shm` mapped with
+/// `memmap2` (the helper unlinks it once it has mapped it too), on Windows a named file mapping
+/// backed by the page file (`proto::win`). Both are `FILE_SIZE` bytes and carry the same layout.
+#[cfg(unix)]
+type Mapped = memmap2::MmapMut;
+#[cfg(windows)]
+type Mapped = proto::win::Mapping;
+
+/// The name the helper is given (`--forza-shm=`): a path on Linux, a mapping name on Windows (`Local\`
+/// = this login session only).
+#[cfg(unix)]
+fn shm_name(n: u32) -> String {
+    format!("/dev/shm/forza-web-{}-{n}", std::process::id())
+}
+#[cfg(windows)]
+fn shm_name(n: u32) -> String {
+    format!("Local\\forza-web-{}-{n}", std::process::id())
+}
+
+#[cfg(unix)]
+fn create_shm(name: &str) -> Result<Mapped, String> {
+    let shm_path = PathBuf::from(name);
+    // `create_new` (O_EXCL) + O_NOFOLLOW: the name is predictable and /dev/shm is a
+    // world-writable sticky directory, so never open something somebody else put there. A
+    // leftover of ours (an app with the same pid that was SIGKILLed before the helper
+    // unlinked it) is removed once and the creation retried.
+    let open_new = || OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&shm_path);
+    let file = match open_new() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&shm_path);
+            open_new()
+        }
+        r => r,
+    }
+    .map_err(|e| format!("{} {}: {e}", tr("shared memory"), shm_path.display()))?;
+    let cleanup = |e: String| {
+        let _ = std::fs::remove_file(&shm_path);
+        e
+    };
+    file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("{}: {e}", tr("shared memory size"))))?;
+    // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
+    unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }.map_err(|e| cleanup(format!("mmap: {e}")))
+}
+
+#[cfg(windows)]
+fn create_shm(name: &str) -> Result<Mapped, String> {
+    proto::win::Mapping::create(name).map_err(|e| format!("{} {name}: {e}", tr("shared memory")))
 }
 
 /// Remove `web-profile/<pid>-<n>` folders of apps that are gone (a SIGKILLed app cannot clean up
@@ -514,9 +633,11 @@ struct Shared {
 /// One running `forza-web`. See the module doc.
 pub struct Host {
     child: Child,
+    /// The shared file in `/dev/shm`, removed on drop (Linux; a Windows mapping has no file).
+    #[cfg(unix)]
     shm_path: PathBuf,
     profile: PathBuf,
-    _map: memmap2::MmapMut,
+    _map: Mapped,
     pub shm: proto::Shm,
     out: Arc<Outbox>,
     shared: Arc<Shared>,
@@ -589,36 +710,24 @@ impl Host {
         let helper = find_helper()?;
         let runtime = find_runtime()?;
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let shm_path = PathBuf::from(format!("/dev/shm/forza-web-{}-{n}", std::process::id()));
-        // `create_new` (O_EXCL) + O_NOFOLLOW: the name is predictable and /dev/shm is a
-        // world-writable sticky directory, so never open something somebody else put there. A
-        // leftover of ours (an app with the same pid that was SIGKILLed before the helper
-        // unlinked it) is removed once and the creation retried.
-        let open_new = || OpenOptions::new().read(true).write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&shm_path);
-        let file = match open_new() {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&shm_path);
-                open_new()
-            }
-            r => r,
-        }
-        .map_err(|e| format!("{} {}: {e}", tr("shared memory"), shm_path.display()))?;
+        let shm_name = shm_name(n);
+        #[cfg(unix)]
+        let shm_path = PathBuf::from(&shm_name);
+        let mut map = create_shm(&shm_name)?;
         let profile = profile_root().join(format!("{}-{n}", std::process::id()));
         let cleanup = |e: String| {
+            #[cfg(unix)]
             let _ = std::fs::remove_file(&shm_path);
             let _ = std::fs::remove_dir_all(&profile);
             e
         };
         remove_stale_profiles();
         std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("{} {}: {e}", tr("profile folder"), profile.display())))?;
-        file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("{}: {e}", tr("shared memory size"))))?;
-        // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
-        let mut map = unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }.map_err(|e| cleanup(format!("mmap: {e}")))?;
         // SAFETY: `map` lives as long as `shm` (both are fields of the host; the map is never moved out).
         let shm = unsafe { proto::Shm::from_ptr(map.as_mut_ptr()) };
 
         let mut cmd = Command::new(&helper);
-        cmd.arg(format!("--forza-shm={}", shm_path.display()))
+        cmd.arg(format!("--forza-shm={shm_name}"))
             .arg(format!("--forza-size={}x{}", size[0], size[1]))
             .arg(format!("--forza-profile={}", profile.display()))
             .arg(format!("--forza-runtime={}", runtime.display()))
@@ -643,14 +752,30 @@ impl Host {
         if screenshot {
             cmd.arg("--forza-report-delivery");
         }
-        // libcef.so is linked at build time, so the loader must find it: the runtime folder first.
-        let mut ld = runtime.clone().into_os_string();
-        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
-            ld.push(":");
-            ld.push(old);
+        // libcef is linked at build time, so the loader must find it: the runtime folder first
+        // (`LD_LIBRARY_PATH` on Linux; on Windows the DLL search includes `PATH`, and this puts the
+        // folder in front, so `libcef.dll` and `chrome_elf.dll` are found without being next to the
+        // helper).
+        #[cfg(unix)]
+        {
+            let mut ld = runtime.clone().into_os_string();
+            if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
+                ld.push(":");
+                ld.push(old);
+            }
+            cmd.env("LD_LIBRARY_PATH", ld);
         }
-        cmd.env("LD_LIBRARY_PATH", ld);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let old = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(std::iter::once(runtime.clone()).chain(std::env::split_paths(&old))).unwrap_or(old);
+            cmd.env("PATH", path);
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: the app has no console, and none may pop up
+        }
         let mut child = cmd.spawn().map_err(|e| cleanup(format!("{} {}: {e}", tr("starting"), helper.display())))?;
+        #[cfg(windows)]
+        assign_to_kill_job(&child);
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -688,6 +813,7 @@ impl Host {
         }
         Ok(Self {
             child,
+            #[cfg(unix)]
             shm_path,
             profile,
             _map: map,
@@ -860,6 +986,7 @@ impl Drop for Host {
         } else {
             self.out.close();
         }
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.shm_path);
         // The helper removes its profile folder itself on a clean exit; a killed one cannot.
         let _ = std::fs::remove_dir_all(&self.profile);
@@ -1433,12 +1560,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(resolve_runtime(None, &t.0).unwrap_err().contains("is not installed"));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("libcef.so"), b"x").unwrap();
+        std::fs::write(dir.join(super::super::runtime::LIB_NAME), b"x").unwrap();
         let e = resolve_runtime(None, &t.0).unwrap_err();
         assert!(e.contains("the Chromium runtime is not installed") && e.contains("web-runtime"), "{e}");
         // the same folder named explicitly is taken as it is (a development folder has no marker)
         assert_eq!(resolve_runtime(Some(dir.clone()), &t.0).unwrap(), dir);
-        assert!(resolve_runtime(Some(t.0.clone()), &t.0).unwrap_err().contains("no libcef.so"));
+        assert!(resolve_runtime(Some(t.0.clone()), &t.0).unwrap_err().contains(&format!("no {}", super::super::runtime::LIB_NAME)));
         // a marker of another version is refused, with that version named
         std::fs::write(dir.join(super::super::runtime::MARKER), marker("1.2.3")).unwrap();
         assert!(resolve_runtime(None, &t.0).unwrap_err().contains("is version 1.2.3"));
@@ -1457,7 +1584,7 @@ mod tests {
 
     #[test]
     fn settings_calls_act_on_the_pages_own_theme_and_answer_with_rev_and_changes() {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let mine = Settings::in_memory("mine", settings::Values::new());
         let theirs = Settings::in_memory("theirs", serde_json::json!({"secret": 1}).as_object().unwrap().clone());
         let sh = shared_for(Page::Overlay, mine.clone());
@@ -1489,7 +1616,7 @@ mod tests {
 
     #[test]
     fn only_the_overlay_page_places_the_minimap() {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let sh = shared_for(Page::Settings, Settings::in_memory("mine", settings::Values::new()));
         let r = call(&sh, "minimap.set", serde_json::json!({"x": 1, "y": 2, "width": 300, "height": 200}), &tx);
         assert_eq!(r["error"], "forza.minimap works on the overlay page only");
@@ -1515,7 +1642,7 @@ mod tests {
 
     #[test]
     fn a_minimap_call_is_answered_with_ok_or_an_error_and_nothing_else() {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let sh = shared();
         let r = call(&sh, "minimap.set", serde_json::json!({"x": 1, "y": 2, "width": 300, "height": 200}), &tx);
         assert_eq!(r, serde_json::json!({"t": "reply", "id": 7, "ok": true, "result": {"ok": true}}));
@@ -1541,7 +1668,7 @@ mod tests {
     /// no call, however it is spelled, returns any of it.
     #[test]
     fn no_call_returns_data_on_request() {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let sh = shared();
         for kind in super::super::manifest::DataKind::ALL.map(|k| k.as_str()) {
             for name in [kind.to_string(), format!("static:{kind}"), format!("static.{kind}"), format!("data.{kind}"), format!("{kind}.get"), format!("forza.{kind}"), kind.to_uppercase()] {
@@ -1561,7 +1688,7 @@ mod tests {
 
     #[test]
     fn a_placement_wake_up_is_queued_once_and_only_for_what_the_overlay_must_look_at() {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let sh = shared();
         let p = |x: u32| serde_json::json!({"x": x, "y": 2, "width": 300, "height": 200});
         call(&sh, "minimap.set", p(1), &tx);
@@ -1593,6 +1720,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_helper_is_headless_unless_a_platform_is_named() {
         assert_eq!(with_headless_ozone("disable-gpu".into()), "disable-gpu,ozone-platform=headless");
         assert_eq!(with_headless_ozone(String::new()), "ozone-platform=headless");
@@ -1621,7 +1749,7 @@ mod tests {
     }
 
     fn sup() -> (Supervisor, ThemeStatus) {
-        let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (tx, _rx) = crate::htmltheme::calloop::channel::channel();
         let st = ThemeStatus::default();
         (Supervisor::new(st.clone(), tx), st)
     }

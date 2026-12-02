@@ -7,6 +7,8 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ## 2026-12-02
 
 ### Added
+- **Theme data**: themes can now ask for the roads, points of interest, race lines, navigation route and the car's power curve, and a new example theme shows them.
+- **Overlay themes on Windows**: custom overlay themes are now available on Windows as an experiment; this is untested, so expect rough edges.
 - **Minimap in overlay themes**: a theme can now show the app's minimap wherever it wants it on the screen. A second example theme shows how.
 - **Theme settings**: a theme can have its own settings page, shown in a new card on the Theme page and used with mouse and keyboard; changes reach the overlay at once.
 

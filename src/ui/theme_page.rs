@@ -38,7 +38,6 @@ struct Row {
     /// Why the theme can't be chosen (its `theme.json` is invalid).
     error: Option<String>,
     /// The theme has a settings page (`pages.settings` in its `theme.json`).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the card exists on Linux only
     settings_page: bool,
 }
 
@@ -82,8 +81,10 @@ pub struct ThemePage {
     test: Option<TestRun>,
     test_note: Option<String>,
     /// The "Theme settings" card: the theme's own settings page, drawn by the helper (I16).
-    #[cfg(target_os = "linux")]
     settings: crate::ui::settings_view::SettingsView,
+    /// Say on the page that HTML themes are experimental here (Windows, I19, D17): set by
+    /// `Default` from the platform, and a field so a test can show the line on Linux.
+    experimental: bool,
 }
 
 impl Default for ThemePage {
@@ -102,18 +103,15 @@ impl Default for ThemePage {
             scenario: Scenario::All,
             test: None,
             test_note: None,
-            #[cfg(target_os = "linux")]
             settings: Default::default(),
+            experimental: cfg!(target_os = "windows"),
         }
     }
 }
 
-/// The `forza-web` helper next to the app (the page only exists on Linux for now).
+/// The `forza-web` helper next to the app.
 fn find_helper() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    return crate::htmltheme::host::find_helper().map(|_| ());
-    #[cfg(not(target_os = "linux"))]
-    Ok(())
+    crate::htmltheme::host::find_helper().map(|_| ())
 }
 
 /// `FORZA_WEB_RUNTIME` points at a runtime folder: it is used as it is, nothing is downloaded.
@@ -176,7 +174,6 @@ impl ThemePage {
     /// Once per frame, whether or not the page is shown: collect a finished install, look at the
     /// runtime on disk now and then, reap the test-mode child. Cheap.
     pub fn tick(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "linux")]
         self.settings.tick();
         let done = self.install.as_ref().and_then(|i| i.done.lock().ok()?.take());
         if let Some(o) = done {
@@ -218,7 +215,6 @@ impl ThemePage {
 
     /// The app is closing: stop the install and the test-mode child.
     pub fn shutdown(&mut self) {
-        #[cfg(target_os = "linux")]
         self.settings.shutdown();
         if let Some(i) = &self.install {
             i.cancel.store(true, Ordering::Relaxed);
@@ -272,7 +268,8 @@ impl ThemePage {
             };
             let outcome = match runtime::install(&report, &c) {
                 // Off the UI thread: `ldd` on the 280 MB library takes a moment.
-                Ok(i) => Outcome::Installed { stripped: i.stripped, missing_libs: runtime::missing_system_libs(&runtime::runtime_dir()) },
+                // Only Linux has a strip step (the Windows library has no debug info to strip).
+                Ok(i) => Outcome::Installed { stripped: i.stripped || !cfg!(target_os = "linux"), missing_libs: runtime::missing_system_libs(&runtime::runtime_dir()) },
                 Err(e) => Outcome::Failed(e),
             };
             if let Ok(mut g) = d.lock() {
@@ -332,10 +329,6 @@ impl ThemePage {
     /// `THREE_COLS_MIN_W` like the other pages:* the user asked for two columns with the runtime on
     /// the right; the runtime and test cards are short, so a third column would be mostly empty.
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut AppConfig, env: &Env) {
-        if !cfg!(target_os = "linux") {
-            theme::card(ui, tr("Theme"), |ui| hint(ui, tr("HTML themes are not available on this system yet.")));
-            return;
-        }
         let ctx = ui.ctx().clone();
         let cols: &[&[fn(&mut ThemePage, &mut Ui, &mut AppConfig, &Env, &egui::Context)]] =
             &[&[Self::renderer_card, Self::theme_card], &[Self::runtime_card, Self::test_card]];
@@ -363,6 +356,9 @@ impl ThemePage {
                 if runtime_from_env().is_none() && !matches!(self.runtime, Status::Ready { .. }) {
                     self.start_install(ctx);
                 }
+            }
+            if self.experimental {
+                hint(ui, tr("HTML themes are experimental and untested on Windows."));
             }
             if cfg.overlay.renderer == OverlayRenderer::Html {
                 hint(ui, tr("The HUD pages (Drive cluster, Race / Drift, Notifications) belong to the Internal renderer."));
@@ -456,7 +452,6 @@ impl ThemePage {
     /// The theme's own settings page, shown as a picture of what the helper draws, with mouse, scroll
     /// and typing forwarded to it (I16; `ui/settings_view.rs`). Below the Theme card because it is
     /// that theme's: switching the theme switches the page.
-    #[cfg(target_os = "linux")]
     fn settings_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {
         use crate::ui::settings_view::{Blocker, Info};
         let row = self.themes.iter().find(|r| r.id == cfg.overlay.theme && r.error.is_none());
@@ -472,9 +467,6 @@ impl ThemePage {
         let info = Info { theme: &cfg.overlay.theme, has_page: row.is_some_and(|r| r.settings_page), allow_network: cfg.theme_network.contains(&cfg.overlay.theme), blocker };
         self.settings.card(ui, &info);
     }
-
-    #[cfg(not(target_os = "linux"))]
-    fn settings_card(&mut self, _ui: &mut Ui, _cfg: &mut AppConfig, _env: &Env, _ctx: &egui::Context) {}
 
     fn runtime_card(&mut self, ui: &mut Ui, cfg: &mut AppConfig, _env: &Env, ctx: &egui::Context) {
         theme::card(ui, tr("Chromium runtime"), |ui| {
@@ -683,6 +675,10 @@ mod tests {
         // Installed and chosen, but no packet has arrived yet: the helper has not been started.
         out.push(("waiting", page(ready()), html(), ThemeState::Off));
         out.push(("starting", page(ready()), html(), ThemeState::Starting));
+        // Windows: the same page with the experimental line (a seam: the real flag is the platform's).
+        let mut windows = page(ready());
+        windows.experimental = true;
+        out.push(("windows", windows, html(), ThemeState::Running { no_sandbox: Some("on Windows the helper is a plain executable, and Chromium's sandbox there needs the bootstrap build of it (not built yet)".into()) }));
         // The settings card in its own states (the helper is a stand-in: a placeholder picture).
         let why = crate::htmltheme::page::page_status_reason(404);
         let plain = page(ready());
@@ -694,7 +690,7 @@ mod tests {
         out.push(("blocked", blocked, html(), ThemeState::Off));
         for (name, page, ..) in out.iter_mut() {
             page.settings.fake = match *name {
-                "fallback" | "running" => Some(Fake { state: PageState::Running { no_sandbox: None }, picture: true, blocked: false }),
+                "fallback" | "running" | "windows" => Some(Fake { state: PageState::Running { no_sandbox: None }, picture: true, blocked: false }),
                 "nosandbox" => Some(Fake { state: PageState::Running { no_sandbox: Some("user namespaces are disabled (kernel.unprivileged_userns_clone=0) and chrome-sandbox is not setuid root".into()) }, picture: true, blocked: false }),
                 "waiting" => Some(Fake { state: PageState::Starting, picture: false, blocked: false }),
                 "starting" => Some(Fake { state: PageState::Failed(why.clone()), picture: false, blocked: false }),

@@ -8,7 +8,14 @@ description = "Chromium (CEF) offscreen helper for the HTML overlay themes (spik
 
 [dependencies]
 cef = { version = "=158.0.0", default-features = false }
-memmap2 = "0.9"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+
+[target.'cfg(unix)'.dependencies]
+memmap2 = "0.9"
+libc = "0.2"
+
+# The shared memory (a named file mapping), the stdout handle and the clock on Windows. Same
+# version as the app's own windows-sys, so nothing new is built.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Console", "Win32_System_Threading"] }

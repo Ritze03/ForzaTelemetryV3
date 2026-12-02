@@ -1,5 +1,5 @@
-//! The HTML theme on the overlay (Linux; the Wayland and X11 backends share this file, plan step
-//! I7): [`WebHub`] sits in the overlay thread next to the built-in renderer and, while the
+//! The HTML theme on the overlay (the Wayland and X11 backends share this file, plan step I7, and
+//! so does the Windows one, I19): [`WebHub`] sits in the overlay thread next to the built-in renderer and, while the
 //! settings ask for a theme, replaces it. It owns
 //!
 //! * the [`Supervisor`] of the `forza-web` helper (`htmltheme::host`: start, restart, fall back),
@@ -9,15 +9,18 @@
 //!
 //! The backends only call in at the points their own loops already have: a packet (`on_packet`),
 //! a helper wake-up (`on_event`), a draw (`draw`), the surface appearing and going
-//! (`surface_shown` / `surface_hidden`). Pacing and ordering: `docs/features/themes.md`,
+//! (`surface_shown` / `surface_hidden`). The Windows backend draws into an offscreen framebuffer
+//! instead of the window's own: it says which ([`WebHub::set_target`]). Pacing and ordering: `docs/features/themes.md`,
 //! "The theme on the overlay".
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui_glow::glow::{self, HasContext};
-use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{LoopHandle, RegistrationToken};
+#[cfg(target_os = "linux")]
+use crate::htmltheme::calloop::timer::{TimeoutAction, Timer};
+#[cfg(target_os = "linux")]
+use crate::htmltheme::calloop::{LoopHandle, RegistrationToken};
 
 use super::pacing::{next_wake, ANIM_FRAME};
 use super::render::{Renderer, ThemeMap};
@@ -36,11 +39,25 @@ use crate::hud::minimap::CoopInput;
 use crate::hud::placement::{Layer, Placement, Shape, Style};
 use crate::nav::NavView;
 
+#[cfg(target_os = "linux")]
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: plain syscall into a valid timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// This thread's CPU time (kernel + user) in ns; `GetThreadTimes` counts in 100 ns.
+#[cfg(target_os = "windows")]
+fn thread_cpu_ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: plain call into four valid FILETIMEs for the calling thread.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
+    let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    (t(k) + t(u)) * 100
 }
 
 /// Where a theme frame's inputs come from. **The single place** they are gathered, so the test
@@ -335,8 +352,13 @@ pub struct WebHub {
     last_now: Option<f64>,
     stats: Stats,
     pending: Option<Pending>,
-    /// The supervisor's deadline timer (ready timeout, restart backoff).
+    /// The supervisor's deadline timer (ready timeout, restart backoff), on a calloop loop (Linux;
+    /// the Windows loop keeps its own deadline, see [`Self::next_tick`]).
+    #[cfg(target_os = "linux")]
     timer: Option<RegistrationToken>,
+    /// The framebuffer the quad and the clears go to: `None` = the window's own (Wayland, X11),
+    /// `Some` = the offscreen target of the Windows backend (set per frame, see [`Self::set_target`]).
+    target: Option<glow::Framebuffer>,
     // ---- the minimap the page placed (`hud::placement`) ----
     /// The merged config of the minimap drawn last ([`merged_cfg`]).
     merged: Option<Merged>,
@@ -403,7 +425,9 @@ impl WebHub {
             last_now: None,
             stats: Stats::from_env(),
             pending: None,
+            #[cfg(target_os = "linux")]
             timer: None,
+            target: None,
             merged: None,
             map_on: false,
             map_busy: false,
@@ -581,10 +605,25 @@ impl WebHub {
         frame && self.sup.shm().and_then(|s| s.latest()).is_some_and(|m| m.frame > self.last_frame)
     }
 
-    /// Check the supervisor's clocks and (re)arm its timer on the loop. `fire` is the backend's
-    /// callback for the timer (it must call [`Self::timer_fired`], then sync and render).
+    /// Check the supervisor's clocks: when it next needs to be looked at (the ready timeout, the
+    /// restart backoff), or `None`. Cheap; call it after anything that can change the supervisor
+    /// (a sync, a helper event, its own timer) and wake again at that time.
+    pub fn next_tick(&mut self) -> Option<Duration> {
+        self.sup.tick()
+    }
+
+    /// The offscreen framebuffer to draw into (the Windows backend, whose target changes with the
+    /// monitor's size); `None` = the window's own. Call before [`Self::draw`].
+    #[cfg(target_os = "windows")]
+    pub fn set_target(&mut self, fbo: Option<glow::Framebuffer>) {
+        self.target = fbo;
+    }
+
+    /// [`Self::next_tick`] and (re)arm the supervisor's timer on the calloop loop. `fire` is the
+    /// backend's callback for the timer (it must call [`Self::timer_fired`], then sync and render).
+    #[cfg(target_os = "linux")]
     pub fn rearm<D: 'static>(&mut self, handle: &LoopHandle<'static, D>, fire: fn(&mut D)) {
-        let due = self.sup.tick();
+        let due = self.next_tick();
         match (due, self.timer) {
             (Some(after), None) => {
                 self.timer = handle.insert_source(Timer::from_duration(after), move |_, _, d: &mut D| {
@@ -601,6 +640,7 @@ impl WebHub {
     }
 
     /// The timer's callback: its source is gone now, so forget the token.
+    #[cfg(target_os = "linux")]
     pub fn timer_fired(&mut self) {
         self.timer = None;
     }
@@ -637,7 +677,7 @@ impl WebHub {
         let Some(parts) = self.gl.as_mut() else { return Draw::NotYet };
         let Some(shm) = self.sup.shm() else {
             // No helper (starting again after a failure): show nothing rather than a frozen picture.
-            return clear_once(&mut self.cleared, parts, gl, size);
+            return clear_once(&mut self.cleared, parts, gl, size, self.target);
         };
         let mut fresh = None;
         // Two attempts: a torn read (the helper reused the slot during the upload) means it has
@@ -688,7 +728,7 @@ impl WebHub {
         if !self.have_fresh {
             // The helper has no picture for us yet: clear what is on the surface (the built-in HUD
             // of before the theme took over, or an old picture), once.
-            return clear_once(&mut self.cleared, parts, gl, size);
+            return clear_once(&mut self.cleared, parts, gl, size, self.target);
         }
         if self.tex_torn || parts.tex_size == [0, 0] {
             return Draw::NotYet;
@@ -715,7 +755,7 @@ impl WebHub {
         let map = placed.as_ref().zip(snap).filter(|_| self.fade > 0.0).and_then(|(p, s)| map_rect(p, size).map(|r| (p, s, r)));
         match map {
             None => {
-                parts.draw(gl, size, self.fade, true);
+                parts.draw(gl, size, self.fade, true, self.target);
                 self.map_busy = false;
             }
             Some((p, snap, rect)) => {
@@ -727,11 +767,11 @@ impl WebHub {
                 self.map_busy = match p.style.layer {
                     Layer::Below => {
                         let out = rend.frame_theme_map(size, m, true);
-                        parts.draw(gl, size, self.fade, false);
+                        parts.draw(gl, size, self.fade, false, self.target);
                         out.busy
                     }
                     Layer::Above => {
-                        parts.draw(gl, size, self.fade, true);
+                        parts.draw(gl, size, self.fade, true, self.target);
                         rend.frame_theme_map(size, m, false).busy
                     }
                 };
@@ -803,11 +843,11 @@ impl WebHub {
 }
 
 /// Present one transparent frame unless one was already presented since the picture went away.
-fn clear_once(cleared: &mut bool, parts: &GlParts, gl: &glow::Context, size: [u32; 2]) -> Draw {
+fn clear_once(cleared: &mut bool, parts: &GlParts, gl: &glow::Context, size: [u32; 2], fbo: Option<glow::Framebuffer>) -> Draw {
     if std::mem::replace(cleared, true) {
         return Draw::NotYet;
     }
-    parts.clear(gl, size);
+    parts.clear(gl, size, fbo);
     Draw::Drew { animating: false }
 }
 
@@ -897,16 +937,18 @@ impl GlParts {
     /// Set the state every clear and draw here depends on, so whatever the egui painter left
     /// behind does not matter.
     ///
+    /// `fbo` = the framebuffer drawn into (`None`: the window's own).
+    ///
     /// `clear` = also clear the surface to transparent; false when something was drawn on it before
     /// this pass (the minimap under the page's picture). Besides what the quad itself needs, it
     /// undoes what the passes of the minimap leave behind: `egui_glow` leaves the scissor test on
     /// and the 3D scene (`maprender::gl3d`) can leave the depth mask, the stencil test and the
     /// blend equation changed. The reverse direction needs nothing: `egui_glow` sets all of its
     /// own state at the start of its pass, and only needs framebuffer 0 bound, which this does.
-    fn prepare(gl: &glow::Context, [w, h]: [u32; 2], clear: bool) {
+    fn prepare(gl: &glow::Context, [w, h]: [u32; 2], clear: bool, fbo: Option<glow::Framebuffer>) {
         // SAFETY: the context is current.
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
@@ -924,8 +966,8 @@ impl GlParts {
     }
 
     /// A transparent frame.
-    fn clear(&self, gl: &glow::Context, size: [u32; 2]) {
-        Self::prepare(gl, size, true);
+    fn clear(&self, gl: &glow::Context, size: [u32; 2], fbo: Option<glow::Framebuffer>) {
+        Self::prepare(gl, size, true, fbo);
     }
 
     /// Draw the texture over the whole surface, scaled by `alpha` (the fade). `clear` = on a
@@ -938,8 +980,8 @@ impl GlParts {
     /// black, SCISSOR_TEST / DEPTH_TEST / CULL_FACE are disabled, framebuffer 0 is bound and
     /// texture unit 0 has our texture bound. A pass that follows (the minimap over the picture:
     /// `egui_glow`) sets all of its own state, see [`Self::prepare`].
-    fn draw(&self, gl: &glow::Context, size: [u32; 2], alpha: f32, clear: bool) {
-        Self::prepare(gl, size, clear);
+    fn draw(&self, gl: &glow::Context, size: [u32; 2], alpha: f32, clear: bool, fbo: Option<glow::Framebuffer>) {
+        Self::prepare(gl, size, clear, fbo);
         // SAFETY: the context is current; every state the quad depends on is set here or in `prepare`.
         unsafe {
             // Premultiplied alpha, as Wayland expects.
@@ -958,9 +1000,10 @@ impl GlParts {
 }
 
 /// The wake the helper reader thread sends: the channel's receiver is a calloop source in each
-/// backend. Kept here so both create it the same way.
-pub fn event_channel() -> (EventTx, smithay_client_toolkit::reexports::calloop::channel::Channel<(u64, HostEvent)>) {
-    smithay_client_toolkit::reexports::calloop::channel::channel()
+/// Linux backend (the Windows one forwards it into its own loop, see `win32.rs`). Kept here so
+/// all create it the same way.
+pub fn event_channel() -> (EventTx, crate::htmltheme::calloop::channel::Channel<(u64, HostEvent)>) {
+    crate::htmltheme::calloop::channel::channel()
 }
 
 #[cfg(test)]

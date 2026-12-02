@@ -44,12 +44,111 @@ const S_FRAME: usize = 16; // u64: frame number
 const S_PAINT_NS: usize = 24; // u64: CLOCK_MONOTONIC when CEF's paint callback fired
 const S_COPIED_NS: usize = 32; // u64: CLOCK_MONOTONIC when the copy into the slot was done
 
-/// `CLOCK_MONOTONIC` in ns; the same clock in both processes.
+/// A monotonic clock in ns; the same clock in both processes (`CLOCK_MONOTONIC` on Linux, the
+/// performance counter on Windows, which is one clock for the whole machine).
+#[cfg(unix)]
 pub fn now_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: plain syscall into a valid timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(windows)]
+pub fn now_ns() -> u64 {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut f, mut c) = (0i64, 0i64);
+    // SAFETY: plain calls into valid i64s; neither can fail on Windows XP and later.
+    unsafe {
+        QueryPerformanceFrequency(&mut f);
+        QueryPerformanceCounter(&mut c);
+    }
+    // 128 bits so `c * 1e9` cannot overflow after a long uptime.
+    let (f, c) = (f.max(1) as u128, c.max(0) as u128);
+    (c * 1_000_000_000 / f) as u64
+}
+
+/// The shared memory on Windows: a **named file mapping backed by the page file** (no file on disk,
+/// so the 60 frames a second never reach the disk; `/dev/shm` is the Linux equivalent). The app
+/// creates it ([`win::Mapping::create`]: refuses a name that already exists, like `O_EXCL`), the
+/// helper opens it by name ([`win::Mapping::open`]). Windows removes it when the last handle and
+/// view are gone, so a crash of either side leaves nothing behind.
+#[cfg(windows)]
+pub mod win {
+    use super::FILE_SIZE;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    };
+
+    /// One mapped view of the shared memory (and the handle that keeps the mapping alive).
+    pub struct Mapping {
+        handle: HANDLE,
+        base: *mut u8,
+    }
+
+    // SAFETY: the view is only touched through `Shm`'s atomics and seqlock; the handle is an id.
+    unsafe impl Send for Mapping {}
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl Mapping {
+        /// Create the mapping `name` (`Local\forza-web-<pid>-<n>`, per login session) of
+        /// [`FILE_SIZE`] bytes and map it. Fails when the name is already taken.
+        pub fn create(name: &str) -> Result<Self, String> {
+            let n = wide(name);
+            let size = FILE_SIZE as u64;
+            // SAFETY: `n` is NUL terminated and outlives the call; INVALID_HANDLE_VALUE (-1) = page file.
+            let handle = unsafe { CreateFileMappingW(-1isize as HANDLE, std::ptr::null(), PAGE_READWRITE, (size >> 32) as u32, size as u32, n.as_ptr()) };
+            if handle.is_null() {
+                return Err(format!("CreateFileMapping: error {}", unsafe { GetLastError() }));
+            }
+            // A mapping of that name existed already (somebody else's, or a leftover): not ours.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe { CloseHandle(handle) };
+                return Err("a shared memory of that name already exists".into());
+            }
+            Self::map(handle)
+        }
+
+        /// Open the mapping the app created.
+        pub fn open(name: &str) -> Result<Self, String> {
+            let n = wide(name);
+            // SAFETY: as above.
+            let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, n.as_ptr()) };
+            if handle.is_null() {
+                return Err(format!("OpenFileMapping: error {}", unsafe { GetLastError() }));
+            }
+            Self::map(handle)
+        }
+
+        fn map(handle: HANDLE) -> Result<Self, String> {
+            // SAFETY: a valid mapping handle of at least FILE_SIZE bytes.
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, FILE_SIZE) };
+            if view.Value.is_null() {
+                let e = unsafe { GetLastError() };
+                unsafe { CloseHandle(handle) };
+                return Err(format!("MapViewOfFile: error {e}"));
+            }
+            Ok(Self { handle, base: view.Value.cast() })
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.base
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: each is released once.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base.cast() });
+                CloseHandle(self.handle);
+            }
+        }
+    }
 }
 
 /// A mapped shared file (either side). `base` points at its first byte.

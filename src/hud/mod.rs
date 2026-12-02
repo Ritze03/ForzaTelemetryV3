@@ -146,7 +146,6 @@ impl Hud {
     /// HUD's own, with the frame size of the rectangle instead of the config's; `a` is the whole
     /// map's alpha (the theme's fade). Returns true while the view still eases. A `Hud` used this
     /// way draws nothing else, and nothing here touches the built-in HUD's state.
-    #[cfg(target_os = "linux")]
     pub fn draw_map_only(&mut self, p: &Painter, rect: Rect, snap: &HudSnapshot, now: f64, a: f32, map: Option<minimap::MapTex>, coop: &minimap::CoopLayer) -> bool {
         if a <= 0.0 {
             *self = Self::default(); // fully faded out: forget the eased view, the next show snaps it

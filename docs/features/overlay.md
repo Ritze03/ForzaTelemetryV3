@@ -102,6 +102,12 @@ pipeline, focus-only, pause hiding and the Hide HUD hotkey are the same code as 
 Windows module is just another surface backend with the same `OverlayHandle` API (`app.rs`'s
 `#[cfg(any(linux, windows))]` code drives either).
 
+**HTML themes on Windows (I19, experimental, untested).** `win32.rs` drives the same `WebHub` as the
+Linux backends (`overlay/web.rs`), drawing the theme's picture into the offscreen FBO before the
+readback, under the same fade; the minimap a theme asks for and the fallback to the built-in HUD
+work as on Linux. What is different, and why, is in `docs/features/themes.md` "Windows (I19)". The
+Theme page says "experimental" on Windows.
+
 **Render path.** `Renderer` (egui + `egui_glow`) draws into an **offscreen FBO** on a private
 **WGL context** (a legacy `wglCreateContext` on a hidden 1x1 helper window; drivers return their
 newest compatibility profile, enough for egui_glow). Each frame the FBO is read back with

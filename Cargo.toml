@@ -63,10 +63,13 @@ memmap2 = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 enigo = "0.6"
-windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Input_XboxController", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Security"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Input_XboxController", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Security", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_JobObjects", "Win32_System_Console"] }
 # HUD overlay (src/overlay/win32.rs): the same egui_glow painter as Linux, on a WGL context.
 # eframe's glow backend already builds egui_glow on Windows, so nothing new is compiled.
 egui_glow = { version = "0.33", default-features = false }
+# The HTML theme host's event channel and loops (src/htmltheme/): on Linux they come re-exported by
+# smithay-client-toolkit; this is the same crate (0.14.5, already in the lockfile, supports Windows).
+calloop = { version = "0.14", default-features = false }
 
 # Dependencies (egui, image, glow...) optimised in debug builds; the app crate stays at opt-level 0.
 [profile.dev.package."*"]

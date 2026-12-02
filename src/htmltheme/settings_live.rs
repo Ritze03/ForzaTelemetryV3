@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
+use super::calloop::{channel, EventLoop};
 
 use super::host::{Host, HostEvent, Page};
 use super::settings::{self, Settings};

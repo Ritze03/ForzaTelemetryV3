@@ -28,7 +28,8 @@ and several wrong statements in this page (corrected in place).
 
 Status 2026-12-01. With `overlay.renderer = "Html"` the overlay thread draws the picture of an
 installed theme (run by the `forza-web` helper) instead of the built-in HUD. Wayland (layer-shell)
-and X11 (XWayland) share all of it; Windows keeps compiling and has no HTML renderer.
+and X11 (XWayland) share all of it; Windows has the same wiring, experimental and untested (see
+"Windows (I19)").
 
 ### Settings
 
@@ -436,8 +437,9 @@ pid that was SIGKILLed before the helper unlinked it) the app removes it once an
 fd through Chromium's process launcher; the path is less code. *Untested:* a small `/dev/shm`
 (containers, Flatpak): the mapping is 2 x 132 MB sparse, so a `/dev/shm` smaller than that may
 fail on the first large frame (SIGBUS on a full tmpfs), not at creation.
-*Windows later:* the transport sits behind `proto::Shm` (`init` / `publish` / `latest` / `pixels` /
-`still_valid`); only the creation and mapping in `web.rs` and the helper's `main` are POSIX.
+*Windows (I19):* the transport sits behind `proto::Shm` (`init` / `publish` / `latest` / `pixels` /
+`still_valid`); only the creation and mapping (`host.rs`, `proto::win`) and the helper's `main` differ,
+see "Windows (I19)".
 
 **Wake-up:** the helper's stdout (a pipe). One byte per published frame; the helper writes it
 non-blocking, so a slow app never stalls Chromium. The app polls the read end as a calloop
@@ -1123,7 +1125,7 @@ host). **Bumping the `cef` crate:** the steps are in the comment above the const
 `linux64_minimal` archive in `https://cef-builds.spotifycdn.com/index.json`, download it once, fill
 in version, URL, size and SHA-256). The unit test `pinned_matches_the_helper` reads `Cargo.lock` and
 fails until the pinned version agrees with the `cef` crate the helper is built with. The pins are
-the Linux archive; Windows (I19) needs its own set (`windows64_minimal`).
+the Linux archive; the Windows set (`windows64_minimal`) is in "Windows (I19)".
 
 ### The flow, and why
 
@@ -1246,8 +1248,8 @@ with `FORZA_RUNTIME_E2E_URL=http://...` it takes the pinned archive from a local
 - `host::find_runtime` still only checks for `libcef.so`, not the marker, so a folder that
   `status()` calls `Partial` is accepted by the helper start-up. The Theme page offers *install* on
   anything but `Ready` and shows `missing_system_libs`, which is what keeps a user away from it.
-- **Windows** (I19): the module compiles there (no free-space check, no strip step) but the pinned
-  archive is the Linux one; a Windows pin and file list are still to be added.
+- **Windows** (I19): has its own pin and file list (see "Windows (I19)"); no free-space check and no
+  strip step there. Untested.
 - `chrome-sandbox` is installed but not made setuid (that needs root) and **not used** (I23: the
   namespace sandbox needs no file, and Chromium looks for the setuid one next to the helper, not
   in the runtime). It could be dropped from the file list (32 KB).
@@ -1949,6 +1951,105 @@ text); the log line `theme: sent <kind> (...) at <epoch ms>` appears in the test
 * The payloads of the real map (`FORZA_THEME_STATIC_DUMP`) contain no home path, user name,
   host name, `steam`, drive letter, `://` or `.json`.
 
+## Windows (I19, experimental, untested)
+
+Status 2026-12-02 (D17: "Windows should be experimental / untested, but implement it"). **Nobody has
+run any of this on Windows.** What is checked, and how far:
+
+| Piece | Checked | Not checked |
+|---|---|---|
+| App (`cargo check` / `build --release --target x86_64-pc-windows-gnu`) | compiles and links; the flags run under Wine (below) | everything that needs a GPU, a desktop or the game |
+| Helper `forza-web` (`cargo check -p forza-web --target x86_64-pc-windows-gnu --features cef/dox`) | compiles | **linking** (CEF's wrapper is built with MSVC, so the helper links only for `x86_64-pc-windows-msvc`, never `-gnu`), starting, painting |
+| Shared memory, job object, runtime paths, runtime pin | read against the Win32 documentation, pin checked against the CEF build index (SHA-1) and computed (SHA-256) | run |
+| The picture on the Win32 overlay (`overlay/win32.rs`, `wgl.rs`, `web.rs`) | compiles | run; the GL target switch, the layered-window readback with a theme |
+| Console output of the flags | run under Wine, a console and redirected output (`--help`, `--install-theme` good / bad, a bad flag: exit codes 0 / 0 / 1 / 2 and the right text) | a real `cmd.exe` / PowerShell |
+
+**Why the helper is a plain exe with the sandbox off.** CEF 158 on Windows sandboxes through a
+*bootstrap* build (a client DLL that `bootstrap.exe` loads); the helper is a normal executable and
+that model is not built. So `sandbox::decide()` answers "off" on Windows with that reason, the helper
+says so in its ready line, and the Theme page shows its usual warning. A theme is still a web page
+that cannot reach the network unless the user allows it (the helper's request blocking is Chromium
+code, not the sandbox), but a Chromium bug would not be contained. *Why not build the bootstrap
+model now:* it needs a second DLL target, MSVC, and a Windows machine to test any of it.
+
+**Shared memory.** A named file mapping backed by the page file (`Local\forza-web-<app pid>-<n>`,
+`CreateFileMappingW`, which fails if the name exists, then `MapViewOfFile`; the helper opens it by
+name from `--forza-shm`). The layout and the seqlock are the Linux ones (`proto.rs`, unchanged); only
+the creation and the clock (`QueryPerformanceCounter`) differ. *Why not a file in the temp folder:*
+a named mapping needs no cleanup after a crash (the last handle closing frees it), where a file
+would stay behind. The mapping is committed (about 265 MB of commit charge, not RAM until touched).
+
+**One process tree.** The helper is put in a *job object* with `KILL_ON_JOB_CLOSE` right after it is
+started, so when the app dies (even killed) Windows ends the helper and every Chromium child. This
+is the analogue of the helper's parent-death check on Linux. It is created without a window
+(`CREATE_NO_WINDOW`); a release helper is a GUI-subsystem exe. Between the spawn and the job
+assignment a child could in theory start a child of its own that escapes the job; Chromium's
+children are made much later, after the page loads. The helper gets its stdout as a private,
+non-inheritable duplicate of the pipe and its own stdout is pointed at stderr, so a stray
+`println!` in Chromium code cannot corrupt the control channel (the `dup2` trick on Linux).
+
+**Finding things.** `forza-web.exe` next to the app (`EXE_SUFFIX`), `libcef.dll` in the runtime
+folder. The runtime folder goes first on the helper's `PATH`: the analogue of `LD_LIBRARY_PATH`, and
+how the loader finds `libcef.dll`'s neighbours (`chrome_elf.dll`, `d3dcompiler_47.dll`). Assumed,
+not tested: CEF's `resources_dir_path` also finds `icudtl.dat` and `v8_context_snapshot.bin` in the
+same folder, as it does on Linux.
+
+**The runtime download.** `cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_windows64_minimal.tar.bz2`,
+180,965,986 bytes, SHA-256 `1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a`
+(its SHA-1 `2abb78fcd3b07ea0fb2014e3867a0902f19f1731` equals the one the CEF server publishes next
+to it). Kept: `libcef.dll` (302 MB), `chrome_elf.dll`, `d3dcompiler_47.dll`, `v8_context_snapshot.bin`,
+`icudtl.dat`, `resources.pak`, `chrome_100_percent.pak`, `locales/en-US.pak`: about 349 MB on disk.
+Not kept: the bootstrap executables (see the sandbox), the import library, the software GL and
+Vulkan libraries (`vk_swiftshader.dll`, `vulkan-1.dll`, `dxcompiler.dll`: the helper draws in
+software with `disable-gpu`), the 200 % pak, other languages and the headers. *No strip step:* the
+minimal Windows archive has no debug files, the Linux one needs one for `libcef.so`. The download
+tool is the one the Linux path uses (`curl`, which Windows 10 and later ship, and the pure-Rust
+`tar` and `bzip2` crates). `pinned_matches_the_helper` checks both platforms' pins (the version, the
+file names and the keep-list), so a `cef` bump fails a test until both are refreshed.
+
+**The overlay.** `overlay/win32.rs` owns a `WebHub` like the Linux backends and calls it at the same
+points (a packet, a helper wake-up, a draw, the window appearing and going, the fade). Differences,
+and why:
+- *The target.* The Windows overlay draws into an offscreen FBO and reads it back. `WebHub` used to
+  bind framebuffer 0; it now takes the FBO to draw into (`WebHub::set_target`, `None` on Linux).
+  Why not a second pass: one more readback per frame.
+- *The wake-up.* The helper's reader threads send on a `calloop` channel (their code is shared with
+  Linux, where sctk re-exports `calloop`; Windows depends on `calloop` itself, re-exported as
+  `htmltheme::calloop`, since its `ping` and `channel` have Windows implementations). The Win32 loop
+  waits in `MsgWaitForMultipleObjects`, not in `calloop`, so a small thread runs a one-source
+  `calloop` loop that moves each message into a queue and rings the overlay's event
+  (`spawn_web_bridge`). Why not port the helper's threads to `std::sync::mpsc`: it would change
+  working Linux code for a path nobody can run.
+- *The supervisor's clock.* No `calloop` timer: the loop keeps one deadline (`web_at`, from
+  `WebHub::next_tick`), next to its animation and tick deadlines.
+- *The CPU meter* (`FORZA_OVERLAY_THEME_STATS`) uses `GetThreadTimes`.
+- *Fallback.* Exactly the Linux rules: missing helper, missing runtime, a failed start, a helper
+  that dies three times: the built-in HUD is drawn and the Theme page says why. The minimap a theme
+  asks for is drawn by the same `render.rs` code as on Linux, in the same order (above the
+  theme's picture), into the same offscreen target.
+
+**Console output of the flags.** The release app is a GUI-subsystem program (a double click must not
+open a console), which has no stdout or stderr. Before `--help`, `--install-theme`, `--screenshot`,
+a bad flag print anything, `AttachConsole(ATTACH_PARENT_PROCESS)` joins the console of whoever
+started the app and, only where stdout / stderr have no handle, opens `CONOUT$` for them
+(`htmltheme/cli.rs`, `console::attach`). A redirect (`> out.txt`) is kept as it is. *Known limit:*
+`cmd.exe` does not wait for a GUI-subsystem program, so its prompt can come back before the text,
+and `%ERRORLEVEL%` is only reliable with `start /wait`; PowerShell behaves alike. The usual cure is a
+second, console-subsystem exe; not done (YAGNI for an experimental path). *Measured under Wine
+11.22 (a private prefix, no display):* in a console and with redirected output the texts and exit
+codes match Linux; `--screenshot` ends with "the forza-web helper was not found" because no
+Windows helper could be linked here.
+
+**What a Windows tester should try first:**
+1. `forza-telemetry.exe --help` and `--install-theme <folder>` in a console (text, exit codes).
+2. The Overlay tab, Theme page: the "experimental" line, then *Install runtime* (about 180 MB
+   download, 349 MB on disk) and its progress.
+3. Put a `forza-web.exe` built with MSVC next to the app, switch HTML Renderer on, `--test-overlay`:
+   does a picture appear, and is it transparent and click-through?
+4. The overlay on the game (borderless): the picture, the fade on hide / show, the minimap a theme
+   asks for, and what happens when `forza-web.exe` is killed (the built-in HUD must take over).
+5. Close the app from the task manager: no `forza-web.exe` may stay behind (the job object).
+
 ## Helper protocol (I4)
 
 Status 2026-12-01. The helper (`crates/forza-web`) has a second mode, **theme mode**, in which it
@@ -2411,10 +2512,8 @@ they changed. The API also captures `console.warn`, `requestAnimationFrame`,
   switching the headless output 1920x1080 to 1280x720 and back (the panel is at the bottom centre
   of each size, no leftover of the other).
 - **X11 backend**: done in I7 and tested in headless sway with its XWayland (picture, transparency,
-  hide). Not tested on GNOME / a real X session. **Windows**: still no HTML renderer; it only has
-  to compile (`cargo check --target x86_64-pc-windows-gnu` passes). `host.rs` and the helper's
-  start-up are POSIX (`/dev/shm`, `libc::dup2`); a Windows port needs a named file mapping behind
-  `proto::Shm` and a way to wake the overlay.
+  hide). Not tested on GNOME / a real X session. **Windows**: wired in I19, experimental and
+  untested, see "Windows (I19)".
 - **Multi-output**: the overlay thread owns one `WebHub` and one helper. Two overlay surfaces with
   one theme each are not built. The profile folder naming (`<app pid>-<n>`) already allows more than
   one helper per app.

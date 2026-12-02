@@ -20,6 +20,12 @@
 //! - `WS_EX_TOPMOST`, re-asserted every second: a borderless game may re-raise itself.
 //! - `WS_EX_TOOLWINDOW`: no taskbar button, not in Alt+Tab.
 //!
+//! **HTML themes (I19, experimental, untested on Windows):** the same [`WebHub`] the Linux backends
+//! use sits in this loop. A packet goes to the helper first, its pictures are drawn as one quad
+//! into the offscreen FBO (before the readback), under the same fade, and when the supervisor gives
+//! up the built-in HUD takes over. The helper's wake-ups (a new picture, ready, gone) arrive on a
+//! small forwarding thread ([`spawn_web_bridge`]) that rings this loop's event.
+//!
 //! Only a *borderless/windowed* game can be overlaid; exclusive fullscreen owns the display
 //! and no window can be drawn above it.
 
@@ -51,8 +57,11 @@ use super::monitors::{pick, MonitorInfo};
 use super::pacing::{next_wake, wait_ms};
 use super::render::Renderer;
 use super::snapshot::{HudSnapshot, SnapshotSlot};
+use super::web::{event_channel, Draw, WebHub};
 use super::wgl::Wgl;
 use super::{DisabledReason, OverlayCmd, OverlayOptions};
+use crate::htmltheme::host::{EventTx, HostEvent};
+use crate::htmltheme::ThemeStatus;
 
 const CLASS: &str = "ForzaTelemetryHud";
 const TITLE: &str = "forza-telemetry-hud";
@@ -89,6 +98,8 @@ struct Shared {
     event: Event,
     pinged: AtomicBool,
     cmds: Mutex<VecDeque<OverlayCmd>>,
+    /// What the theme helper said (a new picture, ready, gone), put here by the forwarding thread.
+    web_events: Mutex<VecDeque<(u64, HostEvent)>>,
 }
 
 impl Shared {
@@ -99,7 +110,7 @@ impl Shared {
             // SAFETY: trivial.
             return Err(format!("CreateEvent failed: error {}", unsafe { GetLastError() }));
         }
-        Ok(Arc::new(Self { event: Event(h), pinged: AtomicBool::new(false), cmds: Mutex::new(VecDeque::new()) }))
+        Ok(Arc::new(Self { event: Event(h), pinged: AtomicBool::new(false), cmds: Mutex::new(VecDeque::new()), web_events: Mutex::new(VecDeque::new()) }))
     }
 
     fn ring(&self) {
@@ -115,6 +126,37 @@ impl Shared {
     fn drain(&self) -> Vec<OverlayCmd> {
         self.cmds.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
     }
+
+    fn drain_web(&self) -> Vec<(u64, HostEvent)> {
+        self.web_events.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+    }
+}
+
+/// The helper's reader threads send on a calloop channel (the one `htmltheme::host` is written
+/// for); this thread runs a loop that does nothing but move each message into `shared` and ring
+/// the overlay's event. It ends by itself when every sender is gone (the supervisor and the helper
+/// threads), i.e. when the overlay is.
+fn spawn_web_bridge(shared: Arc<Shared>) -> Result<EventTx, String> {
+    use crate::htmltheme::calloop::{channel::Event, EventLoop};
+    let (tx, rx) = event_channel();
+    thread::Builder::new()
+        .name("overlay-web-events".into())
+        .spawn(move || {
+            let Ok(mut el) = EventLoop::<()>::try_new() else { return };
+            let signal = el.get_signal();
+            let inserted = el.handle().insert_source(rx, move |ev, _, _| match ev {
+                Event::Msg(m) => {
+                    shared.web_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(m);
+                    shared.ring();
+                }
+                Event::Closed => signal.stop(),
+            });
+            if inserted.is_ok() {
+                let _ = el.run(None, &mut (), |_| {});
+            }
+        })
+        .map_err(|e| format!("theme event thread: {e}"))?;
+    Ok(tx)
 }
 
 /// Wakes the overlay to draw one frame. Cheap, coalescing, `Send + Clone`.
@@ -142,6 +184,8 @@ impl OverlaySender {
 pub struct OverlayHandle {
     shared: Arc<Shared>,
     slot: SnapshotSlot,
+    /// What the overlay's HTML theme is doing (the Theme page shows it).
+    theme_status: ThemeStatus,
     join: Option<JoinHandle<()>>,
     /// Set on drop; stops the dev 60 Hz pinger (`FORZA_OVERLAY_TEST=2`).
     dev_stop: Option<Arc<AtomicBool>>,
@@ -155,12 +199,13 @@ impl OverlayHandle {
         let slot: SnapshotSlot = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = mpsc::channel();
         let (thread_shared, thread_slot) = (shared.clone(), slot.clone());
+        let theme_status = opts.theme_status.clone();
         let join = thread::Builder::new()
             .name("overlay".into())
             .spawn(move || run(opts, thread_shared, thread_slot, ready_tx))
             .map_err(|e| DisabledReason::Win32(e.to_string()))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { shared, slot, join: Some(join), dev_stop: None }),
+            Ok(Ok(())) => Ok(Self { shared, slot, theme_status, join: Some(join), dev_stop: None }),
             Ok(Err(reason)) => {
                 let _ = join.join();
                 Err(reason)
@@ -188,6 +233,11 @@ impl OverlayHandle {
     /// Latest-wins snapshot mailbox the overlay draws from.
     pub fn slot(&self) -> SnapshotSlot {
         self.slot.clone()
+    }
+
+    /// What the overlay's HTML theme is doing; the same handle the overlay thread writes to.
+    pub fn theme_status(&self) -> ThemeStatus {
+        self.theme_status.clone()
     }
 
     /// The thread exited on its own (repeated failures or a panic).
@@ -455,6 +505,12 @@ struct Overlay {
     live: Option<Live>,
     renderer: Renderer,
     gl: Wgl,
+    /// The HTML theme (`OverlayConfig::renderer`): while the settings ask for one it is drawn
+    /// instead of the HUD. See `web.rs`. Dropped after the context (its GL objects are freed in
+    /// `Drop` below, with the context still current), which stops the helper.
+    web: WebHub,
+    /// When the theme supervisor needs a look (ready timeout, restart backoff).
+    web_at: Option<Instant>,
     shared: Arc<Shared>,
     slot: SnapshotSlot,
     latest: Option<HudSnapshot>,
@@ -477,6 +533,7 @@ struct Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.live = None; // release the window before the painter and context go
+        self.web.free_gl(&self.gl.glow); // the context is still current
     }
 }
 
@@ -492,10 +549,13 @@ fn run(opts: OverlayOptions, shared: Arc<Shared>, slot: SnapshotSlot, ready: mps
         register_class().map_err(DisabledReason::Win32)?;
         let gl = Wgl::new().map_err(DisabledReason::Wgl)?;
         let renderer = Renderer::new(gl.glow.clone(), opts.coop.clone()).map_err(DisabledReason::Wgl)?;
+        let web_tx = spawn_web_bridge(shared.clone()).map_err(DisabledReason::Win32)?;
         Ok(Overlay {
             live: None,
             renderer,
             gl,
+            web: WebHub::new(opts.coop.clone(), opts.theme_status.clone(), web_tx),
+            web_at: None,
             shared: shared.clone(),
             slot,
             latest: None,
@@ -524,7 +584,7 @@ fn run(opts: OverlayOptions, shared: Arc<Shared>, slot: SnapshotSlot, ready: mps
 impl Overlay {
     fn run_loop(&mut self) {
         while !self.exit {
-            let timeout = [self.anim_at, self.tick_at]
+            let timeout = [self.anim_at, self.tick_at, self.web_at]
                 .into_iter()
                 .flatten()
                 .min()
@@ -542,13 +602,22 @@ impl Overlay {
             if self.exit {
                 break;
             }
+            // The theme helper's wake-ups first: a picture that arrived with the packet is drawn at once.
+            for (gen, ev) in self.shared.drain_web() {
+                self.web_event(gen, ev);
+            }
             let now = Instant::now();
             if self.shared.pinged.swap(false, Ordering::AcqRel) {
-                self.last_ping = Some(now);
-                self.anim_at = None; // packets are driving frames again
-                self.dirty = true;
-                self.follow_snapshot();
-                self.maybe_render();
+                self.on_ping(now);
+            }
+            if self.web_at.is_some_and(|d| now >= d) {
+                self.web_at = None;
+                let was = self.web.draws_theme();
+                self.web_sync();
+                if was != self.web.draws_theme() {
+                    self.dirty = true;
+                    self.maybe_render(); // gave up: the built-in HUD takes over
+                }
             }
             if self.anim_at.is_some_and(|d| now >= d) {
                 self.anim_at = None;
@@ -558,6 +627,50 @@ impl Overlay {
             if self.tick_at.is_some_and(|d| now >= d) {
                 self.housekeeping();
             }
+        }
+    }
+
+    /// A telemetry packet (or a visibility change) woke the overlay (`wayland.rs`' `on_ping`).
+    fn on_ping(&mut self, now: Instant) {
+        self.last_ping = Some(now);
+        let was_theme = self.web.draws_theme();
+        self.follow_snapshot();
+        if self.web.draws_theme() {
+            // The theme's path: the packet goes to the helper FIRST (its picture is drawn when the
+            // helper reports it, a few ms later); nothing is drawn per packet. A first frame (the theme
+            // just took over), a visibility change (the fade starts) and a minimap that no picture
+            // carries (`WebHub::on_packet`) are drawn now.
+            let visible = self.latest.as_ref().is_some_and(|s| s.visible);
+            let map_now = self.latest.as_ref().is_some_and(|snap| self.web.on_packet(snap));
+            if !was_theme || self.web.visibility_changed(visible) || map_now {
+                self.dirty = true;
+                self.maybe_render();
+            } else if self.anim_at.is_none() {
+                // The wait for a picture that answers this packet (minimap pacing) ends by itself.
+                self.anim_at = self.web.wake_in().map(|d| Instant::now() + d);
+            }
+            return;
+        }
+        self.anim_at = None; // packets are driving frames again
+        self.dirty = true;
+        self.maybe_render();
+    }
+
+    /// Follow the settings and the window for the HTML theme, and keep the supervisor's deadline.
+    fn web_sync(&mut self) {
+        let size = self.live.as_ref().map(Live::size);
+        self.web.sync(self.latest.as_ref(), size);
+        self.web_at = self.web.next_tick().map(|d| Instant::now() + d);
+    }
+
+    /// The helper reported something.
+    fn web_event(&mut self, gen: u64, ev: HostEvent) {
+        let was = self.web.draws_theme();
+        let picture = self.web.on_event(gen, ev);
+        self.web_at = self.web.next_tick().map(|d| Instant::now() + d);
+        if picture || was != self.web.draws_theme() || self.web.picture_lost() {
+            self.dirty = true;
+            self.maybe_render();
         }
     }
 
@@ -610,6 +723,8 @@ impl Overlay {
             Ok(live) => {
                 self.live = Some(live);
                 self.tick_at = Some(Instant::now() + TICK);
+                self.web.surface_shown(); // the helper paints again while the window exists
+                self.web_sync(); // the window has a size now: a theme's helper may start, or resize
             }
             Err(e) => self.failed(&e),
         }
@@ -621,6 +736,7 @@ impl Overlay {
     fn destroy_window(&mut self) {
         self.live = None;
         self.tick_at = None;
+        self.web.surface_hidden(); // the helper stops painting (it stays alive)
     }
 
     fn refresh_snapshot(&mut self) {
@@ -645,6 +761,7 @@ impl Overlay {
         } else if self.live.is_none() {
             self.visible = false;
         }
+        self.web_sync();
     }
 
     fn maybe_render(&mut self) {
@@ -652,15 +769,39 @@ impl Overlay {
             return;
         }
         self.refresh_snapshot();
+        let theme = self.web.draws_theme();
         let Some(live) = self.live.as_mut() else { return };
         let size = live.size();
+        // `Ok(None)`: the theme has nothing to show yet (no picture newer than the show): no frame is
+        // presented and the redraw stays wanted, as on the other backends.
         let result = self.gl.bind_target(size).and_then(|()| {
-            let animating = self.renderer.frame(size, self.latest.as_ref(), self.test_pattern);
+            let animating = if theme {
+                self.web.set_target(self.gl.target_fbo());
+                match self.web.draw(&self.gl.glow, &mut self.renderer, size, self.latest.as_ref()) {
+                    Draw::NotYet => return Ok(None),
+                    Draw::Drew { animating } => animating,
+                }
+            } else {
+                self.renderer.frame(size, self.latest.as_ref(), self.test_pattern)
+            };
             self.gl.read_bgra(size, live.pixels());
-            live.present().map(|()| animating)
+            live.present().map(|()| Some(animating))
         });
         match result {
-            Ok(animating) => {
+            Ok(None) => {
+                if !self.test_pattern && !self.target_visible() {
+                    // Hidden before the theme had anything to show: nothing to fade out.
+                    self.visible = false;
+                    self.anim_at = None;
+                    self.destroy_window();
+                } else {
+                    self.anim_at = self.web.wake_in().map(|d| Instant::now() + d); // the hold after a show ends by itself
+                }
+            }
+            Ok(Some(animating)) => {
+                if theme {
+                    self.web.presented();
+                }
                 self.dirty = false;
                 self.failures = 0;
                 if !self.test_pattern && !animating && !self.target_visible() {
@@ -670,7 +811,11 @@ impl Overlay {
                     self.destroy_window();
                     return;
                 }
-                self.anim_at = next_wake(animating, self.last_ping.map(|t| t.elapsed())).map(|d| Instant::now() + d);
+                // The theme's fade runs on our own ~60 Hz clock: its pictures come from the helper, not
+                // from packets, so a packet must not stand in for the next fade step.
+                let since = self.last_ping.map(|t| t.elapsed());
+                let wake = if theme { self.web.wake(animating, since) } else { next_wake(animating, since) };
+                self.anim_at = wake.map(|d| Instant::now() + d);
             }
             Err(e) => self.failed(&e),
         }

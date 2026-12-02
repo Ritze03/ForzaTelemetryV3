@@ -145,6 +145,12 @@ impl Wgl {
         Ok(())
     }
 
+    /// The offscreen framebuffer of the current target (after [`Self::bind_target`]): what the
+    /// HTML theme's quad is drawn into.
+    pub fn target_fbo(&self) -> Option<glow::Framebuffer> {
+        self.target.as_ref().map(|t| t.fbo)
+    }
+
     /// Read the bound target as premultiplied BGRA, rows bottom-up, into `dst`
     /// (`w * h * 4` bytes): the memory layout of a positive-height 32-bit DIB.
     pub fn read_bgra(&self, size: [u32; 2], dst: &mut [u8]) {

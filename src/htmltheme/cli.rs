@@ -7,6 +7,12 @@
 //!
 //! Exit codes: 0 = done, 1 = the job failed (theme refused, helper or runtime missing ...),
 //! 2 = bad command line.
+//!
+//! **Windows:** the release app is a GUI-subsystem program (no console window when started by a
+//! double click), which has no stdout or stderr of its own. Before a flag prints anything,
+//! [`console::attach`] joins the console of the program that started it (`cmd`, PowerShell) and
+//! points the two output handles at it (unless they were redirected), so the text appears where the
+//! person typed. See "Windows (I19)" in `docs/features/themes.md` for what that cannot do.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -246,7 +252,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
 /// otherwise does the job and exits the process (0 on success, 1 when the job failed, 2 for a bad
 /// command line).
 pub fn run_or_exit() {
-    match parse(std::env::args_os().skip(1)) {
+    let parsed = parse(std::env::args_os().skip(1));
+    if !matches!(parsed, Ok(Cli::Run)) {
+        console::attach(); // every other outcome says something
+    }
+    match parsed {
         Ok(Cli::Run) => {}
         Ok(Cli::Help) => {
             print!("{HELP}");
@@ -272,10 +282,41 @@ pub fn run_or_exit() {
     }
 }
 
+/// Output for the flags in a Windows console (see the module doc); nothing to do elsewhere.
+mod console {
+    /// Join the parent's console and give stdout / stderr a handle on it where they have none.
+    /// Harmless when there is no parent console (a double click: nothing to print to) or the process
+    /// has a console already (a debug build, which is a console program).
+    #[cfg(windows)]
+    pub fn attach() {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        // SAFETY: plain console calls at the start of `main`, before any other thread exists. The
+        // opened `CONOUT$` handle is handed to the process's standard handle slot and never closed.
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                return;
+            }
+            for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(which);
+                // A redirected stream (`> file`, `| more`) has a valid handle already: keep it.
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+                        SetStdHandle(which, f.into_raw_handle() as HANDLE);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn attach() {}
+}
+
 /// The helper and the Chromium runtime must be there before the window opens: a person who asks
 /// to test a theme is not served by the built-in HUD that the overlay falls back to (one log line)
 /// when they are missing. (`--screenshot` needs them as well and fails at its own start.)
-#[cfg(target_os = "linux")]
 fn check_runtime() -> Result<(), String> {
     super::host::find_helper()?;
     super::host::find_runtime()?;
@@ -295,7 +336,6 @@ fn use_settings_file(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn start_test_mode(o: TestOpts) {
     let resolved = check_runtime()
         .and_then(|()| o.settings.as_deref().map_or(Ok(()), use_settings_file))
@@ -318,7 +358,6 @@ fn start_test_mode(o: TestOpts) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn screenshot(o: ShotOpts) {
     super::testmode::set_real_map(o.real_map);
     let opts = super::screenshot::Opts { theme: o.theme, scenario: o.scenario, file: o.file, at: o.at, size: o.size };
@@ -332,18 +371,6 @@ fn screenshot(o: ShotOpts) {
             std::process::exit(1);
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn start_test_mode(_: TestOpts) {
-    eprintln!("--test-overlay is available on Linux only for now");
-    std::process::exit(1);
-}
-
-#[cfg(not(target_os = "linux"))]
-fn screenshot(_: ShotOpts) {
-    eprintln!("--screenshot is available on Linux only for now");
-    std::process::exit(1);
 }
 
 #[cfg(test)]
