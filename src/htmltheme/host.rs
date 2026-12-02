@@ -33,6 +33,7 @@ use super::settings::{self, Settings};
 use super::testmode::{self, Watcher};
 use super::{Theme, ThemeState, ThemeStatus};
 use crate::hud::placement::{self, MapSlot, Placement};
+use crate::i18n::tr;
 
 /// The shared-memory wire format, included from the helper's crate by path so the app needs no
 /// `cef` dependency and the two sides cannot drift.
@@ -186,14 +187,24 @@ pub type EventTx = Sender<(u64, HostEvent)>;
 pub fn find_helper() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("FORZA_WEB_BIN").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
-        return if p.is_file() { Ok(p) } else { Err(format!("FORZA_WEB_BIN={} does not exist", p.display())) };
+        return if p.is_file() { Ok(p) } else { Err(tr("FORZA_WEB_BIN={path} does not exist").replace("{path}", &p.display().to_string())) };
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let dir = exe.parent().ok_or("no exe dir")?;
     [dir.join("forza-web"), dir.join("../release/forza-web")]
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("the forza-web helper was not found next to {}", exe.display()))
+        .ok_or_else(|| helper_not_found(&exe))
+}
+
+/// The reason `find_helper` gives (one place, so the Theme page's test pictures show the real text).
+pub fn helper_not_found(exe: &std::path::Path) -> String {
+    tr("the forza-web helper was not found next to {path}").replace("{path}", &exe.display().to_string())
+}
+
+/// The reason the overlay falls back to the built-in HUD when the helper reports a load error.
+pub fn page_load_failed(msg: &str) -> String {
+    format!("{} {msg}", tr("the theme's page did not load:"))
 }
 
 /// The Chromium runtime folder: `FORZA_WEB_RUNTIME` (exactly that folder, no further search, so a
@@ -216,15 +227,18 @@ fn resolve_runtime(explicit: Option<PathBuf>, base: &std::path::Path) -> Result<
             let dir = runtime::runtime_dir_in(base);
             return match runtime::status_in(base) {
                 Status::Ready { .. } => Ok(dir),
-                Status::WrongVersion { found } => Err(format!("the Chromium runtime in {} is version {found}, not {}; install the current one on the Overlay tab's Theme page", dir.display(), runtime::CEF_VERSION)),
-                Status::Missing | Status::Partial => Err(format!("the Chromium runtime is not installed (no complete install in {}); install it on the Overlay tab's Theme page", dir.display())),
+                Status::WrongVersion { found } => Err(tr("the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab's Theme page")
+                    .replace("{dir}", &dir.display().to_string())
+                    .replace("{found}", &found)
+                    .replace("{want}", runtime::CEF_VERSION)),
+                Status::Missing | Status::Partial => Err(tr("the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab's Theme page").replace("{dir}", &dir.display().to_string())),
             };
         }
     };
     if dir.join("libcef.so").is_file() {
         Ok(dir)
     } else {
-        Err(format!("the Chromium runtime is missing (no libcef.so in {})", dir.display()))
+        Err(tr("the Chromium runtime is missing (no libcef.so in {dir})").replace("{dir}", &dir.display().to_string()))
     }
 }
 
@@ -260,7 +274,7 @@ fn profile_root() -> PathBuf {
     crate::config::app_data_dir().join("web-profile")
 }
 
-fn pid_alive(pid: i32) -> bool {
+pub(super) fn pid_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists. EPERM = it exists, but is not ours.
     unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
@@ -497,7 +511,7 @@ impl Page {
     fn rel(self, theme: &Theme) -> Result<&str, String> {
         match self {
             Page::Overlay => Ok(&theme.manifest.pages.overlay),
-            Page::Settings => theme.manifest.pages.settings.as_deref().ok_or_else(|| format!("the theme \"{}\" has no settings page (no pages.settings in theme.json)", theme.manifest.id)),
+            Page::Settings => theme.manifest.pages.settings.as_deref().ok_or_else(|| tr("the theme \"{id}\" has no settings page (no pages.settings in theme.json)").replace("{id}", &theme.manifest.id)),
         }
     }
 }
@@ -552,7 +566,7 @@ impl Host {
             }
             r => r,
         }
-        .map_err(|e| format!("shared memory {}: {e}", shm_path.display()))?;
+        .map_err(|e| format!("{} {}: {e}", tr("shared memory"), shm_path.display()))?;
         let profile = profile_root().join(format!("{}-{n}", std::process::id()));
         let cleanup = |e: String| {
             let _ = std::fs::remove_file(&shm_path);
@@ -560,8 +574,8 @@ impl Host {
             e
         };
         remove_stale_profiles();
-        std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("profile folder {}: {e}", profile.display())))?;
-        file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("shared memory size: {e}")))?;
+        std::fs::create_dir_all(&profile).map_err(|e| cleanup(format!("{} {}: {e}", tr("profile folder"), profile.display())))?;
+        file.set_len(proto::FILE_SIZE as u64).map_err(|e| cleanup(format!("{}: {e}", tr("shared memory size"))))?;
         // SAFETY: a file we just created and sized, only ever accessed through `proto`'s atomics.
         let mut map = unsafe { memmap2::MmapOptions::new().len(proto::FILE_SIZE).map_mut(&file) }.map_err(|e| cleanup(format!("mmap: {e}")))?;
         // SAFETY: `map` lives as long as `shm` (both are fields of the host; the map is never moved out).
@@ -596,11 +610,11 @@ impl Host {
             ld.push(old);
         }
         cmd.env("LD_LIBRARY_PATH", ld);
-        let mut child = cmd.spawn().map_err(|e| cleanup(format!("starting {}: {e}", helper.display())))?;
+        let mut child = cmd.spawn().map_err(|e| cleanup(format!("{} {}: {e}", tr("starting"), helper.display())))?;
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(cleanup("no helper pipes".into()));
+            return Err(cleanup(tr("no helper pipes").into()));
         };
         eprintln!(
             "overlay: theme \"{}\": helper pid {} started for {}x{}{}, runtime {}",
@@ -1067,7 +1081,7 @@ impl Supervisor {
     fn start(&mut self, w: &Want, size: [u32; 2]) {
         let theme = match super::resolve(&w.theme) {
             Ok(t) if t.overlay_path().is_file() => t,
-            Ok(t) => return self.give_up(format!("the theme's page {} does not exist", t.manifest.pages.overlay)),
+            Ok(t) => return self.give_up(tr("the theme's page {page} does not exist").replace("{page}", &t.manifest.pages.overlay)),
             Err(e) => return self.give_up(e.to_string()),
         };
         self.gen += 1;
@@ -1102,7 +1116,7 @@ impl Supervisor {
         self.stop_host();
         self.failures = if healthy { 1 } else { self.failures + 1 };
         if self.failures >= MAX_ATTEMPTS {
-            return self.give_up(format!("{reason} ({} starts in a row failed)", self.failures));
+            return self.give_up(tr("{reason} ({n} starts in a row failed)").replace("{reason}", &reason).replace("{n}", &self.failures.to_string()));
         }
         let wait = Duration::from_secs(u64::from(self.failures)); // 1 s, then 2 s
         eprintln!("overlay: theme helper failed ({reason}); starting it again in {} s", wait.as_secs());
@@ -1148,14 +1162,14 @@ impl Supervisor {
                 return true;
             }
             HostEvent::Loaded(status) if status >= 400 => {
-                self.give_up(format!("the theme's page did not load (status {status})"));
+                self.give_up(tr("the theme's page did not load (status {status})").replace("{status}", &status.to_string()));
             }
             HostEvent::Loaded(_) | HostEvent::Delivered(_) | HostEvent::Placement | HostEvent::Cursor(_) | HostEvent::Selection(_) | HostEvent::Blocked => {}
-            HostEvent::Error { kind, msg } if kind == "load" => self.give_up(format!("the theme's page did not load: {msg}")),
+            HostEvent::Error { kind, msg } if kind == "load" => self.give_up(page_load_failed(&msg)),
             HostEvent::Error { kind, msg } => self.fail(format!("{kind}: {msg}")),
             HostEvent::Eof => {
                 let status = self.host.as_mut().map_or_else(String::new, Host::reap);
-                self.fail(format!("the helper stopped ({status})"));
+                self.fail(tr("the helper stopped ({status})").replace("{status}", &status));
             }
         }
         false
@@ -1222,7 +1236,7 @@ impl Supervisor {
             if !self.ready {
                 let left = READY_TIMEOUT.saturating_sub(h.started.elapsed());
                 if left.is_zero() {
-                    self.fail(format!("no \"ready\" from the helper within {} s", READY_TIMEOUT.as_secs()));
+                    self.fail(tr("no \"ready\" from the helper within {n} s").replace("{n}", &READY_TIMEOUT.as_secs().to_string()));
                 } else {
                     return Some(left);
                 }

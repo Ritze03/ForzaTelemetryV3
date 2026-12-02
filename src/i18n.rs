@@ -7,6 +7,7 @@
 // mode, so the whole tree renders between two `set_language` calls. Upgrade
 // path: pass an explicit context if this ever renders off the UI thread.
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -30,9 +31,20 @@ impl Language {
     }
 }
 
+#[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
+// In test builds the language is per thread: tests run in parallel, and a test that switches to
+// German (`with_language`) must not turn the English text another test asserts on into German.
+#[cfg(test)]
+thread_local! {
+    static CURRENT_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 pub fn set_language(l: Language) {
+    #[cfg(test)]
+    CURRENT_TEST.with(|c| c.set(l as u8));
+    #[cfg(not(test))]
     CURRENT.store(l as u8, Ordering::Relaxed);
 }
 
@@ -45,7 +57,11 @@ pub fn language_code() -> &'static str {
 }
 
 fn current() -> Language {
-    match CURRENT.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    let v = CURRENT_TEST.with(|c| c.get());
+    #[cfg(not(test))]
+    let v = CURRENT.load(Ordering::Relaxed);
+    match v {
         1 => Language::German,
         _ => Language::English,
     }
@@ -60,9 +76,9 @@ pub fn tr(s: &'static str) -> &'static str {
     }
 }
 
-/// Test helper: run `f` with the UI language set to `l`, then back to English. The language is a
-/// process-wide static and tests run in parallel, so every test that switches it, or asserts on
-/// English text, goes through this lock (one at a time).
+/// Test helper: run `f` with the UI language set to `l`, then back to English. In test builds the
+/// language is per thread (see `CURRENT_TEST`), so a German test cannot change what a test on
+/// another thread sees; the lock only keeps the old one-at-a-time behaviour for tests that switch.
 #[cfg(test)]
 pub fn with_language<R>(l: Language, f: impl FnOnce() -> R) -> R {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1551,8 +1567,8 @@ fn de(s: &str) -> Option<&'static str> {
         "Stop test mode" => "Testmodus beenden",
         "Start test mode" => "Testmodus starten",
         "Needs an installed theme and the Chromium runtime." => "Braucht ein installiertes Theme und die Chromium-Laufzeit.",
-        "Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."
-            => "Zeigt das gewählte Theme mit erfundenen Spieldaten, ohne das Spiel, in einem zweiten Fenster. Es wird nichts gespeichert.",
+        "Shows the selected theme with fake game data, without the game, in a second window. No settings are saved."
+            => "Zeigt das gewählte Theme mit erfundenen Spieldaten, ohne das Spiel, in einem zweiten Fenster. Es werden keine Einstellungen gespeichert.",
         "Theme settings" => "Theme-Einstellungen",
         "This theme has no settings page." => "Dieses Theme hat keine Einstellungsseite.",
         "The settings page needs the theme helper (forza-web), which was not found."
@@ -1569,6 +1585,58 @@ fn de(s: &str) -> Option<&'static str> {
         "Typing goes to the page. Press Esc or click outside it to use the app's keys again."
             => "Tastatureingaben gehen an die Seite. Drücke Esc oder klicke außerhalb, um wieder die Tasten der App zu nutzen.",
         "Click the page to use it with mouse and keyboard." => "Klicke auf die Seite, um sie mit Maus und Tastatur zu bedienen.",
+
+        // Reasons built by the app for the Theme page and the settings card (host, page, theme store).
+        // The helper's and Chromium's own texts (net::ERR_…, the sandbox reason) stay as they come.
+        "FORZA_WEB_BIN={path} does not exist" => "FORZA_WEB_BIN={path} existiert nicht",
+        "the forza-web helper was not found next to {path}" => "der Helfer forza-web wurde neben {path} nicht gefunden",
+        "the Chromium runtime in {dir} is version {found}, not {want}; install the current one on the Overlay tab's Theme page"
+            => "die Chromium-Laufzeit in {dir} hat die Version {found}, nicht {want}; installiere die aktuelle auf der Theme-Seite des Overlay-Tabs",
+        "the Chromium runtime is not installed (no complete install in {dir}); install it on the Overlay tab's Theme page"
+            => "die Chromium-Laufzeit ist nicht installiert (keine vollständige Installation in {dir}); installiere sie auf der Theme-Seite des Overlay-Tabs",
+        "the Chromium runtime is missing (no libcef.so in {dir})" => "die Chromium-Laufzeit fehlt (keine libcef.so in {dir})",
+        "the theme's page {page} does not exist" => "die Seite {page} des Themes existiert nicht",
+        "{reason} ({n} starts in a row failed)" => "{reason} ({n} Starts hintereinander sind fehlgeschlagen)",
+        "the theme's page did not load (status {status})" => "die Seite des Themes wurde nicht geladen (Status {status})",
+        "the theme's page did not load:" => "die Seite des Themes wurde nicht geladen:",
+        "the helper stopped ({status})" => "der Helfer wurde beendet ({status})",
+        "no \"ready\" from the helper within {n} s" => "der Helfer hat sich nicht innerhalb von {n} s gemeldet",
+        "the theme \"{id}\" has no settings page (no pages.settings in theme.json)" => "das Theme \"{id}\" hat keine Einstellungsseite (kein pages.settings in theme.json)",
+        "shared memory" => "Shared Memory",
+        "shared memory size" => "Größe des Shared Memory",
+        "profile folder" => "Profilordner",
+        "starting" => "Start von",
+        "no helper pipes" => "keine Leitungen zum Helfer",
+        "could not start the page's event loop" => "die Ereignisschleife der Seite konnte nicht gestartet werden",
+        "the page did not load (status {status})" => "die Seite wurde nicht geladen (Status {status})",
+        "the page did not load:" => "die Seite wurde nicht geladen:",
+        "the page's process stopped:" => "der Prozess der Seite wurde beendet:",
+        "the helper stopped" => "der Helfer wurde beendet",
+        "the helper did not say \"ready\" within {n} s" => "der Helfer hat sich nicht innerhalb von {n} s gemeldet",
+        "the theme \"{id}\" has no settings page" => "das Theme \"{id}\" hat keine Einstellungsseite",
+        "no theme with the id \"{id}\" is installed" => "es ist kein Theme mit der ID \"{id}\" installiert",
+        "writing {name}" => "Schreiben von {name}",
+        "creating \"{path}\"" => "Anlegen von \"{path}\"",
+        "replacing \"{path}\"" => "Ersetzen von \"{path}\"",
+        "installing \"{path}\"" => "Installieren von \"{path}\"",
+        "copying a theme file" => "Kopieren einer Theme-Datei",
+        "the theme is larger than {n} MiB when unpacked, which is the limit" => "das Theme ist entpackt größer als {n} MiB, das ist die Grenze",
+        "the theme has more than {n} files and folders, which is the limit" => "das Theme hat mehr als {n} Dateien und Ordner, das ist die Grenze",
+        "is \"{id}\" but the theme is installed in the folder \"{folder}\"" => "ist \"{id}\", aber das Theme ist im Ordner \"{folder}\" installiert",
+        "there is no {file} in the theme folder" => "im Theme-Ordner gibt es keine {file}",
+        "{file} cannot be read" => "{file} kann nicht gelesen werden",
+        "{file} is not valid" => "{file} ist ungültig",
+        "is missing" => "fehlt",
+        "must not be empty" => "darf nicht leer sein",
+        "has the unknown value \"{value}\" (known: {known})" => "hat den unbekannten Wert \"{value}\" (bekannt: {known})",
+        "must be 1 to {max} characters long (it is {n})" => "muss 1 bis {max} Zeichen lang sein (es sind {n})",
+        "may only contain a-z, 0-9, \"-\" and \"_\" (found {c})" => "darf nur a-z, 0-9, \"-\" und \"_\" enthalten (gefunden: {c})",
+        "must start with a letter or a digit" => "muss mit einem Buchstaben oder einer Ziffer beginnen",
+        "must be a path inside the theme, not an absolute one (\"{p}\")" => "muss ein Pfad innerhalb des Themes sein, kein absoluter (\"{p}\")",
+        "must not contain \"..\" (\"{p}\")" => "darf kein \"..\" enthalten (\"{p}\")",
+        "must name a file (\"{p}\")" => "muss eine Datei benennen (\"{p}\")",
+        "points to \"{p}\", which is not a file in the theme" => "verweist auf \"{p}\", das keine Datei im Theme ist",
+        "points to \"{p}\", which leads outside the theme folder" => "verweist auf \"{p}\", das aus dem Theme-Ordner herausführt",
 
         _ => return None,
     })

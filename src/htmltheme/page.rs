@@ -22,6 +22,7 @@ use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
 
 use super::host::{Host, HostEvent, Page, PageCursor, PageFrame, READY_TIMEOUT};
 use super::settings::Settings;
+use crate::i18n::tr;
 
 /// `cef_event_flags_t` bits of [`Input`]'s `mods` (the helper masks everything else away).
 pub mod mods {
@@ -249,7 +250,7 @@ fn manage(shared: Arc<Shared>, rx: channel::Channel<Ctl>, wake: Wake) {
         wake();
     };
     let Ok(mut el) = EventLoop::<Pending>::try_new() else {
-        set(&mut |st| st.state = PageState::Failed("could not start the page's event loop".into()));
+        set(&mut |st| st.state = PageState::Failed(tr("could not start the page's event loop").into()));
         return;
     };
     let (ev_tx, ev_rx) = channel::channel::<(u64, HostEvent)>();
@@ -326,10 +327,10 @@ fn manage(shared: Arc<Shared>, rx: channel::Channel<Ctl>, wake: Wake) {
                         });
                     }
                 }
-                HostEvent::Loaded(status) if status >= 400 => fail(&mut run, format!("the page did not load (status {status})")),
-                HostEvent::Error { kind, msg } if kind == "load" => fail(&mut run, format!("the page did not load: {msg}")),
-                HostEvent::Error { msg, .. } => fail(&mut run, format!("the page's process stopped: {msg}")),
-                HostEvent::Eof => fail(&mut run, "the helper stopped".into()),
+                HostEvent::Loaded(status) if status >= 400 => fail(&mut run, page_status_reason(status)),
+                HostEvent::Error { kind, msg } if kind == "load" => fail(&mut run, format!("{} {msg}", tr("the page did not load:"))),
+                HostEvent::Error { msg, .. } => fail(&mut run, format!("{} {msg}", tr("the page's process stopped:"))),
+                HostEvent::Eof => fail(&mut run, tr("the helper stopped").into()),
                 HostEvent::Cursor(c) => set(&mut |st| st.cursor = c),
                 HostEvent::Selection(text) => set(&mut |st| st.selection = Some(text.clone())),
                 HostEvent::Blocked => set(&mut |st| st.blocked = true),
@@ -337,9 +338,14 @@ fn manage(shared: Arc<Shared>, rx: channel::Channel<Ctl>, wake: Wake) {
             }
         }
         if run.as_ref().is_some_and(|r| !r.ready && r.started.elapsed() >= READY_TIMEOUT) {
-            fail(&mut run, format!("the helper did not say \"ready\" within {} s", READY_TIMEOUT.as_secs()));
+            fail(&mut run, tr("the helper did not say \"ready\" within {n} s").replace("{n}", &READY_TIMEOUT.as_secs().to_string()));
         }
     }
+}
+
+/// The reason the settings card shows when its page answers with an error status.
+pub fn page_status_reason(status: i64) -> String {
+    tr("the page did not load (status {status})").replace("{status}", &status.to_string())
 }
 
 /// Start the helper for `spec`'s settings page, on the theme's shared settings (so a change in the
@@ -347,7 +353,7 @@ fn manage(shared: Arc<Shared>, rx: channel::Channel<Ctl>, wake: Wake) {
 fn start(gen: u64, spec: &Spec, tx: super::host::EventTx) -> Result<Host, String> {
     let theme = super::resolve(&spec.theme).map_err(|e| e.to_string())?;
     if !theme.settings_path().is_some_and(|p| p.is_file()) {
-        return Err(format!("the theme \"{}\" has no settings page", spec.theme));
+        return Err(tr("the theme \"{id}\" has no settings page").replace("{id}", &spec.theme));
     }
     let settings = Settings::shared(&theme.manifest.id)?;
     Host::start_page_at(gen, &theme, Page::Settings, settings, spec.allow_network, spec.size, spec.scale, tx, false)

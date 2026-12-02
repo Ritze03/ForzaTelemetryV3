@@ -141,8 +141,14 @@ fn install(browser: i32, frame: &Frame, context: &mut V8Context) {
 /// mouse and keyboard, so it gets no way to grab the pointer or to cover more than its own box
 /// (`requestPointerLock`, `requestFullscreen`). The helper does not give it either (no pointer
 /// lock handler, the view never changes size by itself), this is the belt behind the braces.
+/// The third line: `window.close()` would close the browser and end the helper (CEF treats a
+/// script's close of the only window like the user's), so `close` is a no-op on `Window.prototype`
+/// and on the window itself, in every frame (`iframe.contentWindow.close`, `self.close`,
+/// `top.close` all reach one of the two). The life-span handler's `do_close` refuses a close the
+/// helper did not ask for as the second layer (`browser::WebLifeSpan`).
 const HARDEN_JS: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport']) { try { delete window[n]; } catch (e) {} } \
-for (const n of ['requestPointerLock', 'requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) { try { delete Element.prototype[n]; } catch (e) {} }";
+for (const n of ['requestPointerLock', 'requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) { try { delete Element.prototype[n]; } catch (e) {} } \
+try { const none = function close() {}; Object.defineProperty(Window.prototype, 'close', { value: none, writable: false, configurable: false }); Object.defineProperty(window, 'close', { value: none, writable: false, configurable: false }); } catch (e) {}";
 
 // Second run of `HARDEN_JS`, when a frame's load starts. Chromium adds `RTCDataChannel` and
 // `WebTransport` to the global object *after* `on_context_created` (measured: not there at context
@@ -240,7 +246,15 @@ wrap_render_process_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::settings_rev;
+    use super::{settings_rev, HARDEN_JS};
+
+    #[test]
+    fn the_hardening_covers_every_name_it_promises() {
+        // The behaviour is checked live (`ui::settings_live`); this keeps the list from losing a name.
+        for n in ["RTCPeerConnection", "WebTransport", "requestPointerLock", "requestFullscreen", "Window.prototype, 'close'", "window, 'close'"] {
+            assert!(HARDEN_JS.contains(n), "{n}");
+        }
+    }
 
     #[test]
     fn the_revision_is_read_from_the_front_of_a_settings_text() {

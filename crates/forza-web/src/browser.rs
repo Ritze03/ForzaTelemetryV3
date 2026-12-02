@@ -250,6 +250,10 @@ thread_local! {
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
 }
 
+/// Set by [`close`]: the only close of the browser the helper wants. A close the page asked for
+/// (`window.close()`) is refused in `do_close`.
+static CLOSE_ASKED: AtomicBool = AtomicBool::new(false);
+
 pub fn set_browser(b: Browser) {
     UI.with_borrow_mut(|ui| ui.browser = Some(b));
 }
@@ -260,6 +264,7 @@ fn host() -> Option<BrowserHost> {
 
 /// Close the browser (its `on_before_close` ends the message loop). Any thread.
 pub fn close() {
+    CLOSE_ASKED.store(true, Ordering::SeqCst);
     post_ui(|| {
         let closed = UI.with_borrow_mut(|ui| match ui.browser.take().and_then(|b| b.host()) {
             Some(host) => {
@@ -693,6 +698,12 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut c_int>,
         ) -> c_int {
             self.theme as c_int
+        }
+
+        // A close the page started (`window.close()`, in a variant the script hardening missed)
+        // is refused (1 = cancel); the helper's own `close()` goes through.
+        fn do_close(&self, _browser: Option<&mut Browser>) -> c_int {
+            (self.theme && !CLOSE_ASKED.load(Ordering::SeqCst)) as c_int
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {

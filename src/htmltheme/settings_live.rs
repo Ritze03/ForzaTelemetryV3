@@ -300,3 +300,24 @@ fn a_flood_of_sets_is_coalesced_and_the_last_value_is_saved() {
     assert_eq!(on_disk["final"], on_disk["slider"], "and so is the last change of all");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `window.close()` (and its variants) on the OVERLAY page must not end the helper either: the
+/// page calls them, then paints band a green; the rig panics on an `Eof`.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn window_close_on_the_overlay_page_does_not_end_the_helper() {
+    let base = scratch("close");
+    let script = "const a = document.getElementById('a'); window.close(); self.close(); top.close(); \
+                  const i = document.createElement('iframe'); document.body.appendChild(i); i.contentWindow.close(); \
+                  setTimeout(() => { window.close(); a.style.background = 'rgb(0,200,0)'; }, 1500);";
+    let probe = Probe::new("close", "f286overlayclose", &page(script), &page(""));
+    let theme = probe.theme();
+    let s = Settings::shared_in(&base, "f286overlayclose", false).unwrap();
+    let mut rig = Rig::new();
+    let overlay = rig.start(1, &theme, Page::Overlay, &s);
+    rig.until("the page to paint green after its close calls", Duration::from_secs(20), || px(&overlay, 5, 20) == rgb(0, 200, 0));
+    rig.shutting_down = true;
+    drop(overlay);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&base);
+}

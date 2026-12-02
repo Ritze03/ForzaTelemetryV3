@@ -34,6 +34,8 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::i18n::tr;
+
 pub use manifest::{Manifest, ManifestError};
 
 /// What the overlay's HTML theme is doing, for the UI to show (the Theme page, plan step I12).
@@ -159,7 +161,7 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LoadError::NotInstalled(id) => write!(f, "no theme with the id \"{id}\" is installed"),
+            LoadError::NotInstalled(id) => f.write_str(&tr("no theme with the id \"{id}\" is installed").replace("{id}", id)),
             LoadError::Invalid(e) => e.fmt(f),
         }
     }
@@ -173,7 +175,7 @@ fn load_dir(dir: &Path, folder: &str) -> Result<Manifest, ManifestError> {
     if m.id != folder {
         return Err(ManifestError::Field {
             field: "id".into(),
-            problem: format!("is \"{}\" but the theme is installed in the folder \"{folder}\"", m.id),
+            problem: tr("is \"{id}\" but the theme is installed in the folder \"{folder}\"").replace("{id}", &m.id).replace("{folder}", folder),
         });
     }
     Ok(m)
@@ -249,13 +251,11 @@ impl fmt::Display for InstallError {
         match self {
             InstallError::Manifest(e) => e.fmt(f),
             InstallError::Source(s) | InstallError::Unsafe(s) => f.write_str(s),
-            InstallError::TooLarge => write!(
-                f,
-                "the theme is larger than {} MiB when unpacked, which is the limit",
-                MAX_THEME_BYTES / 1024 / 1024
-            ),
+            InstallError::TooLarge => {
+                f.write_str(&tr("the theme is larger than {n} MiB when unpacked, which is the limit").replace("{n}", &(MAX_THEME_BYTES / 1024 / 1024).to_string()))
+            }
             InstallError::TooManyFiles => {
-                write!(f, "the theme has more than {MAX_THEME_ENTRIES} files and folders, which is the limit")
+                f.write_str(&tr("the theme has more than {n} files and folders, which is the limit").replace("{n}", &MAX_THEME_ENTRIES.to_string()))
             }
             InstallError::Io { what, err } => write!(f, "{what}: {err}"),
         }
@@ -313,7 +313,7 @@ fn install_embedded_in(base: &Path, files: EmbeddedFiles) -> Result<Installed, I
     let themes = themes_dir_in(base);
     let staging = Staging::new(&themes)?;
     for (name, bytes) in files {
-        fs::write(staging.path.join(name), bytes).map_err(io_err(format!("writing {name}")))?;
+        fs::write(staging.path.join(name), bytes).map_err(io_err(tr("writing {name}").replace("{name}", name)))?;
     }
     finish(&themes, staging)
 }
@@ -346,10 +346,10 @@ fn unique(prefix: &str) -> String {
 
 impl Staging {
     fn new(themes: &Path) -> Result<Staging, InstallError> {
-        fs::create_dir_all(themes).map_err(io_err(format!("creating \"{}\"", themes.display())))?;
+        fs::create_dir_all(themes).map_err(io_err(tr("creating \"{path}\"").replace("{path}", &themes.display().to_string())))?;
         let path = themes.join(unique("installing"));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir(&path).map_err(io_err(format!("creating \"{}\"", path.display())))?;
+        fs::create_dir(&path).map_err(io_err(tr("creating \"{path}\"").replace("{path}", &path.display().to_string())))?;
         Ok(Staging { path })
     }
 }
@@ -368,7 +368,7 @@ fn finish(themes: &Path, staging: Staging) -> Result<Installed, InstallError> {
     let replaced = target.exists();
     if replaced {
         let old = themes.join(unique("old"));
-        fs::rename(&target, &old).map_err(io_err(format!("replacing \"{}\"", target.display())))?;
+        fs::rename(&target, &old).map_err(io_err(tr("replacing \"{path}\"").replace("{path}", &target.display().to_string())))?;
         if let Err(err) = fs::rename(&staging.path, &target) {
             let _ = fs::rename(&old, &target);
             return Err(InstallError::Io { what: format!("installing \"{}\"", target.display()), err });
@@ -376,7 +376,7 @@ fn finish(themes: &Path, staging: Staging) -> Result<Installed, InstallError> {
         let _ = fs::remove_dir_all(&old);
     } else {
         fs::rename(&staging.path, &target)
-            .map_err(io_err(format!("installing \"{}\"", target.display())))?;
+            .map_err(io_err(tr("installing \"{path}\"").replace("{path}", &target.display().to_string())))?;
     }
     Ok(Installed { id: manifest.id, dir: target, replaced })
 }
@@ -393,7 +393,7 @@ impl Budget {
     }
 
     fn copy(&mut self, r: &mut impl Read, w: &mut impl Write) -> Result<(), InstallError> {
-        let n = io::copy(&mut r.take(self.bytes + 1), w).map_err(io_err("copying a theme file"))?;
+        let n = io::copy(&mut r.take(self.bytes + 1), w).map_err(io_err(tr("copying a theme file")))?;
         if n > self.bytes {
             return Err(InstallError::TooLarge);
         }

@@ -52,8 +52,12 @@ forza-telemetry --test-overlay example-minimap # the built-in theme that places 
   install on the machine there is no satellite image or roads (see
   [no game install](api.md#without-a-game-install)); the frame, compass, route and players still
   show.
-- **Nothing you do in the app is saved** while it runs in test mode: the settings, the profiles
-  and the overlay choice stay as they were. The overlay shows your theme for this run only.
+- **Nothing you do in the app is saved** while it runs in test mode: no settings, config, profile
+  or theme data are written, and the overlay choice stays as it was. The overlay shows your theme for
+  this run only. *Caches may be written:* when your theme uses the minimap, or the app draws its own
+  map, the app builds its map caches in the app data folder (`map_cache/`, about 1 GiB, and
+  `map_editor/`) the way a normal start does; they are rebuilt whenever they are missing and hold
+  no settings.
 - **Your theme's own settings work here, read-only** (see [the `forza` API](api.md#settings)).
   The saved settings file of the theme is read, and followed: edit
   `<app data>/theme-settings/<id>.json` by hand and the page changes within about a second.
@@ -91,10 +95,13 @@ page and back (the page is stopped a moment after the card leaves the screen and
   draws an accent ring around it. Give your controls a `:focus-visible` style so keyboard users see
   where they are.
 - **Does not work:** drag and drop, input methods (IME, composed characters from a dead key may not
-  arrive), popups drawn outside the page (`<select>` lists, date pickers, the colour picker of
-  `<input type="color">`: use a text field, buttons, or your own list), JavaScript dialogs
-  (`alert`, `confirm`), file choosers, downloads, `window.open`, printing, the context menu,
-  fullscreen and pointer lock. All of these are silently refused.
+  arrive), popups drawn outside the page (`<select>` lists, `<datalist>`, the pickers of
+  `<input type="date">` / `time` / `datetime-local`, the colour picker of `<input type="color">`:
+  use buttons with the active one marked, radio buttons, or a text field that checks its value; see
+  [the list in the settings API](api.md#on-the-settings-page)), tooltips from `title`, JavaScript
+  dialogs (`alert`, `confirm`, `prompt`), file choosers (`<input type="file">`), downloads,
+  `window.open`, `window.close`, printing, the context menu, fullscreen and pointer lock. All of
+  these are silently refused.
 - **A page that does not scroll swallows the wheel** over its area; the app's own page does not move.
 - `forza.data` is `null` here. Anything else works as on the overlay page; a network request is only
   allowed when the user ticked *Allow network access* for your theme, and the card says so when your
@@ -168,7 +175,8 @@ forza-telemetry --screenshot big.png --size 3840x2160
   where the page paints nothing there). Look at the placement with `--test-overlay`.
   *Why:* making a second map renderer for screenshots would mean two that can differ; the overlay's
   is the one that counts.
-- Like the test mode, it **saves no setting** and nothing else the app owns. It prints your
+- Like the test mode, it **saves no setting, config or theme data** (a minimap in the picture may
+  build the same map caches as the test mode). It prints your
   page's `console` messages to the terminal too.
 
 ## When something goes wrong

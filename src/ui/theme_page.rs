@@ -243,7 +243,7 @@ impl ThemePage {
             .into_iter()
             .map(|t| match t.manifest {
                 Ok(m) => Row {
-                    detail: if m.author.is_empty() { m.version.clone() } else { format!("{} \u{00B7} {} {}", m.version, tr("by"), m.author) },
+                    detail: detail(&m.version, &m.author),
                     settings_page: m.pages.settings.is_some(),
                     id: t.folder,
                     name: m.name,
@@ -594,13 +594,22 @@ impl ThemePage {
                     hint_col(ui, n, theme::DANGER);
                 }
             }
-            hint(ui, tr("Shows the selected theme with fake game data, without the game, in a second window. Nothing is saved."));
+            hint(ui, tr("Shows the selected theme with fake game data, without the game, in a second window. No settings are saved."));
             // Two HUDs: this instance's own overlay keeps drawing under the test window's. Why a hint
             // and not switching it off meanwhile: nothing to restore, so it can't be left off by accident.
             if self.test.is_some() && cfg.overlay.enabled {
                 hint(ui, tr("The test window draws its own overlay on top of this one. Switch the overlay off on the General page to see only the test."));
             }
         });
+    }
+}
+
+/// The grey line under a theme's name in the picker: its version, and "by <author>" when it has one.
+fn detail(version: &str, author: &str) -> String {
+    if author.is_empty() {
+        version.to_string()
+    } else {
+        format!("{version} \u{00B7} {} {author}", tr("by"))
     }
 }
 
@@ -626,9 +635,9 @@ mod tests {
 
     fn rows() -> Vec<Row> {
         vec![
-            Row { id: "example".into(), name: "Example theme".into(), detail: "1.0.0 \u{00B7} by The Forza Telemetry team".into(), error: None, settings_page: true },
+            Row { id: "example".into(), name: "Example theme".into(), detail: detail("1.0.0", "The Forza Telemetry team"), error: None, settings_page: true },
             Row { id: "plain".into(), name: "Plain theme".into(), detail: "1.0".into(), error: None, settings_page: false },
-            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some("\"id\" may only contain a-z, 0-9, \"-\" and \"_\" (found 'B')".into()), settings_page: false },
+            Row { id: "broken".into(), name: "broken".into(), detail: String::new(), error: Some(crate::htmltheme::Manifest::parse(r#"{"id":"Broken","name":"N","version":"1","pages":{"overlay":"i.html"}}"#).unwrap_err().to_string()), settings_page: false },
         ]
     }
 
@@ -649,7 +658,7 @@ mod tests {
         let mut out = vec![("internal", page(Status::Missing), AppConfig::default(), ThemeState::Off)];
         // The runtime is missing, the helper too, and the last download failed its checksum.
         let mut missing = page(Status::Missing);
-        missing.helper = Err("the forza-web helper was not found next to /usr/bin/forza-telemetry".into());
+        missing.helper = Err(crate::htmltheme::host::helper_not_found(std::path::Path::new("/opt/forza/forza-telemetry")));
         missing.outcome = Some(Outcome::Failed(InstallError::ChecksumMismatch { expected: String::new(), got: String::new() }));
         out.push(("missing", missing, html(), ThemeState::Off));
         // Downloading, 40 %.
@@ -659,7 +668,7 @@ mod tests {
         // Installed without strip and with missing libraries; the theme fell back.
         let mut done = page(ready());
         done.outcome = Some(Outcome::Installed { stripped: false, missing_libs: vec!["libnss3.so".into(), "libatk-1.0.so.0".into()] });
-        out.push(("fallback", done, html(), ThemeState::Fallback("the theme's page did not load: net::ERR_FILE_NOT_FOUND".into())));
+        out.push(("fallback", done, html(), ThemeState::Fallback(crate::htmltheme::host::page_load_failed("net::ERR_FILE_NOT_FOUND"))));
         // Running, with a test-mode window open (a stand-in child that only sleeps) and the network on.
         let mut run = page(ready());
         run.test = Some(TestRun { child: Command::new("sleep").arg("30").spawn().expect("sleep"), stopping: None });
@@ -675,7 +684,7 @@ mod tests {
         out.push(("waiting", page(ready()), html(), ThemeState::Off));
         out.push(("starting", page(ready()), html(), ThemeState::Starting));
         // The settings card in its own states (the helper is a stand-in: a placeholder picture).
-        let why = "the page did not load (status 404)".to_string();
+        let why = crate::htmltheme::page::page_status_reason(404);
         let plain = page(ready());
         let mut plain_cfg = html();
         plain_cfg.overlay.theme = "plain".into();

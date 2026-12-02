@@ -394,7 +394,7 @@ Default since D107: **3D** (it was Tilted); the view falls back to Tilted by its
   leaving 3D frees the renderer, a loading terrain asks for frames without touching GL, a hidden HUD
   never asks. CPU-side tests: `hud/tests.rs` `scene3d::*` (one callback, 2D underlay while not
   Ready, hidden reset, `wants_3d`).
-- **Not agent-testable:** smoothness while FH6 saturates the GPU (the user's check), Windows, and an
+- **Cannot be checked automatically (needs a person):** smoothness while FH6 saturates the GPU (the user's check), Windows, and an
   integrated GPU. `FORZA_MAP_3D_DEBUG=1` prints the renderer's status line once a second to stderr.
 
 #### Minimap frame (D75)
@@ -998,6 +998,20 @@ only while the renderer is Internal and no test window runs, behind the app's in
 (question, red Remove, Cancel). With `FORZA_WEB_RUNTIME` set the card says the runtime comes from
 that variable and offers no download; when `host::find_helper` fails it says the helper `forza-web`
 was not found and that it ships next to the app (there is nothing to download for it).
+
+**Reasons are in the UI's language (F286).** Every reason the app itself builds for the Theme page and
+the settings card goes through `tr()` with a German value, the variable parts inserted with
+`.replace("{name}", ...)` as the install errors do: `host::find_helper` / `find_runtime` and their
+reasons, the fallback reasons (`give_up`: page missing, page did not load, "N starts in a row
+failed", "the helper stopped", no `ready` in time), the settings card's `PageState::Failed` texts
+(`page.rs`), the theme store's `no theme with the id ...` and the `theme.json` errors in the picker
+(`manifest.rs`), and the reasons of the example install. *Why app-side only:* what Chromium or the
+helper says (`net::ERR_...`, the helper's `sandbox_why`, which is free text and not a stable kind the
+app could map) arrives as text in English and is shown as it came, after a translated sentence. The
+CLI prints the same texts (`--screenshot`, `--test-overlay`, `--install-theme`), in the app's
+language. The Theme page's test pictures build their reasons and the author line with the same
+functions as the real code (`host::helper_not_found`, `host::page_load_failed`,
+`page::page_status_reason`, `detail`), so the German snapshots show what a user sees.
 
 *Why the built-in HUD keeps working, and how a runtime is never half-used:* the helper start
 (`host::find_runtime`) takes the default folder only when `runtime::status()` is `Ready`, the same rule

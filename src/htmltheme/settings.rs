@@ -17,7 +17,8 @@
 //! * **Atomic saves:** a temp file in the same folder, fsynced, then renamed over the real one.
 //! * **User data is never silently thrown away:** a file that is not valid is read as `{}`, one
 //!   log line says so, and before the first save over it the file is renamed to
-//!   `<id>.json.broken-<time>`.
+//!   `<id>.json.broken-<time>`; the newest [`KEEP_BROKEN`] of those are kept, older ones deleted.
+//!   A `.tmp-<pid>` left by a killed process is removed on the next load ([`remove_stale_temps`]).
 //! * **Caps at the trust boundary** (the page is someone else's JavaScript): [`MAX_BYTES`],
 //!   [`MAX_KEYS`], [`MAX_KEY_LEN`], [`MAX_DEPTH`]. Keys are plain strings and never become paths:
 //!   the file name comes from the theme id alone (`manifest::check_id`).
@@ -218,10 +219,70 @@ fn keep_aside(path: &Path) -> std::io::Result<PathBuf> {
         let to = PathBuf::from(name);
         if !to.exists() {
             std::fs::rename(path, &to)?;
+            prune_broken(path);
             return Ok(to);
         }
     }
     Err(std::io::Error::other("no free name for the broken file"))
+}
+
+/// How many `<id>.json.broken-*` files are kept per theme: the newest ones. *Why a few and not
+/// none or all:* the person may want to get their values back from the last one; a theme whose
+/// file is broken again and again (a hand edit gone wrong, a bad sync) must not fill the folder.
+pub const KEEP_BROKEN: usize = 3;
+
+/// A temp file ([`write_atomic`]) older than this is stale whatever process wrote it: one save
+/// takes milliseconds.
+const STALE_TMP: Duration = Duration::from_secs(60);
+
+/// `(unix seconds, counter)` out of `<file>.broken-<secs>[-<n>]`, or `None` for another name.
+fn broken_stamp(name: &str, file: &str) -> Option<(u64, u32)> {
+    let rest = name.strip_prefix(file)?.strip_prefix(".broken-")?;
+    let (secs, n) = match rest.split_once('-') {
+        Some((secs, n)) => (secs, n.parse().ok()?),
+        None => (rest, 0),
+    };
+    Some((secs.parse().ok()?, n))
+}
+
+/// Delete all but the newest [`KEEP_BROKEN`] `.broken-*` files of the settings file `path`.
+fn prune_broken(path: &Path) {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut aside: Vec<((u64, u32), PathBuf)> = rd.flatten().filter_map(|e| Some((broken_stamp(e.file_name().to_str()?, file)?, e.path()))).collect();
+    aside.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old) in aside.into_iter().skip(KEEP_BROKEN) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // Never `kill(0 | -1, 0)`: that names a whole group of processes.
+    #[cfg(target_os = "linux")]
+    return pid != 0 && pid <= i32::MAX as u32 && super::host::pid_alive(pid as i32);
+    // Elsewhere there is no way to ask (and no HTML themes): only the age rule removes a temp file.
+    #[cfg(not(target_os = "linux"))]
+    return {
+        let _ = pid;
+        true
+    };
+}
+
+/// Remove `<file>.tmp-<pid>` leftovers of the settings file `path` (a process killed between the
+/// write and the rename). Removed: one whose process is gone, or one older than [`STALE_TMP`].
+/// *Never* one a live process may still be writing: this process's own and a live other's are
+/// kept while younger than a minute.
+fn remove_stale_temps(path: &Path) {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{file}.tmp-");
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= STALE_TMP);
+        if old || (pid != std::process::id() && !pid_alive(pid)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 // ---- the shared handle -----------------------------------------------------------------------------
@@ -379,6 +440,9 @@ impl Settings {
     }
 
     fn open(id: &str, mode: Mode, path: Option<PathBuf>) -> Arc<Settings> {
+        if let (Mode::Disk, Some(p)) = (mode, path.as_deref()) {
+            remove_stale_temps(p); // test mode (read-only) never writes, and so never deletes
+        }
         let (values, seen, broken) = match path.as_deref().map(|p| (p, read_file(p))) {
             Some((p, Ok(Some(v)))) => (v, stat(p), false),
             Some((_, Ok(None))) | None => (Values::new(), None, false),
@@ -815,6 +879,69 @@ mod tests {
         assert!(bad("settings.reset", json!({"x": 1})).contains("no payload"));
         assert!(parse_call("minimap.set", &Value::Null).is_none());
         assert!(parse_call("settings.get", &Value::Null).is_none());
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn only_the_newest_broken_files_are_kept() {
+        let t = Tmp::new("prune");
+        let dir = settings_dir_in(&t.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Set aside earlier (one with a counter), one of another theme, two that are not ours.
+        for n in ["a.json.broken-100", "a.json.broken-200", "a.json.broken-300", "a.json.broken-300-1", "a.json.broken-400", "a.json.broken-5", "b.json.broken-1", "a.json.broken-x", "a.json"] {
+            std::fs::write(dir.join(n), "{").unwrap();
+        }
+        prune_broken(&t.file("a"));
+        assert_eq!(names(&dir), ["a.json", "a.json.broken-300", "a.json.broken-300-1", "a.json.broken-400", "a.json.broken-x", "b.json.broken-1"]);
+    }
+
+    #[test]
+    fn keeping_a_file_aside_prunes_and_keeps_the_new_one() {
+        let t = Tmp::new("prune2");
+        let dir = settings_dir_in(&t.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = t.file("a");
+        for n in 1..=5 {
+            std::fs::write(dir.join(format!("a.json.broken-{n}")), "{").unwrap();
+        }
+        std::fs::write(&path, "{").unwrap();
+        let to = keep_aside(&path).unwrap();
+        let broken: Vec<String> = names(&dir).into_iter().filter(|n| n.contains(".broken-")).collect();
+        assert_eq!(broken.len(), KEEP_BROKEN, "{broken:?}");
+        assert!(to.exists(), "the newest (this one) stays");
+        assert!(!dir.join("a.json.broken-1").exists() && !dir.join("a.json.broken-2").exists() && !dir.join("a.json.broken-3").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_temp_files_are_removed_on_load_and_live_ones_are_not() {
+        let t = Tmp::new("tmpfiles");
+        let dir = settings_dir_in(&t.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, parent) = (std::process::id(), std::os::unix::process::parent_id());
+        let mk = |name: String, age_secs: u64| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age_secs)).unwrap();
+            p
+        };
+        let dead_young = mk("a.json.tmp-2000000000".into(), 0); // above any pid_max: nobody
+        let own_young = mk(format!("a.json.tmp-{own}"), 0);
+        let live_young = mk(format!("a.json.tmp-{parent}"), 0); // another live process
+        let live_old = mk(format!("a.json.tmp-{parent}-x"), 3600); // not a name of ours: untouched
+        let own_old = mk("b.json.tmp-1".into(), 3600); // another theme's: not looked at
+        let stale = mk("a.json.tmp-1".into(), 3600); // pid 1 is alive, but the file is old
+        let keep = mk("a.json".into(), 3600);
+        let _s = Settings::shared_in(&t.0, "a", false).unwrap(); // a load, as the disk mode does
+        assert!(!dead_young.exists(), "a process that is gone cannot finish its write");
+        assert!(!stale.exists(), "older than a minute is stale");
+        assert!(own_young.exists() && live_young.exists(), "a live writer's young temp stays");
+        assert!(live_old.exists() && own_old.exists() && keep.exists(), "only this theme's .tmp-<pid> files are looked at");
     }
 
     #[test]

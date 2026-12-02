@@ -244,8 +244,10 @@ new call site. A unit test (`read_only_mode_writes_nothing_to_the_data_dir`) run
 calibrations and the profile operations with the flag on and asserts the data dir stays empty.
 *Caveat:* with a game install found, a normal start also fills **game-data caches** in the data
 dir (`map_cache/`, `map_editor/cache/`, `car_names_EN.json`) and the helper keeps
-`web-profile/<pid>-<n>`; test mode still creates the caches (they are not settings). `config.json`
-and `profiles/` are never created or changed (proved by sha256, size and mtime, and by absence).
+`web-profile/<pid>-<n>`; test mode still creates the caches (they are not settings), so the precise
+promise to theme authors is: no settings, config or theme data are written, **caches may be**
+(`map_cache/` is about 1 GiB; it is built when a theme uses the minimap or the app draws its map).
+`config.json` and `profiles/` are never created or changed (proved by sha256, size and mtime, and by absence).
 
 **Reload on change** (`testmode::Watcher`, driven by the supervisor's timer in `host.rs`, no new
 dependency): only for a theme given as a path. Polls the folder tree about once a second (mtime,
@@ -1468,6 +1470,12 @@ settings page.
   the caps (4x of `MAX_BYTES` is not even read) is read as `{}`, one log line says so, and **before the
   first save over it** it is renamed to `<id>.json.broken-<seconds>`. A hand edit that is invalid
   while the overlay runs is ignored (the running values stay) and kept aside on the next save.
+  Only the newest `KEEP_BROKEN` (3) `.broken-*` files of a theme are kept (`prune_broken`, run when
+  one is made). *Why 3:* the person may want the last good values back, but a file that breaks again
+  and again must not fill the folder. A `.tmp-<pid>` left by a killed save is removed when the theme's
+  settings are loaded in disk mode (`remove_stale_temps`; never in test mode, which writes nothing):
+  one whose process is gone, or any older than a minute; this process's own and a live other's young
+  one stay, because a save takes milliseconds and a live writer may still be using it.
 * **Test mode never writes (`config::read_only`).** The file is read and followed; sets live in
   memory for the run. `--screenshot` uses no file at all (`Settings::in_memory`, starting empty).
   `--settings FILE.json` (`cli.rs`, `settings::set_cli_file`) replaces the file for either, read-only.
@@ -1620,10 +1628,26 @@ card maps it to an egui cursor icon and applies it only while the pointer is ove
 * The helper suppresses everything that would leave the picture: the context menu (disabled),
   JavaScript dialogs, file choosers (`on_file_dialog` cancels), downloads, new windows and printing
   (cancelled), `requestPointerLock` / `requestFullscreen` (removed from `Element.prototype` by the
-  hardening script). Popups (`<select>` lists, date pickers, the colour chooser of
-  `<input type=color>`) are not drawn: use buttons, ranges, checkboxes and text fields.
+  hardening script). Popups (`<select>` lists, `<datalist>`, the pickers of date and time inputs, the
+  colour chooser of `<input type=color>`) are not drawn (`on_paint` drops the popup layer): use
+  buttons, radio buttons, ranges, checkboxes and text fields; the list for theme authors is in
+  `docs/themes/api.md` ("On the settings page"). The example's colour is a row of swatch buttons and a
+  hex text field for that reason (a colour picker made the click do nothing). *Why a hex field next to
+  the swatches:* the swatches are the quick way, the field is the way to any colour; it validates
+  `#rgb` / `#rrggbb` and an invalid text is marked and not saved.
+* **`window.close()` is a no-op (F286).** A script's close of the only window ended the helper (the
+  card then said "the helper stopped"). The hardening script (`renderer::HARDEN_JS`, run in every
+  frame's context) defines `close` on `Window.prototype` and on the window itself as an unwritable,
+  unconfigurable no-op, so `self.close`, `top.close`, `parent.close`, `iframe.contentWindow.close()`
+  (also a fresh iframe) and a prototype call all do nothing; and `WebLifeSpan::do_close` (the
+  life-span handler) refuses a close the helper did not ask for (`browser::close` sets
+  `CLOSE_ASKED`). *Why both:* the script works in every frame at once and costs nothing; `do_close` is
+  the net under it for a variant the script missed. Live proof: `ui::settings_live`
+  `window_close_in_a_page_does_not_end_the_helper`.
 * Clipboard: egui turns Ctrl+C / X / V into `Copy` / `Cut` / `Paste` events. Paste is typed into the page
-  as characters without line breaks (Enter would otherwise submit); Copy and Cut ask the helper for the
+  as characters on one line (Enter would otherwise submit): a run of line breaks becomes one space, the
+  ends are trimmed, so "one\ntwo" arrives as "one two" (a `<textarea>` gets spaces too: the app cannot
+  know what has the focus); Copy and Cut ask the helper for the
   selection and put it on the system clipboard (Cut then sends Backspace).
 * **Not supported:** drag and drop, input methods (IME / dead-key composition from the compositor),
   popups, multi-line paste (flattened), touch.
@@ -1641,6 +1665,29 @@ into the Driver name field changes the file, the wheel scrolls a tall probe page
 `--test-overlay example` next to the app shows a change within 1 s. CPU (debug, headless, the app
 repaints continuously: about 101 % of a core in every state, card or not): helper tree 0.2 % idle with
 the card open, 0.4 % with the pointer moving over it, 0 % with the card hidden.
+
+### Proof (F286: fixes after an independent check; headless)
+
+* The example's colour (swatches + hex field, see above): `ui::settings_live`
+  `the_example_page_sets_its_colour_by_swatch_and_by_typed_hex` runs the REAL embedded example page: a
+  click on the red swatch (found by its colour in the picture) sets `accent` to `#e5534b`, Tab and a
+  typed `#0f0` save `#00ff00`, `#0f0x` is not saved, a typed `#ABCDEF` is saved as `#abcdef`;
+  `FORZA_LIVE_PNG_DIR=<folder>` also writes pictures (default, active swatch, keyboard focus ring,
+  invalid field). The default `--screenshot` of `example` is unchanged (sha256 `691ccb71...`).
+* `window.close()`: the same file's `window_close_in_a_page_does_not_end_the_helper` (nine variants,
+  then a click still answers) and `htmltheme::settings_live`
+  `window_close_on_the_overlay_page_does_not_end_the_helper`. Without the fix the settings card
+  failed with "the page failed: the helper stopped" (reproduced with the old helper).
+* **`PageRunner::drop` and a hung page:** read and measured. `drop` sends `Quit` and joins the
+  runner's thread, which drops the `Host`: `quit` plus closing the helper's stdin, a 3 s wait, then
+  `kill`. A page stuck in `while (true) {}` only blocks its own renderer process; the helper's
+  browser process still answers `quit`, so the drop took 40 ms
+  (`a_hung_page_does_not_hold_up_stopping_the_runner`, which fails above 1.5 s). *No change made:*
+  there is no wait on the page. (A helper whose own main loop is stuck would still cost the 3 s
+  grace before `kill`, which is the same rule the overlay's host has.)
+* Settings-file leftovers (`settings.rs` tests): `only_the_newest_broken_files_are_kept`,
+  `keeping_a_file_aside_prunes_and_keeps_the_new_one`,
+  `stale_temp_files_are_removed_on_load_and_live_ones_are_not`.
 
 ### Proof (I15; headless, own data folder)
 

@@ -42,6 +42,13 @@ const LINE_PX: f32 = 60.0;
 /// Two presses of one button within this time (s) and distance (px) are a double (triple) click.
 const MULTI_CLICK_S: f64 = 0.5;
 const MULTI_CLICK_PX: f32 = 5.0;
+/// A paste as one line: the ends trimmed, every run of line breaks one space, a tab a space, other
+/// control characters dropped.
+fn flatten_paste(s: &str) -> String {
+    let lines: Vec<&str> = s.trim().split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
+    lines.join(" ").chars().filter_map(|c| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) }).collect()
+}
+
 /// At most this many characters of a paste or of one frame's typing are forwarded.
 const MAX_TYPED: usize = 4096;
 /// The page is resized this long after the card stopped changing size (a window being dragged
@@ -340,9 +347,11 @@ impl Forwarder {
                     }
                 }
                 Event::Paste(s) if self.focused => {
-                    // Typed in as characters. Line breaks are dropped: a single-line field would
-                    // take Enter as "submit", which a paste must never do.
-                    for ch in s.chars().filter(|c| !c.is_control()).take(MAX_TYPED) {
+                    // Typed in as characters. Enter is never typed (a single-line field would
+                    // take it as "submit"): a run of line breaks becomes one space, the ends are
+                    // trimmed. *Why a space and not nothing:* "one\ntwo" must not become "onetwo".
+                    // (A `<textarea>` gets spaces too: the app cannot know what has the focus.)
+                    for ch in flatten_paste(s).chars().take(MAX_TYPED) {
                         e.push(Input::Char { ch, mods: 0 });
                     }
                 }
@@ -874,13 +883,17 @@ mod tests {
     }
 
     #[test]
-    fn paste_is_typed_without_line_breaks_and_copy_and_cut_ask_for_the_selection() {
+    fn paste_is_typed_on_one_line_and_copy_and_cut_ask_for_the_selection() {
         let mut fw = Forwarder::default();
         let inside = Pos2::new(150.0, 100.0);
         run(&mut fw, &[press(inside, true), press(inside, false)], Some(inside));
         let (out, o) = run(&mut fw, &[Event::Paste("ab\r\ncd\te".into())], Some(inside));
-        assert_eq!(out.iter().filter(|i| matches!(i, Input::Char { .. })).count(), 5, "{out:?}");
+        assert_eq!(out.iter().filter(|i| matches!(i, Input::Char { .. })).count(), 7, "{out:?}"); // "ab cd e"
         assert_eq!(o.copy, None);
+        assert_eq!(flatten_paste("one\ntwo"), "one two");
+        assert_eq!(flatten_paste("\n\r\n one\r\n\r\ntwo\rthree\n"), "one two three");
+        assert_eq!(flatten_paste("  a\tb\u{7}c  "), "a bc");
+        assert_eq!(flatten_paste("\n\n"), "");
         let (_, o) = run(&mut fw, &[Event::Copy], Some(inside));
         assert_eq!(o.copy, Some(CopyKind::Copy));
         let (_, o) = run(&mut fw, &[Event::Cut], Some(inside));

@@ -9,6 +9,10 @@
 //! FORZA_DATA_DIR=<a scratch folder> TMPDIR=<not /tmp> \
 //!   cargo test settings_live -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! Also here (F286): the REAL example theme's settings page (swatch click, typed hex), the
+//! `window.close()` variants, and a page stuck in `while (true) {}` while the runner is dropped.
+//! `FORZA_LIVE_PNG_DIR=<folder>` makes the example test write pictures of the page there.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant};
 use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
+use crate::htmltheme::host::PageFrame;
 use crate::htmltheme::page::{Input, PageRunner, PageState, Spec};
 use crate::htmltheme::settings::{self, Settings};
 use crate::ui::settings_view::{Forwarder, FrameIn};
@@ -47,6 +52,8 @@ struct Rig {
     rect: Rect,
     settings: Arc<Settings>,
     t: f64,
+    /// The newest picture seen by [`Rig::grab`].
+    last: Option<PageFrame>,
 }
 
 impl Rig {
@@ -75,6 +82,48 @@ impl Rig {
         self.frame(vec![Event::PointerMoved(p)], p);
         self.frame(vec![b(true)], p);
         self.frame(vec![b(false)], p);
+    }
+
+    /// Take the pictures the page paints for a moment and keep the newest.
+    fn grab(&mut self) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(500) {
+            if let Some(f) = self.runner.take_frame() {
+                self.last = Some(f);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// The middle (CSS px, scale 1) of the pixels of exactly this colour in the newest picture.
+    fn find(&self, rgb: [u8; 3]) -> Option<(f32, f32)> {
+        let f = self.last.as_ref()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (i, p) in f.rgba.chunks_exact(4).enumerate() {
+            if p[..3] == rgb {
+                let (x, y) = (i as u32 % f.w, i as u32 / f.w);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        (x0 != u32::MAX).then(|| ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0))
+    }
+
+    fn save_png(&self, name: &str) {
+        let (Some(f), Some(dir)) = (&self.last, std::env::var_os("FORZA_LIVE_PNG_DIR")) else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let file = std::path::Path::new(&dir).join(name);
+        image::save_buffer(&file, &f.rgba, f.w, f.h, image::ColorType::Rgba8).unwrap();
+        println!("picture: {}", file.display());
+    }
+
+    fn key(&mut self, k: Key) {
+        let p = self.fw_pointer();
+        let ev = |pressed| Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Modifiers::NONE };
+        self.frame(vec![ev(true), ev(false)], p);
+    }
+
+    fn fw_pointer(&self) -> Pos2 {
+        self.rect.center()
     }
 
     fn value(&self, key: &str) -> Option<serde_json::Value> {
@@ -123,7 +172,7 @@ fn clicks_wheel_and_typing_forwarded_to_the_settings_page_change_settings() {
         std::thread::sleep(Duration::from_millis(20));
     }
     println!("first picture after {:?}", t0.elapsed());
-    let mut rig = Rig { runner, fw: Forwarder::default(), rect: Rect::from_min_size(Pos2::new(40.0, 60.0), vec2(360.0, 300.0)), settings: Settings::shared(ID).unwrap(), t: 0.0 };
+    let mut rig = Rig { runner, fw: Forwarder::default(), rect: Rect::from_min_size(Pos2::new(40.0, 60.0), vec2(360.0, 300.0)), settings: Settings::shared(ID).unwrap(), t: 0.0, last: None };
 
     // Hover: entering and leaving the checkbox (the page's mouseenter / mouseleave).
     let on_c = rig.at(35.0, 35.0);
@@ -189,4 +238,154 @@ fn clicks_wheel_and_typing_forwarded_to_the_settings_page_change_settings() {
     // Dropping the runner stops the helper; the probe's settings file goes with the test.
     drop(rig);
     let _ = std::fs::remove_file(path);
+}
+
+/// Start the settings page of the theme `id` (already in the themes folder) and wait for its first picture.
+fn start(id: &str, size: [u32; 2]) -> Rig {
+    let runner = PageRunner::new(Arc::new(|| {})).unwrap();
+    runner.start(Spec { theme: id.into(), allow_network: false, size, scale: 1.0 });
+    let t0 = Instant::now();
+    let mut first = None;
+    loop {
+        assert!(t0.elapsed() < Duration::from_secs(25), "no picture; state {:?}", runner.state());
+        if let PageState::Failed(why) = runner.state() {
+            panic!("the page failed: {why}");
+        }
+        match runner.take_frame() {
+            Some(f) if (f.w, f.h) == (size[0], size[1]) => {
+                first = Some(f);
+                break;
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let rect = Rect::from_min_size(Pos2::new(40.0, 60.0), vec2(size[0] as f32, size[1] as f32));
+    Rig { runner, fw: Forwarder::default(), rect, settings: Settings::shared(id).unwrap(), t: 0.0, last: first }
+}
+
+/// Install a throw-away theme whose settings page is `page`.
+fn probe_theme(id: &str, page: &str) -> Cleanup {
+    let dir = crate::htmltheme::themes_dir().join(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("theme.json"), json!({"id": id, "name": "Probe", "version": "1", "pages": {"overlay": "index.html", "settings": "settings.html"}, "data": []}).to_string()).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><title>o</title>").unwrap();
+    std::fs::write(dir.join("settings.html"), page).unwrap();
+    Cleanup(dir)
+}
+
+/// The REAL example theme's settings page (the embedded files, as installed by the app): a click on
+/// a colour swatch changes the `accent` setting, a hex value typed into the field is validated and
+/// saved only when valid. Set `FORZA_LIVE_PNG_DIR` to also get pictures of the page.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn the_example_page_sets_its_colour_by_swatch_and_by_typed_hex() {
+    crate::htmltheme::install_example().unwrap_or_else(|e| panic!("install the example: {e}"));
+    let _cleanup = Cleanup(crate::htmltheme::themes_dir().join("example"));
+    let mut rig = start("example", [520, 420]);
+    rig.grab();
+    rig.save_png("example-settings-default.png");
+    // The swatches are plain buttons: find the red one by its colour and click it.
+    let (x, y) = rig.find([0xe5, 0x53, 0x4b]).expect("the red swatch is in the picture");
+    println!("red swatch at ({x}, {y})");
+    rig.click(x, y);
+    rig.until("the red swatch to set the accent", |r| r.value("accent") == Some(json!("#e5534b")));
+    rig.grab();
+    rig.save_png("example-settings-red.png");
+    // Tab moves the keyboard focus on to the next swatch (purple): its ring shows.
+    rig.key(Key::Tab);
+    rig.grab();
+    rig.save_png("example-settings-focus.png");
+    // The purple swatch is the last one: Tab moves on from it to the hex field, which then has
+    // its text selected.
+    let (px, py) = rig.find([0xc6, 0x78, 0xdd]).expect("the purple swatch");
+    rig.click(px, py);
+    rig.until("the purple swatch", |r| r.value("accent") == Some(json!("#c678dd")));
+    rig.key(Key::Tab);
+    rig.frame(vec![Event::Text("#0f0".into())], rig.fw_pointer());
+    rig.until("a typed #rgb to be saved as #rrggbb", |r| r.value("accent") == Some(json!("#00ff00")));
+    // An invalid value is not saved: the setting stays, the field shows it as invalid.
+    rig.frame(vec![Event::Text("x".into())], rig.fw_pointer());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(rig.value("accent"), Some(json!("#00ff00")), "'#0f0x' must not be saved");
+    rig.grab();
+    rig.save_png("example-settings-invalid.png");
+    // Another colour typed over it (select all, then type); upper case is stored in one spelling.
+    let p = rig.fw_pointer();
+    let ctrl_a = |pressed| Event::Key { key: Key::A, physical_key: Some(Key::A), pressed, repeat: false, modifiers: Modifiers::CTRL };
+    rig.frame(vec![ctrl_a(true), ctrl_a(false)], p);
+    rig.frame(vec![Event::Text("#ABCDEF".into())], p);
+    rig.until("an upper-case hex", |r| r.value("accent") == Some(json!("#abcdef")));
+    rig.grab();
+    rig.save_png("example-settings-typed.png");
+    // The page is still alive and the file has the last value.
+    assert!(matches!(rig.runner.state(), PageState::Running { .. }), "{:?}", rig.runner.state());
+    rig.settings.flush();
+    let path = rig.settings.path().expect("a settings file").to_path_buf();
+    let file = settings::read_file(&path).unwrap().unwrap();
+    assert_eq!(file.get("accent"), Some(&json!("#abcdef")));
+    drop(rig);
+    let _ = std::fs::remove_file(path);
+}
+
+/// `window.close()` in every variant must not end the helper. The page calls them all, then sets
+/// `closed`; the test then clicks a button of the page: it still answers.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn window_close_in_a_page_does_not_end_the_helper() {
+    let id = "f286close";
+    let _cleanup = probe_theme(
+        id,
+        "<!doctype html><meta charset=utf-8><style>html,body{margin:0;background:#191c1f}button{position:absolute;left:20px;top:20px;width:80px;height:30px}</style>
+         <button id=b>ok</button>
+         <iframe id=f style='position:absolute;left:0;top:100px;width:50px;height:50px'></iframe>
+         <script>
+         const r = {};
+         const t = (n, f) => { try { f(); r[n] = 'ran'; } catch (e) { r[n] = 'threw ' + e; } };
+         t('window.close', () => window.close());
+         t('self.close', () => self.close());
+         t('top.close', () => top.close());
+         t('parent.close', () => parent.close());
+         t('iframe', () => f.contentWindow.close());
+         t('fresh iframe', () => { const i = document.createElement('iframe'); document.body.appendChild(i); i.contentWindow.close(); });
+         t('prototype', () => Window.prototype.close.call(window));
+         t('delete then call', () => { delete window.close; window.close(); });
+         t('overwritten', () => { window.close = () => {}; });
+         setTimeout(() => forza.settings.set({ closed: JSON.stringify(r) }), 500);
+         b.onclick = () => forza.settings.set({ answered: 1 });
+         </script>",
+    );
+    let mut rig = start(id, [300, 200]);
+    rig.until("the page to report", |r| r.value("closed").is_some());
+    println!("close variants: {:?}", rig.value("closed"));
+    std::thread::sleep(Duration::from_millis(1500)); // a close that worked would have ended the helper by now
+    rig.click(60.0, 35.0);
+    rig.until("the page to answer a click after the close calls", |r| r.value("answered") == Some(json!(1)));
+    assert!(matches!(rig.runner.state(), PageState::Running { .. }), "the helper is still there: {:?}", rig.runner.state());
+    let path = rig.settings.path().expect("a settings file").to_path_buf();
+    drop(rig);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A page stuck in `while (true) {}`: dropping the runner (the app quitting, or the card leaving
+/// the screen for good) must not wait for it.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_hung_page_does_not_hold_up_stopping_the_runner() {
+    let id = "f286hung";
+    let _cleanup = probe_theme(
+        id,
+        "<!doctype html><meta charset=utf-8><body style='background:#191c1f'><script>setTimeout(() => { forza.settings.set({ hung: 1 }); while (true) {} }, 500);</script>",
+    );
+    let rig = start(id, [300, 200]);
+    rig.until("the page to hang", |r| r.value("hung") == Some(json!(1)));
+    std::thread::sleep(Duration::from_millis(500));
+    let path = rig.settings.path().expect("a settings file").to_path_buf();
+    let t = Instant::now();
+    drop(rig);
+    let took = t.elapsed();
+    println!("dropping the runner of a hung page took {took:?}");
+    let _ = std::fs::remove_file(path);
+    assert!(took < Duration::from_millis(1500), "stopping waited for the page: {took:?}");
 }

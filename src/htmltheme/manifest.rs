@@ -9,6 +9,8 @@ use std::path::{Component, Path};
 
 use serde::Deserialize;
 
+use crate::i18n::tr;
+
 pub const MANIFEST_FILE: &str = "theme.json";
 pub const MAX_ID_LEN: usize = 64;
 
@@ -79,9 +81,9 @@ pub enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ManifestError::Missing => write!(f, "there is no {MANIFEST_FILE} in the theme folder"),
-            ManifestError::Read(e) => write!(f, "{MANIFEST_FILE} cannot be read: {e}"),
-            ManifestError::Json(e) => write!(f, "{MANIFEST_FILE} is not valid: {e}"),
+            ManifestError::Missing => f.write_str(&tr("there is no {file} in the theme folder").replace("{file}", MANIFEST_FILE)),
+            ManifestError::Read(e) => write!(f, "{}: {e}", tr("{file} cannot be read").replace("{file}", MANIFEST_FILE)),
+            ManifestError::Json(e) => write!(f, "{}: {e}", tr("{file} is not valid").replace("{file}", MANIFEST_FILE)),
             ManifestError::Field { field, problem } => {
                 write!(f, "{MANIFEST_FILE}: \"{field}\" {problem}")
             }
@@ -131,15 +133,15 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
         let raw: Raw = serde_json::from_str(text).map_err(|e| ManifestError::Json(e.to_string()))?;
 
-        let id = raw.id.ok_or_else(|| field("id", "is missing"))?;
+        let id = raw.id.ok_or_else(|| field("id", tr("is missing")))?;
         check_id(&id)?;
-        let name = raw.name.ok_or_else(|| field("name", "is missing"))?;
+        let name = raw.name.ok_or_else(|| field("name", tr("is missing")))?;
         if name.trim().is_empty() {
-            return Err(field("name", "must not be empty"));
+            return Err(field("name", tr("must not be empty")));
         }
-        let version = raw.version.ok_or_else(|| field("version", "is missing"))?;
-        let pages = raw.pages.ok_or_else(|| field("pages", "is missing"))?;
-        let overlay = pages.overlay.ok_or_else(|| field("pages.overlay", "is missing"))?;
+        let version = raw.version.ok_or_else(|| field("version", tr("is missing")))?;
+        let pages = raw.pages.ok_or_else(|| field("pages", tr("is missing")))?;
+        let overlay = pages.overlay.ok_or_else(|| field("pages.overlay", tr("is missing")))?;
         check_page_path("pages.overlay", &overlay)?;
         if let Some(s) = &pages.settings {
             check_page_path("pages.settings", s)?;
@@ -148,7 +150,7 @@ impl Manifest {
         for s in raw.data.unwrap_or_default() {
             let kind = DataKind::parse(&s).ok_or_else(|| {
                 let known: Vec<&str> = DataKind::ALL.iter().map(|k| k.as_str()).collect();
-                field("data", format!("has the unknown value \"{s}\" (known: {})", known.join(", ")))
+                field("data", tr("has the unknown value \"{value}\" (known: {known})").replace("{value}", &s).replace("{known}", &known.join(", ")))
             })?;
             if !data.contains(&kind) {
                 data.push(kind);
@@ -169,13 +171,13 @@ impl Manifest {
 /// name, so this is also the path-safety rule.
 pub fn check_id(id: &str) -> Result<(), ManifestError> {
     if id.is_empty() || id.len() > MAX_ID_LEN {
-        return Err(field("id", format!("must be 1 to {MAX_ID_LEN} characters long (it is {})", id.chars().count())));
+        return Err(field("id", tr("must be 1 to {max} characters long (it is {n})").replace("{max}", &MAX_ID_LEN.to_string()).replace("{n}", &id.chars().count().to_string())));
     }
     if let Some(c) = id.chars().find(|c| !matches!(c, 'a'..='z' | '0'..='9' | '-' | '_')) {
-        return Err(field("id", format!("may only contain a-z, 0-9, \"-\" and \"_\" (found {c:?})")));
+        return Err(field("id", tr("may only contain a-z, 0-9, \"-\" and \"_\" (found {c})").replace("{c}", &format!("{c:?}"))));
     }
     if !id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
-        return Err(field("id", "must start with a letter or a digit"));
+        return Err(field("id", tr("must start with a letter or a digit")));
     }
     Ok(())
 }
@@ -183,25 +185,25 @@ pub fn check_id(id: &str) -> Result<(), ManifestError> {
 /// Relative, no `..`, not absolute, not empty. Does not look at the disk.
 fn check_page_path(which: &str, p: &str) -> Result<(), ManifestError> {
     if p.trim().is_empty() {
-        return Err(field(which, "must not be empty"));
+        return Err(field(which, tr("must not be empty")));
     }
     let path = Path::new(p);
     if path.is_absolute() || p.starts_with('/') || p.starts_with('\\') {
-        return Err(field(which, format!("must be a path inside the theme, not an absolute one (\"{p}\")")));
+        return Err(field(which, tr("must be a path inside the theme, not an absolute one (\"{p}\")").replace("{p}", p)));
     }
     for c in path.components() {
         match c {
             Component::ParentDir => {
-                return Err(field(which, format!("must not contain \"..\" (\"{p}\")")));
+                return Err(field(which, tr("must not contain \"..\" (\"{p}\")").replace("{p}", p)));
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(field(which, format!("must be a path inside the theme, not an absolute one (\"{p}\")")));
+                return Err(field(which, tr("must be a path inside the theme, not an absolute one (\"{p}\")").replace("{p}", p)));
             }
             Component::Normal(_) | Component::CurDir => {}
         }
     }
     if path.file_name().is_none() {
-        return Err(field(which, format!("must name a file (\"{p}\")")));
+        return Err(field(which, tr("must name a file (\"{p}\")").replace("{p}", p)));
     }
     Ok(())
 }
@@ -211,14 +213,14 @@ fn check_page_path(which: &str, p: &str) -> Result<(), ManifestError> {
 fn check_page_exists(theme_dir: &Path, which: &str, p: &str) -> Result<(), ManifestError> {
     let full = theme_dir.join(p);
     if !full.is_file() {
-        return Err(field(which, format!("points to \"{p}\", which is not a file in the theme")));
+        return Err(field(which, tr("points to \"{p}\", which is not a file in the theme").replace("{p}", p)));
     }
     let inside = match (full.canonicalize(), theme_dir.canonicalize()) {
         (Ok(f), Ok(d)) => f.starts_with(d),
         _ => false,
     };
     if !inside {
-        return Err(field(which, format!("points to \"{p}\", which leads outside the theme folder")));
+        return Err(field(which, tr("points to \"{p}\", which leads outside the theme folder").replace("{p}", p)));
     }
     Ok(())
 }

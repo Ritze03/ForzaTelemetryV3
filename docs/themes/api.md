@@ -107,6 +107,23 @@ for what works there. It gets the same `forza` object with these differences: `f
 refused, and **`forza.data` is `null` and `onData` is never called** (the page is a form; show your own
 sample values if you want a preview).
 
+**Controls that do not work on this page.** The page is drawn into a picture by a Chromium that has
+no window, so everything the browser would open **outside the page** is never shown, and the click
+does nothing:
+
+| Do not use | Use instead |
+|---|---|
+| `<input type="color">` (the colour picker) | a row of buttons with preset colours, and a text field for `#rrggbb` that checks its value |
+| `<select>` (the drop-down list), `<datalist>` | radio buttons, or a row of buttons with the active one marked |
+| `<input type="date">`, `time`, `datetime-local`, `month`, `week` (the pickers) | number fields or ranges for the parts, or a text field |
+| `<input type="file">`, drag and drop | a text field for a name or path; there is no way to pick a file |
+| `alert`, `confirm`, `prompt`, `window.open`, `window.print`, downloads | text on the page itself |
+| the `title` tooltip, the context menu | a visible hint line under the control |
+
+Text fields, checkboxes, radio buttons, ranges, buttons and plain number fields all work, and so do
+`:hover` and `:focus-visible` styles. The example theme follows this list. Details and the rest of
+what works: [Your settings page in the app](testing.md#your-settings-page-in-the-app).
+
 ### Where the settings live
 
 `<app data>/theme-settings/<theme id>.json`, **one file per theme, written by the app and
@@ -116,6 +133,12 @@ the theme, so installing, updating or reinstalling a theme never touches it, and
 part of the app's `config.json`, a profile or a preset. The page reaches **only its own
 theme's** settings: nothing in the API takes a theme name, and a `theme` member in a call is an
 error. Uninstalling a theme does not delete its file (the user may install it again).
+
+A file that is not valid (a hand edit gone wrong) is read as empty and **kept aside** as
+`<theme id>.json.broken-<seconds>` before the app saves over it, so nothing the user wrote is lost;
+the app keeps the **newest three** of these per theme and deletes older ones. A `.tmp-<number>`
+file next to the settings is a save that was cut short (the app was killed); the app removes it
+the next time it loads that theme's settings.
 
 ### Limits and errors
 
@@ -225,7 +248,7 @@ written. `--settings` is the way to draw a picture of each state of your setting
   </style>
 </head>
 <body>
-  <label>Accent colour <input id="accent" type="color"></label>
+  <label>Accent colour <input id="accent" type="text" maxlength="7" placeholder="#rrggbb"></label>
   <label>Size <input id="size" type="range" min="24" max="120"></label>
   <button id="reset">Reset</button>
   <script>
@@ -240,7 +263,11 @@ written. `--settings` is the way to draw a picture of each state of your setting
     show(forza.settings.values);
     forza.settings.onChange(show);           // the overlay or a hand edit changed something
 
-    accent.addEventListener("input", () => forza.settings.set("accent", accent.value));
+    // A colour picker (input type="color") would open a popup the app does not show: a text field
+    // with a check instead. An invalid value is simply not saved.
+    accent.addEventListener("input", () => {
+      if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(accent.value)) forza.settings.set("accent", accent.value);
+    });
     size.addEventListener("input", () => forza.settings.set("size", Number(size.value)));
     document.getElementById("reset").addEventListener("click", () => forza.settings.reset());
   </script>
@@ -250,8 +277,8 @@ written. `--settings` is the way to draw a picture of each state of your setting
 
 Dragging the slider calls `set` for every step; the overlay follows each one, and the app writes
 the file only a few times a second. (The repository's `assets/themes/example/` does the same
-with four settings, and puts the defaults in a `defaults.js` that both pages load, so they cannot
-drift apart.)
+with five settings, a row of colour swatches (plain buttons) next to the hex field, and puts the
+defaults in a `defaults.js` that both pages load, so they cannot drift apart.)
 
 ## The minimap
 
