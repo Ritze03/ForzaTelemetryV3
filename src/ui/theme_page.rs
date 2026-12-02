@@ -429,20 +429,19 @@ impl ThemePage {
             let selected = self.themes.iter().find(|r| r.id == cfg.overlay.theme);
             let shown = selected.map_or_else(|| format!("{} ({})", cfg.overlay.theme, tr("not installed")), |r| r.name.clone());
             let detail = selected.map(|r| r.detail.clone()).unwrap_or_default();
-            control_row(ui, tr("Theme"), |ui| {
-                egui::ComboBox::from_id_salt("theme_picker").selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
-                    for r in &self.themes {
-                        let label = if r.detail.is_empty() { r.name.clone() } else { format!("{}  {}", r.name, r.detail) };
-                        let resp = ui.add_enabled(r.error.is_none(), egui::Button::selectable(cfg.overlay.theme == r.id, label));
-                        match &r.error {
-                            Some(e) => {
-                                resp.on_disabled_hover_text(format!("{} {e}", tr("This theme can't be used:")));
-                            }
-                            None if resp.clicked() => cfg.overlay.theme = r.id.clone(),
-                            None => {}
+            ui.label(tr("Theme"));
+            egui::ComboBox::from_id_salt("theme_picker").selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                for r in &self.themes {
+                    let label = if r.detail.is_empty() { r.name.clone() } else { format!("{}  {}", r.name, r.detail) };
+                    let resp = ui.add_enabled(r.error.is_none(), egui::Button::selectable(cfg.overlay.theme == r.id, label));
+                    match &r.error {
+                        Some(e) => {
+                            resp.on_disabled_hover_text(format!("{} {e}", tr("This theme can't be used:")));
                         }
+                        None if resp.clicked() => cfg.overlay.theme = r.id.clone(),
+                        None => {}
                     }
-                });
+                }
             });
             if !detail.is_empty() {
                 hint(ui, &detail);
@@ -462,14 +461,15 @@ impl ThemePage {
 
             // D15: right below the picker, a switch for the selected theme.
             let mut net = cfg.theme_network.contains(&cfg.overlay.theme);
-            if theme::checkbox_row(ui, &mut net, tr("Allow network access")).changed() {
+            let net_resp = theme::checkbox_row(ui, &mut net, tr("Allow network access"))
+                .on_hover_text(tr("While this is off, the theme can only load its own files. When it is on, the theme can contact the internet and sees your game data, including co-op player names."));
+            if net_resp.changed() {
                 if net {
                     cfg.theme_network.insert(cfg.overlay.theme.clone());
                 } else {
                     cfg.theme_network.remove(&cfg.overlay.theme);
                 }
             }
-            hint(ui, tr("While this is off, the theme can only load its own files. When it is on, the theme can contact the internet and sees your game data, including co-op player names."));
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
