@@ -4,6 +4,13 @@ All notable user-facing changes, newest first. Categories: **Added** (new
 features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-03
+
+### Added
+- **Steadier theme values**: themes now get a calm engine speed that still follows revs
+  without lag, a gear that does not flicker to neutral while shifting, whether the car has a
+  turbo or supercharger, and the lowest boost (vacuum) of the car.
+
 ## 2026-12-02
 
 ### Added

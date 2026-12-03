@@ -113,19 +113,20 @@ point where the user's gearbox shifts up.
 </head>
 <body>
   <div id="cluster">
-    <div id="gear">N</div>
+    <div id="gear">1</div>
     <div id="rpmbar"><div id="rpmfill"></div></div>
     <div id="shift">SHIFT</div>
   </div>
   <script>
     function render(d) {
-      const rpm = d?.packet?.currentEngineRpm ?? 0;
+      const rpm = d?.packet?.currentEngineRpm ?? 0;  // raw: for the two comparisons below
+      const drawn = d?.extras?.rpmSmooth ?? 0;       // smoothed: for what is drawn
       const max = d?.extras?.maxRpm;                 // null in menus and while paused
       // Two separate settings of the user: compare the rpm with each on its own, never one with the other.
       const redline = d?.hud?.redlineRpm ?? 0;       // the redline: turns the bar and the gear red
       const shift = d?.hud?.shiftRpm ?? 0;           // the shift point: switches the SHIFT label on
-      document.getElementById("gear").textContent = d?.extras?.gear ?? "N";
-      document.getElementById("rpmfill").style.width = max ? Math.min(100, (rpm / max) * 100) + "%" : "0%";
+      document.getElementById("gear").textContent = d?.extras?.gearHeld ?? "1";   // no flicker to N in a shift
+      document.getElementById("rpmfill").style.width = max ? Math.min(100, (drawn / max) * 100) + "%" : "0%";
       const cluster = document.getElementById("cluster");
       cluster.classList.toggle("redline", redline > 0 && rpm >= redline);
       cluster.classList.toggle("shift", shift > 0 && rpm >= shift);
@@ -137,8 +138,10 @@ point where the user's gearbox shifts up.
 </html>
 ```
 
-- **Uses:** `extras.gear` (a text: `"R"`, `"N"` or `"1"` to `"10"`), `packet.currentEngineRpm`,
-  `extras.maxRpm`, `hud.redlineRpm`, `hud.shiftRpm`.
+- **Uses:** `extras.gearHeld` (a text: `"R"` or `"1"` to `"10"`, never `"N"`: the game reports neutral
+  for a moment in every shift, which `extras.gear` shows as a flicker), `extras.rpmSmooth` (the
+  bar, calm at a steady rpm and still without lag), `packet.currentEngineRpm` (the raw rpm for the
+  two comparisons), `extras.maxRpm`, `hud.redlineRpm`, `hud.shiftRpm`.
 - **Try:** `--scenario race --at 24` (gear 4, 6451 rpm: blue bar, no label), `--scenario race --at 17`
   (7226 rpm: over the redline of 6970, so red, no label yet) and `--scenario race --at 20` (7742
   rpm: red and **SHIFT**, a moment before the fake driver upshifts). The fake car's redline is 6970

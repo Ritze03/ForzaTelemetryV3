@@ -1496,6 +1496,12 @@ mod tests {
         assert!(top >= 100.0, "max speed {top}");
         assert!(se["maxPower"].as_f64().unwrap() > 50.0 && se["maxTorque"].as_f64().unwrap() > 50.0, "{se}");
         assert!(se["gForce"]["max"]["lateral"].is_number() || se["gForce"]["max"]["longitudinal"].is_number(), "{se}");
+        // The fake car is turbocharged and goes into vacuum off throttle: both new values are plausible.
+        assert!(se["minBoost"].as_f64().unwrap() < 0.0 && se["maxBoost"].as_f64().unwrap() > 0.0, "{se}");
+        assert_eq!(free["extras"]["forcedInduction"], Value::Bool(true));
+        assert_eq!(free["extras"]["gearHeld"], free["extras"]["gear"], "the fake car never shows neutral");
+        let (raw, smooth) = (free["packet"]["currentEngineRpm"].as_f64().unwrap(), free["extras"]["rpmSmooth"].as_f64().unwrap());
+        assert!(smooth > 0.0 && (raw - smooth).abs() < 0.2 * raw, "raw {raw}, smoothed {smooth}");
         // Later in the loop the maximum is at least what it was (same car, no reset).
         assert!(j(Scenario::Freeroam, 20.0)["session"]["maxSpeed"].as_f64().unwrap() >= top);
         // The fake car does not depend on the game install; its name is fixed.

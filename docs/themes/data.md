@@ -193,7 +193,9 @@ Values the app has fixed up so a theme does not have to. They follow the user's 
 | `extras` | object | | The group. |
 | `extras.lap` | integer | | Current lap, counted from **1**. |
 | `extras.position` | integer \| null | | Race position (1 is first). `null` in free roam. In a drift event it is the event's standing. It is already set during a race's **countdown**, while `extras.currentLapTime` is still `null`: a position does not mean the lap timer runs; use `currentLapTime` for that. |
-| `extras.gear` | text | | `"R"` reverse, `"N"` neutral, or `"1"` to `"10"`. |
+| `extras.gear` | text | | `"R"` reverse, `"N"` neutral, or `"1"` to `"10"`. The game reports neutral for a moment in **every** gear change, so a gear shown straight from here flickers to `"N"` while the driver shifts: for a gear display use `extras.gearHeld`. |
+| `extras.gearHeld` | text | | The last gear that was **not** neutral: `"R"` reverse or `"1"` to `"10"`, never `"N"`. While the car is really in neutral (stopped with the gearbox in neutral) it keeps the gear before. It is `"1"` until the first real gear has been seen (after the app starts, and again for a new car), so a theme never needs to filter it. Menus, the pause and loading screens do not change it. Use it for the big gear digit; use `extras.gear` when you want to react to neutral itself. *Why:* every theme author would otherwise write the same hold-the-last-gear code and get the start-up case wrong. |
+| `extras.rpmSmooth` | number | rpm | `packet.currentEngineRpm` smoothed so a needle or a number does not jitter, **without** lagging behind the engine: the filter is strong while the rpm is nearly steady and almost off while it moves fast (a rev, a shift). The real time between packets is used. It is never below `0` and never `NaN`. It takes the raw value as it is for the first packet, after a gap of a quarter second or more (pause, reconnect), and for a new car, instead of gliding there from a stale value. Use it for what is **drawn** (needle, bar, digits); compare against `hud.shiftRpm` and `hud.redlineRpm` with the raw `packet.currentEngineRpm`, which is a little ahead of it while the rpm moves. *Why:* a fixed average that is calm enough at idle lags on every rev, one that follows a rev jitters at idle; making the strength depend on the speed of change gives both. |
 | `extras.maxRpm` | number \| null | rpm | The engine's rpm limit. `null` in menus and while paused. |
 | `extras.speed` | number | `units.speed` | Speed in km/h or mph, as the user chose. |
 | `extras.tireTemp` | object | `units.temperature` | Tyre temperatures in °C or °F, as the user chose. |
@@ -204,6 +206,7 @@ Values the app has fixed up so a theme does not have to. They follow the user's 
 | `extras.power` | number | `units.power` | Engine power in PS (metric horsepower). |
 | `extras.powerKw` | number | kW | Engine power in kilowatts. |
 | `extras.boost` | number | `units.boost` | Boost in bar or PSI, as the user chose. Negative values are vacuum. |
+| `extras.forcedInduction` | boolean \| null | | The car has a turbo or a supercharger. It turns `true` when the app has seen boost above 1 PSI in a race packet of this car (a car without forced induction sits at or below 0 PSI), stays `true` for the car, and starts over for another one. `false` therefore means "not seen yet": a turbo car that has not been under load reads `false` until the first boost. `null` until a race packet of the current car has come (the app just started, or a new car in the menus). It does not depend on the user's "Forced induction detection" setting of the Power Curve tab: that only decides whether the app's own graphs hide the boost line. Use it to show or hide a boost gauge. |
 | `extras.currentLapTime` | number \| null | s | Time of the current lap. `null` in a drift event, and when the game reports 0. |
 | `extras.bestLapTime` | number \| null | s | Best lap time. `null` in a drift event or when there is none yet. |
 | `extras.lastLapTime` | number \| null | s | Last finished lap's time. `null` in a drift event or when there is none yet. |
@@ -396,6 +399,7 @@ Every maximum is `null` until a value has been recorded.
 | `session.maxPowerKw` | number \| null | kW | The same, in kilowatts. |
 | `session.maxTorque` | number \| null | `units.torque` | Highest torque of this car, in Nm. |
 | `session.maxBoost` | number \| null | `units.boost` | Highest boost of this car. |
+| `session.minBoost` | number \| null | `units.boost` | Lowest boost of this car: **negative** (vacuum) for most cars. Collected the same way as the maxima (while the car moves, race packets only, starts over for another car). `null` until something was recorded; unlike the maxima a recorded `0` is a value, because the lowest boost may legitimately be `0` or below, so a theme must test `!== null`, not "greater than 0". Together with `session.maxBoost` it gives the gauge's range. |
 
 ### G-force: `session.gForce`
 
@@ -651,12 +655,15 @@ real ones.
     "lap": 2,
     "position": 4,
     "gear": "4",
+    "gearHeld": "4",
+    "rpmSmooth": 7702.1,
     "maxRpm": 8200,
     "speed": 197.1285,
     "tireTemp": {"fl": 80.7697, "fr": 105.7697, "rl": 83.762, "rr": 108.762},
     "power": 136.4341,
     "powerKw": 100.3472,
     "boost": 0.1433,
+    "forcedInduction": true,
     "currentLapTime": 1.4505,
     "bestLapTime": 15.5495,
     "lastLapTime": 15.5495,
@@ -739,6 +746,7 @@ real ones.
     "maxPowerKw": 389.9996,
     "maxTorque": 636.9503,
     "maxBoost": 1.4025,
+    "minBoost": -0.4137,
     "gForce": {
       "current": {"lateral": -2.5442, "longitudinal": -0.0002, "vertical": 0.0014},
       "peak": {"lateral": -7.004, "longitudinal": 0.1833},

@@ -12,6 +12,12 @@ const FULL_THROTTLE_THRESHOLD: u8 = 245;
 /// far below any real boost level.
 pub const FI_BOOST_THRESHOLD_PSI: f64 = 1.0;
 
+/// One packet's boost (PSI) is real forced-induction boost. The one rule behind the capture's
+/// latch ([`PowerCapture::fi_detected`]) and the session tracker's per-packet latch (themes).
+pub fn is_fi_boost(psi: f32) -> bool {
+    psi as f64 > FI_BOOST_THRESHOLD_PSI
+}
+
 /// True if any point in the `[rpm, psi]` series shows real forced-induction boost.
 pub fn has_fi_boost(series: &[[f64; 2]]) -> bool {
     series.iter().any(|&[_, psi]| psi > FI_BOOST_THRESHOLD_PSI)
@@ -90,7 +96,7 @@ impl PowerCapture {
         if pkt.is_race_on == 0 {
             return;
         }
-        if pkt.boost as f64 > FI_BOOST_THRESHOLD_PSI {
+        if is_fi_boost(pkt.boost) {
             self.fi_detected = true;
         }
         // Skip stationary — neutral-revving produces falsely high power figures

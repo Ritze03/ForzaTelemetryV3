@@ -10,8 +10,9 @@ use std::sync::Arc;
 use crate::config::{AppConfig, OverlayConfig};
 use crate::listeners::houses::{nearest_house, House};
 use crate::listeners::lap_trace::LapTrace;
+use crate::listeners::smooth::{GearHold, RpmFilter};
 use crate::overlay::snapshot::{
-    DriftChip, DriftInfo, HudEvents, HudMode, HudSnapshot, MinimapCalib, PlaceChange,
+    DriftChip, DriftInfo, HudEvents, HudMode, HudSnapshot, MinimapCalib, PlaceChange, Smoothed,
 };
 use crate::packet::ForzaPacket;
 
@@ -258,6 +259,10 @@ pub struct HudTracker {
     mode: HudMode,
     lap_delta: Option<f32>,
     events: HudEvents,
+    /// Smoothed rpm and held gear for a theme (`listeners::smooth`).
+    rpm_filter: RpmFilter,
+    gear_hold: GearHold,
+    smooth: Smoothed,
     pkt: ForzaPacket,
     /// `pkt` is a real packet (not the default).
     have_pkt: bool,
@@ -286,6 +291,9 @@ impl HudTracker {
             let prev = &self.pkt;
             if pkt.car_ordinal != prev.car_ordinal {
                 self.lap.reset();
+                self.rpm_filter.reset();
+                self.gear_hold.reset();
+                self.smooth = Smoothed::default();
             }
             if pkt.race_position != prev.race_position
                 && pkt.race_position != 0
@@ -302,6 +310,11 @@ impl HudTracker {
             if pkt.gear != prev.gear {
                 self.events.gear_changed_at = Some(now);
             }
+        }
+        // Menus and loading screens send a default gear (0 = "reverse"): not a gear to hold.
+        self.smooth.rpm = self.rpm_filter.update(pkt.current_engine_rpm, now);
+        if running {
+            self.smooth.gear_held = self.gear_hold.update(pkt.gear);
         }
         match (running, self.events.paused_since) {
             (false, None) => self.events.paused_since = Some(now),
@@ -374,6 +387,7 @@ impl HudTracker {
                 last_rise_at: if drifting { self.last_rise_at } else { None },
             },
             events: self.events,
+            smooth: self.smooth,
             cfg: cfg.clone(),
             use_mph: app.use_mph,
             user: crate::overlay::snapshot::UserPrefs::of(app, cfg),
@@ -644,6 +658,44 @@ mod tests {
         assert!(!s.visible, "hidden after 300 ms paused");
         let s = tr.snapshot(live, &cfg, &app, 0.0, 4.1);
         assert!(!s.connected, "no packet for 2 s");
+    }
+
+    #[test]
+    fn tracker_holds_the_gear_across_neutral_and_smooths_the_rpm() {
+        let (cfg, app) = (Arc::new(OverlayConfig::default()), AppConfig::default());
+        let live = VisFacts { enabled: true, ..Default::default() };
+        let mut tr = HudTracker::new();
+        let mut p = ForzaPacket {
+            is_race_on: 1,
+            engine_max_rpm: 8000.0,
+            current_engine_rpm: 3000.0,
+            car_ordinal: 7,
+            gear: 11,
+            yaw: 0.5,
+            ..Default::default()
+        };
+        let mut at = 1.0;
+        let mut feed = |tr: &mut HudTracker, p: &ForzaPacket| {
+            at += 1.0 / 60.0;
+            tr.on_packet(p, &cfg, PauseRule::OFF, at);
+            tr.snapshot(live, &cfg, &app, 0.0, at).smooth
+        };
+        assert_eq!(feed(&mut tr, &p), Smoothed { gear_held: 1, rpm: 3000.0 }, "no gear yet: 1; first rpm as it is");
+        p.gear = 4;
+        assert_eq!(feed(&mut tr, &p).gear_held, 4);
+        p.gear = 11;
+        p.current_engine_rpm = 3030.0;
+        let sm = feed(&mut tr, &p);
+        assert_eq!(sm.gear_held, 4, "the shift's neutral");
+        assert!(sm.rpm > 3000.0 && sm.rpm < 3030.0, "smoothed: {}", sm.rpm);
+        // A menu packet (race off, default gear 0) is not a gear to hold.
+        p.is_race_on = 0;
+        p.gear = 0;
+        assert_eq!(feed(&mut tr, &p).gear_held, 4);
+        // A new car starts both over: its rpm is taken as it is, the gear is 1 until one is seen.
+        p.is_race_on = 1;
+        (p.car_ordinal, p.gear, p.current_engine_rpm) = (8, 11, 900.0);
+        assert_eq!(feed(&mut tr, &p), Smoothed { gear_held: 1, rpm: 900.0 });
     }
 
     #[test]

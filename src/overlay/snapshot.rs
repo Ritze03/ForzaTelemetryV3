@@ -209,6 +209,13 @@ pub struct SessionStats {
     pub max_power_ps: f32,
     pub max_torque_nm: f32,
     pub max_boost_psi: f32,
+    /// Lowest boost of this car (PSI, negative = vacuum); `None` until recorded (same rule as
+    /// the maxima). Not `0 = nothing`: a vacuum reading and a recorded 0 are both real values.
+    pub min_boost_psi: Option<f32>,
+    /// Forced induction latched for this car: a race-on packet showed boost above
+    /// `power_capture::FI_BOOST_THRESHOLD_PSI`. `None` until a race-on packet of the car came,
+    /// `Some(false)` = not seen yet (a turbo car that has not been on boost reads that too).
+    pub forced_induction: Option<bool>,
     /// G-force maxima (absolute): lateral ≥ 0.5 g, longitudinal ≥ 0.1 g, vertical ≥ 0.2 g count.
     pub max_lateral_g: f32,
     pub max_longitudinal_g: f32,
@@ -218,6 +225,22 @@ pub struct SessionStats {
     pub peak_longitudinal_g: f32,
     /// Sprint splits in seconds, `None` until done: 0→100, 100→200, 200→300, 300→400, 400→500 km/h.
     pub sprint: [Option<f32>; 5],
+}
+
+/// Values an HTML theme gets that need the packets before this one (`listeners::smooth`, kept by
+/// `HudTracker`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Smoothed {
+    /// The last gear that was not neutral, as in the packet: 0 = reverse, 1..=10. `1` before any.
+    pub gear_held: u8,
+    /// `current_engine_rpm` through an adaptive low-pass; finite and `>= 0`.
+    pub rpm: f32,
+}
+
+impl Default for Smoothed {
+    fn default() -> Self {
+        Self { gear_held: 1, rpm: 0.0 }
+    }
 }
 
 /// The car the packets belong to, for an HTML theme. Resolved off the packet path
@@ -266,6 +289,8 @@ pub struct HudSnapshot {
     pub lap_delta: Option<f32>,
     pub drift: DriftInfo,
     pub events: HudEvents,
+    /// Held gear and smoothed rpm (stamped by `HudTracker`; only a theme reads them).
+    pub smooth: Smoothed,
     /// The overlay settings (styles, cells, scale, module toggles, …).
     pub cfg: Arc<OverlayConfig>,
     /// `AppConfig::use_mph` — speed unit for the cluster.

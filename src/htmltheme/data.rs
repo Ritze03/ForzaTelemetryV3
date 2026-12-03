@@ -207,6 +207,12 @@ pub struct Extras {
     pub position: Option<u8>,
     /// Gear as the HUD writes it: `"R"`, `"N"` or `"1"`..`"10"`.
     pub gear: String,
+    /// The last gear that was not neutral: `"R"` or `"1"`..`"10"`, never `"N"` (the game reports
+    /// neutral for a moment in every shift). `"1"` before any gear was seen.
+    pub gear_held: String,
+    /// `packet.currentEngineRpm` smoothed by an adaptive low-pass (calm when steady, no lag on a
+    /// rev); finite and never below 0.
+    pub rpm_smooth: f32,
     /// Engine's maximum rpm; `null` when the game reports 0 (menus, pause).
     pub max_rpm: Option<f32>,
     /// Speed in `units.speed`.
@@ -219,6 +225,9 @@ pub struct Extras {
     pub power_kw: f32,
     /// Boost in `units.boost`.
     pub boost: f32,
+    /// The car has a turbo or supercharger: boost above 1 PSI was seen for this car. `null`
+    /// until a race packet of the car came; `false` can still turn `true` later.
+    pub forced_induction: Option<bool>,
     /// Seconds; `null` in a drift event (the packet field is a score there) and when the
     /// game reports 0.
     pub current_lap_time: Option<f32>,
@@ -248,6 +257,8 @@ impl Extras {
             lap: p.lap_number as u32 + 1,
             position: (p.race_position != 0).then_some(p.race_position),
             gear: gear_label(p.gear, None).1,
+            gear_held: gear_label(s.smooth.gear_held, None).1,
+            rpm_smooth: s.smooth.rpm,
             max_rpm: (p.engine_max_rpm > 0.0).then_some(p.engine_max_rpm),
             speed: if u.use_mph { p.speed_mph() } else { p.speed_kmh() },
             tire_temp: Corners {
@@ -259,6 +270,7 @@ impl Extras {
             power: p.power_ps(),
             power_kw: p.power / 1000.0,
             boost: if u.use_bar { p.boost * PSI_TO_BAR } else { p.boost },
+            forced_induction: s.session.forced_induction,
             current_lap_time: time(p.current_lap),
             best_lap_time: time(p.best_lap),
             last_lap_time: time(p.last_lap),
@@ -575,6 +587,8 @@ pub struct Session {
     pub max_torque: Option<f32>,
     /// Highest boost of this car, in `units.boost`.
     pub max_boost: Option<f32>,
+    /// Lowest boost of this car, in `units.boost`; negative = vacuum.
+    pub min_boost: Option<f32>,
     pub g_force: GForce,
     pub sprint: Sprint,
 }
@@ -637,6 +651,7 @@ impl Session {
             max_power_kw: some(m.max_power_ps * 0.735_499),
             max_torque: some(m.max_torque_nm),
             max_boost: some(if u.use_bar { m.max_boost_psi * PSI_TO_BAR } else { m.max_boost_psi }),
+            min_boost: m.min_boost_psi.map(|v| if u.use_bar { v * PSI_TO_BAR } else { v }),
             g_force: GForce {
                 current: GCurrent { lateral: g(p.acceleration_x), longitudinal: g(p.acceleration_z), vertical: g(p.acceleration_y) },
                 peak: (m.peak_lateral_g != 0.0 || m.peak_longitudinal_g != 0.0)
@@ -813,6 +828,50 @@ mod tests {
     }
 
     #[test]
+    fn held_gear_never_says_neutral_and_starts_at_1() {
+        let held = |gear: u8, held: u8| {
+            let mut s = snap(ForzaPacket { gear, ..driving() });
+            s.smooth.gear_held = held;
+            let e = frame_of(&s, UserSettings::default())["extras"].clone();
+            (e["gear"].clone(), e["gearHeld"].clone())
+        };
+        // Mid-shift: the packet says neutral, the held gear is the one before.
+        assert_eq!(held(11, 3), (Value::from("N"), Value::from("3")));
+        assert_eq!(held(0, 0), (Value::from("R"), Value::from("R")));
+        assert_eq!(held(10, 10), (Value::from("10"), Value::from("10")));
+        // A snapshot that never held anything (before the first packet): 1, not "N".
+        let f = frame_of(&snap(ForzaPacket { gear: 11, ..driving() }), UserSettings::default());
+        assert_eq!((&f["extras"]["gear"], &f["extras"]["gearHeld"]), (&Value::from("N"), &Value::from("1")));
+    }
+
+    #[test]
+    fn smoothed_rpm_and_forced_induction_pass_through() {
+        let mut s = snap(driving());
+        let f = frame_of(&s, UserSettings::default());
+        assert_eq!(f["extras"]["forcedInduction"], Value::Null, "unknown until a race packet of the car");
+        assert_eq!(f["extras"]["rpmSmooth"], 0.0);
+        s.smooth.rpm = 6050.5;
+        s.session.forced_induction = Some(false);
+        let f = frame_of(&s, UserSettings::default());
+        near(&f["extras"]["rpmSmooth"], 6050.5);
+        assert_eq!(f["extras"]["forcedInduction"], Value::Bool(false));
+        s.session.forced_induction = Some(true);
+        assert_eq!(frame_of(&s, UserSettings::default())["extras"]["forcedInduction"], Value::Bool(true));
+    }
+
+    #[test]
+    fn lowest_boost_is_null_then_negative_in_bar_and_psi() {
+        let mut s = snap(driving());
+        assert_eq!(frame_of(&s, UserSettings::default())["session"]["minBoost"], Value::Null);
+        s.session.min_boost_psi = Some(-10.0);
+        near(&frame_of(&s, UserSettings::default())["session"]["minBoost"], -10.0 * 0.068_947_6);
+        near(&frame_of(&s, UserSettings { use_bar: false, ..Default::default() })["session"]["minBoost"], -10.0);
+        // A recorded 0 is a value, not "nothing": unlike the maxima, the minimum has its own state.
+        s.session.min_boost_psi = Some(0.0);
+        near(&frame_of(&s, UserSettings::default())["session"]["minBoost"], 0.0);
+    }
+
+    #[test]
     fn lap_times_in_race_and_scores_in_drift() {
         let mut p = driving();
         (p.current_lap, p.best_lap, p.last_lap) = (42.5, 80.25, 0.0);
@@ -895,6 +954,8 @@ mod tests {
             max_power_ps: 424.0,
             max_torque_nm: 520.0,
             max_boost_psi: 14.5,
+            min_boost_psi: Some(-6.0),
+            forced_induction: Some(true),
             max_lateral_g: 1.4,
             max_longitudinal_g: 0.9,
             max_vertical_g: 0.5,
@@ -920,6 +981,8 @@ mod tests {
         near(&se["maxPowerKw"], 311.8);
         near(&se["maxTorque"], 520.0);
         near(&se["maxBoost"], 14.5 * 0.068_947_6);
+        near(&se["minBoost"], -6.0 * 0.068_947_6);
+        assert_eq!(f["extras"]["forcedInduction"], Value::Bool(true));
         near(&g["current"]["lateral"], 0.5);
         near(&g["current"]["longitudinal"], -1.5);
         near(&g["current"]["vertical"], 0.25);
@@ -933,13 +996,14 @@ mod tests {
         let f = frame_of(&s, UserSettings { use_mph: true, use_bar: false, ..Default::default() });
         near(&f["session"]["maxSpeed"], 216.0 / 1.609_34);
         near(&f["session"]["maxBoost"], 14.5);
+        near(&f["session"]["minBoost"], -6.0);
     }
 
     #[test]
     fn nothing_recorded_and_no_car_are_null_not_zero() {
         let f = frame_of(&snap(driving()), UserSettings::default());
         let se = &f["session"];
-        for k in ["maxSpeed", "maxPower", "maxPowerKw", "maxTorque", "maxBoost"] {
+        for k in ["maxSpeed", "maxPower", "maxPowerKw", "maxTorque", "maxBoost", "minBoost"] {
             assert_eq!(se[k], Value::Null, "{k}");
         }
         assert_eq!(se["gForce"]["peak"], Value::Null);

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::i18n::Language;
+use crate::listeners::power_capture::is_fi_boost;
 use crate::listeners::sprint_timer::SprintTimer;
 use crate::overlay::snapshot::{CarInfo, SessionStats};
 use crate::packet::ForzaPacket;
@@ -95,6 +96,8 @@ pub struct SessionTracker {
     max_power_ps: f32,
     max_torque_nm: f32,
     max_boost_psi: f32,
+    min_boost_psi: Option<f32>,
+    forced_induction: Option<bool>,
     gforce: GForceStats,
     sprint: SprintTimer,
 }
@@ -110,12 +113,20 @@ impl SessionTracker {
             self.max_power_ps = 0.0;
             self.max_torque_nm = 0.0;
             self.max_boost_psi = 0.0;
+            self.min_boost_psi = None;
+            self.forced_induction = None;
         }
         if pkt.is_race_on != 0 {
+            // Latched like `PowerCapture::fi_detected` (same rule, but any race-on packet, and
+            // it runs without a theme asking for the power curve).
+            self.forced_induction = Some(self.forced_induction == Some(true) || is_fi_boost(pkt.boost));
             if pkt.speed >= 0.1 {
                 self.max_power_ps = self.max_power_ps.max(pkt.power_ps());
                 self.max_torque_nm = self.max_torque_nm.max(pkt.torque_nm());
                 self.max_boost_psi = self.max_boost_psi.max(pkt.boost);
+                if pkt.boost.is_finite() {
+                    self.min_boost_psi = Some(self.min_boost_psi.map_or(pkt.boost, |m| m.min(pkt.boost)));
+                }
                 self.max_speed_kmh = self.max_speed_kmh.max(pkt.speed * 3.6);
             }
             self.gforce.update_at(
@@ -135,6 +146,8 @@ impl SessionTracker {
             max_power_ps: self.max_power_ps,
             max_torque_nm: self.max_torque_nm,
             max_boost_psi: self.max_boost_psi,
+            min_boost_psi: self.min_boost_psi,
+            forced_induction: self.forced_induction,
             max_lateral_g: g.max_lateral,
             max_longitudinal_g: g.max_longitudinal,
             max_vertical_g: g.max_vertical,
@@ -281,6 +294,37 @@ mod tests {
         // A race-off packet (menu) records nothing.
         feed(&mut t, &ForzaPacket { is_race_on: 0, torque: 999.0, ..pkt(90.0) }, t0, 64);
         assert_eq!(t.stats().max_torque_nm, 400.0);
+    }
+
+    #[test]
+    fn lowest_boost_and_forced_induction_are_recorded_per_car() {
+        let (mut t, t0) = (SessionTracker::default(), Instant::now());
+        let s = t.stats();
+        assert_eq!((s.min_boost_psi, s.forced_induction), (None, None), "nothing recorded, nothing known");
+        // Standing records no boost, but a race-on packet already tells forced induction apart.
+        feed(&mut t, &ForzaPacket { boost: -4.0, ..pkt(0.05) }, t0, 0);
+        let s = t.stats();
+        assert_eq!((s.min_boost_psi, s.forced_induction), (None, Some(false)));
+        // Moving: the minimum is negative (vacuum) and follows the lowest value; non-finite is ignored.
+        feed(&mut t, &ForzaPacket { boost: -3.0, ..pkt(10.0) }, t0, 16);
+        feed(&mut t, &ForzaPacket { boost: -7.5, ..pkt(10.0) }, t0, 32);
+        feed(&mut t, &ForzaPacket { boost: f32::NAN, ..pkt(10.0) }, t0, 40);
+        feed(&mut t, &ForzaPacket { boost: -1.0, ..pkt(10.0) }, t0, 48);
+        assert_eq!(t.stats().min_boost_psi, Some(-7.5));
+        assert_eq!(t.stats().forced_induction, Some(false), "vacuum and 1 PSI or less is not forced induction");
+        // Boost above 1 PSI latches forced induction, even standing, even if it drops again.
+        feed(&mut t, &ForzaPacket { boost: 12.0, ..pkt(0.0) }, t0, 64);
+        feed(&mut t, &ForzaPacket { boost: -2.0, ..pkt(10.0) }, t0, 80);
+        assert_eq!(t.stats().forced_induction, Some(true));
+        // A race-off packet (menu) changes nothing; a new car starts both over.
+        feed(&mut t, &ForzaPacket { is_race_on: 0, boost: -50.0, ..pkt(10.0) }, t0, 96);
+        assert_eq!(t.stats().min_boost_psi, Some(-7.5));
+        feed(&mut t, &ForzaPacket { car_ordinal: 200, is_race_on: 0, ..pkt(0.0) }, t0, 112);
+        let s = t.stats();
+        assert_eq!((s.min_boost_psi, s.forced_induction), (None, None));
+        feed(&mut t, &ForzaPacket { car_ordinal: 200, boost: 0.0, ..pkt(10.0) }, t0, 128);
+        assert_eq!(t.stats().min_boost_psi, Some(0.0), "a recorded 0 is a value");
+        assert_eq!(t.stats().forced_induction, Some(false));
     }
 
     #[test]
