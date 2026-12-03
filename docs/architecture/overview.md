@@ -420,7 +420,7 @@ might produce.
 | `hud.rs` | HUD data on the listener thread: `HudTracker` (packet → `HudSnapshot`), the race/drift `ModeClassifier`, the drift gain `DriftWindow`, `visible_target`. See [[overlay]]. |
 | `notify.rs` | D26 `Notifier`: queue of HUD messages + `watch` (diffs gearbox/backfire/calibration state each loop pass). See [[overlay]]. |
 | `session.rs` | `SessionTracker` (per-car maxima, lowest boost, forced-induction latch, G-force, sprint splits) and `CarResolver`, both for HTML themes. See [[themes]]. |
-| `smooth.rs` | `RpmFilter` (One Euro smoothed rpm) and `GearHold` (last gear that was not neutral), kept by `HudTracker`, carried as `HudSnapshot::smooth`, for HTML themes. See [[themes]]. |
+| `smooth.rs` | `RpmFilter` (One Euro smoothed rpm with a soft speed knee) and `GearHold` (last gear that was not neutral), kept by `HudTracker`, carried as `HudSnapshot::smooth`, for HTML themes. See [[themes]]. |
 | `lap_trace.rs` | Best-lap trace keyed by distance → the HUD's live lap delta. |
 | `backfire.rs` | Synthetic anti-lag / throttle-blip; echo-window bookkeeping. See [[backfire]]. |
 | `calib.rs` | Calibration check structs (`MaxRpmChecks`, `EngageChecks`, `GearMapChecks`) shared by the real calibration logic in `dsg.rs` and the Debug tab's calibration panel, so the panel shows exactly what gates the logic. |
