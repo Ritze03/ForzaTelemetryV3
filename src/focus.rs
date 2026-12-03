@@ -94,7 +94,7 @@ pub type OutputSink = Box<dyn Fn(Option<String>) + Send>;
 pub enum MonitorStatus {
     /// Detection off (overlay disabled).
     Idle,
-    /// Hyprland/Custom: the game isn't the focused window, so the monitor isn't taken.
+    /// Hyprland/Mango/Custom: the game isn't the focused window, so the monitor isn't taken.
     WaitingForGame,
     /// Last detection succeeded.
     Ok,
@@ -239,7 +239,7 @@ fn monitor_idle(monitor: &Mutex<MonitorShared>) {
     s.error = None;
 }
 
-/// One detection step (D18). Fixed always applies; Hyprland/Custom only run while the game
+/// One detection step (D18). Fixed always applies; Hyprland/Mango/Custom only run while the game
 /// is focused, since only then is the focused monitor the game's monitor. A failure keeps
 /// the last known output. The sink hears only changes.
 fn monitor_tick(monitor: &Mutex<MonitorShared>, m: &MonitorParams, game_focused: bool) {
@@ -283,13 +283,41 @@ pub fn parse_hyprland_monitor(out: &str) -> Option<String> {
     (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_string())
 }
 
+/// `mmsg get all-monitors` output → name of the monitor with `"active": true`. Parsed as JSON
+/// on purpose: every monitor also nests a `tags` array whose objects carry `is_active`
+/// keys, so scanning the text for `"active"` would hit the wrong thing. `None` for garbage
+/// or when no monitor is active.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_mango_monitor(out: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+    let m = v["monitors"].as_array()?.iter().find(|m| m["active"] == serde_json::Value::Bool(true))?;
+    m["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// `mmsg get focusing-client` output → `"{appid} {title}"` of the focused window (the shape
+/// of the Hyprland `"{class} {title}"`). Empty / field-less output (no focused window) →
+/// `""`, which is "not the game", not an error; non-JSON → `Err`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_mango_client(out: &str) -> Result<String, String> {
+    if out.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("mmsg focusing-client JSON: {e}"))?;
+    let f = |k: &str| v[k].as_str().unwrap_or("");
+    if f("appid").is_empty() && f("title").is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("{} {}", f("appid"), f("title")))
+}
+
 /// A custom command's stdout → monitor name: its first non-blank line, trimmed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn trim_monitor_name(out: &str) -> Option<String> {
     out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
 }
 
-/// Run the built-in/Custom monitor query (Fixed never gets here). Linux: `hyprctl` or the
+/// Run the built-in/Custom monitor query (Fixed never gets here). Linux: `hyprctl`, `mmsg` or the
 /// custom command; Windows: the foreground window's monitor. Also the Overlay tab's
 /// synchronous Test / Detect.
 pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String> {
@@ -303,6 +331,9 @@ pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String>
                 }
                 Command::new("sh").arg("-c").arg(cmd).output().map_err(|e| format!("custom: {e}"))?
             }
+            MonitorMethod::Mango => {
+                Command::new("mmsg").args(["get", "all-monitors"]).output().map_err(|e| format!("mmsg: {e}"))?
+            }
             _ => Command::new("hyprctl").arg("activeworkspace").output().map_err(|e| format!("hyprctl: {e}"))?,
         };
         if !out.status.success() {
@@ -311,6 +342,7 @@ pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String>
         let text = String::from_utf8_lossy(&out.stdout);
         let name = match method {
             MonitorMethod::Custom => trim_monitor_name(&text),
+            MonitorMethod::Mango => parse_mango_monitor(&text),
             _ => parse_hyprland_monitor(&text),
         };
         name.ok_or_else(|| format!("no monitor name in {:?}", text.lines().next().unwrap_or("")))
@@ -359,6 +391,7 @@ fn linux_query(method: FocusMethod, custom_cmd: &str) -> Result<String, String> 
                 .nth(1).and_then(|s| s.split('"').nth(1)).unwrap_or("").to_string();
             Ok(format!("{} {}", field("class"), field("title")))
         }
+        FocusMethod::Mango => parse_mango_client(&run("mmsg", &["get", "focusing-client"])?),
         FocusMethod::X11 => {
             let root = run("xdotool", &["getactivewindow", "getwindowname"]);
             // Prefer xdotool if present; fall back to xprop.
@@ -514,6 +547,66 @@ mod tests {
         // An empty game_match would match everything; treat it as "no match" so
         // hotkeys aren't accidentally allowed for every window.
         assert!(!window_matches("Forza", ""));
+    }
+
+    const MANGO_CLIENT: &str = r#"{"id":154,"pid":931496,"foreign_toplevel_id":"x","title":"Forza Horizon 6","appid":"gamescope-ritz-64932d19","monitor":"DP-1","tags":[1],"is_xwayland":false,"is_focused":true,"is_fullscreen":true}"#;
+
+    #[test]
+    fn mango_client_is_appid_and_title() {
+        assert_eq!(parse_mango_client(MANGO_CLIENT).unwrap(), "gamescope-ritz-64932d19 Forza Horizon 6");
+        assert_eq!(parse_mango_client(&format!("{MANGO_CLIENT}\n")).unwrap(), "gamescope-ritz-64932d19 Forza Horizon 6");
+        assert!(window_matches(&parse_mango_client(MANGO_CLIENT).unwrap(), "Forza"));
+    }
+
+    #[test]
+    fn mango_client_none_focused_is_empty_not_error() {
+        assert_eq!(parse_mango_client(""), Ok(String::new()));
+        assert_eq!(parse_mango_client("\n"), Ok(String::new()));
+        assert_eq!(parse_mango_client("{}"), Ok(String::new()));
+        assert_eq!(parse_mango_client(r#"{"id":0,"title":"","appid":""}"#), Ok(String::new()));
+        // A missing field is just empty, the other one still counts.
+        assert_eq!(parse_mango_client(r#"{"title":"T"}"#), Ok(" T".into()));
+    }
+
+    #[test]
+    fn mango_client_garbage_is_error() {
+        assert!(parse_mango_client("connect: No such file or directory").is_err());
+        assert!(parse_mango_client("{\"id\":").is_err());
+    }
+
+    #[test]
+    fn mango_monitor_is_the_active_one() {
+        let out = r#"{"monitors":[{"name":"HDMI-A-1","active":false,"tags":[{"id":1,"is_active":true}],"active_client":{"id":2,"title":"t","appid":"a"}},{"name":"DP-1","active":true,"tags":[{"id":1,"is_active":false}]}]}"#;
+        assert_eq!(parse_mango_monitor(out), Some("DP-1".into()));
+        assert_eq!(parse_mango_monitor(&format!("{out}\n")), Some("DP-1".into()));
+    }
+
+    #[test]
+    fn mango_monitor_ignores_nested_tag_is_active() {
+        // The inactive monitor's tag is `is_active: true`, and a tag even has an `active` key:
+        // only the monitor's own flag counts.
+        let out = r#"{"monitors":[{"name":"A","active":false,"tags":[{"is_active":true,"active":true}]},{"name":"B","active":true}]}"#;
+        assert_eq!(parse_mango_monitor(out), Some("B".into()));
+    }
+
+    #[test]
+    fn mango_monitor_none_active_or_garbage_is_none() {
+        assert_eq!(parse_mango_monitor(r#"{"monitors":[{"name":"A","active":false,"tags":[{"is_active":true}]}]}"#), None);
+        assert_eq!(parse_mango_monitor(r#"{"monitors":[]}"#), None);
+        assert_eq!(parse_mango_monitor(r#"{"monitors":[{"active":true}]}"#), None); // no name
+        assert_eq!(parse_mango_monitor(r#"{"monitors":[{"name":"","active":true}]}"#), None);
+        assert_eq!(parse_mango_monitor("{}"), None);
+        assert_eq!(parse_mango_monitor(""), None);
+        assert_eq!(parse_mango_monitor("connect: No such file or directory"), None);
+    }
+
+    /// Real-session check, by hand: `MANGO_INSTANCE_SIGNATURE=… cargo test --lib mango_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn mango_live() {
+        eprintln!("window: {:?}", query_active_window(FocusMethod::Mango, ""));
+        eprintln!("monitor: {:?}", query_monitor(MonitorMethod::Mango, ""));
     }
 
     #[test]

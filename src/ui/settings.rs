@@ -1345,6 +1345,7 @@ fn focus_method_row(ui: &mut Ui, app: &mut ForzaApp, changed: &mut bool) {
         egui::ComboBox::from_id_salt("hk_focus_method")
             .selected_text(match app.config.hotkeys.focus_method {
                 FocusMethod::Hyprland => "Hyprland",
+                FocusMethod::Mango => "MangoWM",
                 FocusMethod::X11 => "X11",
                 FocusMethod::Custom => tr("Custom"),
                 FocusMethod::Gnome => tr("GNOME (Window Calls extension)"),
@@ -1352,6 +1353,7 @@ fn focus_method_row(ui: &mut Ui, app: &mut ForzaApp, changed: &mut bool) {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Hyprland, "Hyprland").changed();
+                *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Mango, "MangoWM").changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::X11, "X11").changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Gnome, tr("GNOME (Window Calls extension)")).changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Custom, tr("Custom")).changed();

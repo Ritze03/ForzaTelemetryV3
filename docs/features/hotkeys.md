@@ -114,12 +114,13 @@ hotkey or an enabled controller binding exists** (`app::focus_params`, D101: tha
 default, so practically always), the input gate is on, or the overlay is enabled; its
 thread also does the overlay's monitor detection (see [[overlay]]). It idles (and reports
 focused, fail-open) only when nothing global is bound. Cost: one short external process per
-poll on Linux (`hyprctl` / `xdotool` / `gdbus`, a few ms to tens of ms), one
+poll on Linux (`hyprctl` / `mmsg` / `xdotool` / `gdbus`, a few ms to tens of ms), one
 `GetForegroundWindow` call on Windows. The thread queries immediately when it starts, so the
 first answer is there right after launch (until then the cache reads focused, fail-open); a
 settings change that turns it on is picked up within 250 ms.
 
-- **Methods:** Hyprland (`hyprctl activewindow`), X11 (`xdotool`/`xprop`), GNOME (`gdbus`
+- **Methods:** Hyprland (`hyprctl activewindow`), MangoWM (`mmsg get focusing-client`,
+  `appid` + `title`; see [[hotkeys-design]] §7), X11 (`xdotool`/`xprop`), GNOME (`gdbus`
   → the **Window Calls** Shell extension's `List()`, since GNOME on Wayland has no built-in
   focused-window API; see [[hotkeys-design]] §7), Custom (a user command), and native
   `GetForegroundWindow` on Windows. Each yields the active

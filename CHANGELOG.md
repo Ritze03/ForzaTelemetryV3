@@ -7,6 +7,7 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ## 2026-12-03
 
 ### Added
+- **MangoWM**: the game window and its monitor are now detected on MangoWM.
 - **Steadier theme values**: themes now get a calm engine speed that still follows revs
   without lag, a gear that does not flicker to neutral while shifting, whether the car has a
   turbo or supercharger, and the lowest boost (vacuum) of the car.

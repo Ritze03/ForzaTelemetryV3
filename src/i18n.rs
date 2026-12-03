@@ -1043,10 +1043,13 @@ fn de(s: &str) -> Option<&'static str> {
         "Monitor Detection" => "Monitor-Erkennung",
         "Method" => "Methode",
         "Hyprland (built in)" => "Hyprland (integriert)",
+        "MangoWM (built in)" => "MangoWM (integriert)",
         "Custom command" => "Eigener Befehl",
         "Fixed monitor" => "Fester Monitor",
         "Runs hyprctl activeworkspace and reads the monitor it names."
             => "Führt hyprctl activeworkspace aus und liest den genannten Monitor.",
+        "Runs mmsg get all-monitors and reads the active monitor."
+            => "Führt mmsg get all-monitors aus und liest den aktiven Monitor.",
         "prints a monitor name" => "gibt einen Monitornamen aus",
         "Must print one monitor name, e.g. DP-1." => "Muss genau einen Monitornamen ausgeben, z. B. DP-1.",
         "Monitor" => "Monitor",

@@ -155,16 +155,32 @@ pub enum FocusMethod {
     Custom,
     /// GNOME Shell via the "Window Calls" extension (gdbus). Appended: keep serde names stable.
     Gnome,
+    /// MangoWM: `mmsg get focusing-client`. Appended: keep serde names stable.
+    Mango,
+}
+
+/// `XDG_CURRENT_DESKTOP` (colon-separated, any case, e.g. `ubuntu:GNOME`) names `name`.
+fn desktop_has(current_desktop: Option<&str>, name: &str) -> bool {
+    current_desktop.is_some_and(|d| d.split(':').any(|p| p.trim().eq_ignore_ascii_case(name)))
+}
+
+/// Running under MangoWM: `MANGO_INSTANCE_SIGNATURE` set (and non-empty) or desktop `mango`.
+/// Callers test Hyprland first, so Hyprland wins when both are somehow set.
+fn is_mango(current_desktop: Option<&str>, mango_sig: bool) -> bool {
+    mango_sig || desktop_has(current_desktop, "mango")
 }
 
 /// Pure desktop -> window-detection mapping for a *fresh* config. `current_desktop` is
 /// `XDG_CURRENT_DESKTOP` (colon-separated, any case, e.g. `ubuntu:GNOME`).
-/// Hyprland (signature set or named) -> Hyprland; GNOME -> Gnome; other X11 session -> X11;
-/// anything else (unknown Wayland compositor, nothing set) -> Hyprland, the historical default.
-pub fn focus_method_for_desktop(current_desktop: Option<&str>, session_type: Option<&str>, hyprland_sig: bool) -> FocusMethod {
-    let has = |name: &str| current_desktop.is_some_and(|d| d.split(':').any(|p| p.trim().eq_ignore_ascii_case(name)));
+/// Hyprland (signature set or named) -> Hyprland; MangoWM (signature set or named) -> Mango;
+/// GNOME -> Gnome; other X11 session -> X11; anything else (unknown Wayland compositor,
+/// nothing set) -> Hyprland, the historical default.
+pub fn focus_method_for_desktop(current_desktop: Option<&str>, session_type: Option<&str>, hyprland_sig: bool, mango_sig: bool) -> FocusMethod {
+    let has = |name: &str| desktop_has(current_desktop, name);
     if hyprland_sig || has("Hyprland") {
         FocusMethod::Hyprland
+    } else if is_mango(current_desktop, mango_sig) {
+        FocusMethod::Mango
     } else if has("GNOME") {
         FocusMethod::Gnome
     } else if session_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("x11")) {
@@ -184,6 +200,31 @@ pub fn detect_focus_method() -> FocusMethod {
         var("XDG_CURRENT_DESKTOP").as_deref(),
         var("XDG_SESSION_TYPE").as_deref(),
         var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
+        var("MANGO_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
+    )
+}
+
+/// Pure desktop -> overlay monitor-detection mapping for a *fresh* config (also the built-in
+/// method the Overlay tab's Detect button uses): MangoWM -> Mango, everything else Hyprland
+/// (the historical default; Windows ignores the method for the built-in query).
+pub fn monitor_method_for_desktop(current_desktop: Option<&str>, hyprland_sig: bool, mango_sig: bool) -> MonitorMethod {
+    if !hyprland_sig && !desktop_has(current_desktop, "Hyprland") && is_mango(current_desktop, mango_sig) {
+        MonitorMethod::Mango
+    } else {
+        MonitorMethod::Hyprland
+    }
+}
+
+/// [`monitor_method_for_desktop`] fed from the environment.
+pub fn detect_monitor_method() -> MonitorMethod {
+    if cfg!(windows) {
+        return MonitorMethod::default();
+    }
+    let var = |k: &str| std::env::var(k).ok();
+    monitor_method_for_desktop(
+        var("XDG_CURRENT_DESKTOP").as_deref(),
+        var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
+        var("MANGO_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
     )
 }
 
@@ -403,6 +444,9 @@ pub enum MonitorMethod {
     Custom,
     /// Always [`OverlayConfig::monitor_fixed`].
     Fixed,
+    /// MangoWM: `mmsg get all-monitors` → the monitor with `"active": true`. Appended: keep
+    /// serde names stable.
+    Mango,
 }
 
 /// Every HUD overlay setting (Overlay tab, D24–D28). One `AppConfig` key (`overlay`), so it
@@ -637,7 +681,7 @@ impl Default for OverlayConfig {
             plate_opacity: 0.68,
             fade: true,
             focus_only: true,
-            monitor_method: MonitorMethod::Hyprland,
+            monitor_method: detect_monitor_method(),
             monitor_cmd: String::new(),
             monitor_fixed: String::new(),
             cluster_on: true,
@@ -2802,7 +2846,7 @@ mod tests {
     #[test]
     fn focus_method_for_desktop_mapping() {
         use FocusMethod::*;
-        let f = focus_method_for_desktop;
+        let f = |d, s, h| focus_method_for_desktop(d, s, h, false);
         assert_eq!(f(Some("GNOME"), Some("x11"), true), Hyprland); // signature wins
         assert_eq!(f(Some("Hyprland"), Some("wayland"), false), Hyprland);
         assert_eq!(f(Some("hyprland"), None, false), Hyprland);
@@ -2814,6 +2858,36 @@ mod tests {
         assert_eq!(f(None, Some("x11"), false), X11);
         assert_eq!(f(Some(""), Some(""), false), Hyprland);
         assert_eq!(f(None, None, false), Hyprland);
+        // MangoWM: named or by signature; Hyprland still wins when both are set.
+        let m = focus_method_for_desktop;
+        assert_eq!(m(Some("mango"), Some("wayland"), false, false), Mango);
+        assert_eq!(m(Some("wlroots:Mango"), None, false, false), Mango);
+        assert_eq!(m(None, None, false, true), Mango);
+        assert_eq!(m(Some("KDE"), Some("x11"), false, true), Mango);
+        assert_eq!(m(Some("mango"), None, true, true), Hyprland);
+        assert_eq!(m(Some("Hyprland"), None, false, true), Hyprland);
+    }
+
+    #[test]
+    fn monitor_method_for_desktop_mapping() {
+        use MonitorMethod::*;
+        let f = monitor_method_for_desktop;
+        assert_eq!(f(Some("mango"), false, false), Mango);
+        assert_eq!(f(Some("sway:MANGO"), false, false), Mango);
+        assert_eq!(f(None, false, true), Mango);
+        assert_eq!(f(Some("mango"), true, true), Hyprland); // Hyprland signature wins
+        assert_eq!(f(Some("Hyprland"), false, true), Hyprland);
+        assert_eq!(f(Some("GNOME"), false, false), Hyprland);
+        assert_eq!(f(None, false, false), Hyprland);
+    }
+
+    #[test]
+    fn monitor_method_serde_names_are_stable() {
+        for (name, m) in [("Hyprland", MonitorMethod::Hyprland), ("Custom", MonitorMethod::Custom),
+                          ("Fixed", MonitorMethod::Fixed), ("Mango", MonitorMethod::Mango)] {
+            assert_eq!(serde_json::from_str::<MonitorMethod>(&format!("\"{name}\"")).unwrap(), m);
+            assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{name}\""));
+        }
     }
 
     #[test]
@@ -2831,7 +2905,8 @@ mod tests {
     fn focus_method_serde_names_are_stable() {
         // Saved configs store these names; reordering/renaming would break old files.
         for (name, m) in [("Hyprland", FocusMethod::Hyprland), ("X11", FocusMethod::X11),
-                          ("Custom", FocusMethod::Custom), ("Gnome", FocusMethod::Gnome)] {
+                          ("Custom", FocusMethod::Custom), ("Gnome", FocusMethod::Gnome),
+                          ("Mango", FocusMethod::Mango)] {
             assert_eq!(serde_json::from_str::<FocusMethod>(&format!("\"{name}\"")).unwrap(), m);
             assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{name}\""));
         }
@@ -2840,7 +2915,10 @@ mod tests {
     #[test]
     fn hotkey_config_deserializes_from_empty_via_defaults() {
         let hk: HotkeyConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(hk, HotkeyConfig::default());
+        // `focus_method` is the one field whose fresh default depends on the desktop the test
+        // runs on (detection); a saved object missing it gets the serde default, Hyprland.
+        assert_eq!(hk.focus_method, FocusMethod::Hyprland);
+        assert_eq!(HotkeyConfig { focus_method: FocusMethod::Hyprland, ..HotkeyConfig::default() }, hk);
     }
 
     #[test]
