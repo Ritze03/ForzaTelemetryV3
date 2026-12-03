@@ -7,10 +7,17 @@
 
 /// One Euro filter, lowest cutoff (Hz): how hard a nearly steady rpm is smoothed. Lower = a
 /// calmer needle at idle / steady cruise but a slower glide after a small change.
-pub const RPM_MIN_CUTOFF_HZ: f32 = 0.2;
+pub const RPM_MIN_CUTOFF_HZ: f32 = 0.12;
 /// How fast the cutoff rises with the rpm's speed of change (Hz per rpm/s). Higher = less lag
-/// on a rev or a shift, but more jitter let through while the rpm moves slowly.
-pub const RPM_BETA: f32 = 0.006;
+/// on a rev or a shift, but more jitter let through while the rpm moves slowly. Nothing caps it:
+/// the cutoff keeps opening with the speed, so the lag of a fast rev stays small and flat.
+pub const RPM_BETA: f32 = 0.007;
+/// Soft knee (rpm/s) on the speed that opens the cutoff: it counts as `v * v / (v + knee)`, which
+/// is far below `v` while `v` is small (the jitter's own rate of change, a few hundred rpm/s, no
+/// longer opens the filter on a slow ramp) and about `v - knee` once the rpm really moves, so a
+/// fast rev or a shift is hardly slower. Why not a hard dead zone: the filter would stick on a
+/// slow rev just below it.
+pub const RPM_SPEED_KNEE: f32 = 600.0;
 /// Cutoff (Hz) of the low-pass that smooths the rpm's *speed of change* itself, so one noisy
 /// packet does not open the filter.
 pub const RPM_DERIVATIVE_CUTOFF_HZ: f32 = 0.4;
@@ -66,7 +73,8 @@ impl RpmFilter {
         };
         let dt = dt.max(MIN_DT) as f32;
         let speed = l.speed + alpha(RPM_DERIVATIVE_CUTOFF_HZ, dt) * ((raw - l.raw) / dt - l.speed);
-        let cutoff = RPM_MIN_CUTOFF_HZ + RPM_BETA * speed.abs();
+        let v = speed.abs();
+        let cutoff = RPM_MIN_CUTOFF_HZ + RPM_BETA * v * v / (v + RPM_SPEED_KNEE);
         let out = (l.out + alpha(cutoff, dt) * (raw - l.out)).max(0.0);
         self.last = Some(Last { raw, out, speed, at: now });
         out
@@ -118,9 +126,9 @@ mod tests {
                 (lo, hi) = (lo.min(out), hi.max(out));
             }
         }
-        // The raw swings 40 rpm peak to peak; the output has to be at least four times calmer.
+        // The raw swings 40 rpm peak to peak; the output has to be about eight times calmer.
         println!("steady jitter: raw 40 rpm p-p -> out {:.2} rpm p-p", hi - lo);
-        assert!(hi - lo < 10.0, "output swings {} rpm", hi - lo);
+        assert!(hi - lo < 5.0, "output swings {} rpm", hi - lo);
         assert!((f.update(3000.0, 10.0) - 3000.0).abs() < 10.0);
     }
 
@@ -135,7 +143,18 @@ mod tests {
         let a = f.update(7000.0, t0);
         let b = f.update(7000.0, t0 + DT);
         println!("blip 2000->7000: after 1 packet {a:.0}, after 2 {b:.0}");
-        assert!(a > 6000.0 && b > 6800.0, "{a} {b}");
+        assert!(a > 6250.0 && b > 6850.0, "{a} {b}");
+        // A shift-style drop 7000 -> 4500 in 3 packets: at most 300 rpm above the new level after the last.
+        let mut f = RpmFilter::default();
+        for i in 0..120 {
+            f.update(7000.0, i as f64 * DT);
+        }
+        let mut out = 0.0;
+        for (k, raw) in [6200.0, 5300.0, 4500.0].into_iter().enumerate() {
+            out = f.update(raw, (120 + k) as f64 * DT);
+        }
+        println!("shift 7000->4500: after 3 packets {out:.0}");
+        assert!(out < 4800.0, "{out}");
         // A steady rev of 4000 rpm/s (the raw moves 67 rpm per packet): lag stays small.
         let mut f = RpmFilter::default();
         let mut worst = 0.0f32;
@@ -147,7 +166,46 @@ mod tests {
             }
         }
         println!("ramp 4000 rpm/s: worst lag {worst:.1} rpm (= {:.2} packets)", worst / (4000.0 / 60.0));
-        assert!(worst < 2.0 * 4000.0 / 60.0, "lags {worst} rpm");
+        assert!(worst < 4000.0 / 60.0, "lags {worst} rpm");
+    }
+
+    #[test]
+    fn fast_ramps_do_not_lag_more_and_more() {
+        // The cutoff has no upper limit, so the lag of a long, fast rev stays under one packet's
+        // travel and does not grow while the ramp goes on (0.5 s warm-up, then 1 s measured).
+        for rate in [4000.0f32, 8000.0, 15000.0] {
+            let mut f = RpmFilter::default();
+            let (mut first, mut worst) = (None, 0.0f32);
+            for i in 0..90u32 {
+                let raw = 1000.0 + rate * i as f32 / 60.0;
+                let lag = raw - f.update(raw, i as f64 * DT);
+                if i >= 30 {
+                    first.get_or_insert(lag);
+                    worst = worst.max(lag);
+                }
+            }
+            println!("ramp {rate} rpm/s: first lag {:.1}, worst {worst:.1} rpm", first.unwrap());
+            assert!(worst < rate / 60.0, "{rate} rpm/s lags {worst} rpm");
+            assert!(worst < first.unwrap() + 5.0, "{rate} rpm/s lag grows: {worst}");
+        }
+    }
+
+    #[test]
+    fn noise_on_a_slow_ramp_is_calm() {
+        // 300 rpm/s (cruising acceleration) + 20 rpm jitter: rms of the output step minus the ramp's own 5 rpm per packet.
+        let mut f = RpmFilter::default();
+        let (mut prev, mut sum, mut n) = (0.0f32, 0.0f32, 0u32);
+        for i in 0..600u32 {
+            let out = f.update(3000.0 + 5.0 * i as f32 + 20.0 * noise(i), i as f64 * DT);
+            if i >= 120 {
+                sum += (out - prev - 5.0).powi(2);
+                n += 1;
+            }
+            prev = out;
+        }
+        let rms = (sum / n as f32).sqrt();
+        println!("slow ramp noise: rms step jitter {rms:.2} rpm (was 2.49 with the old constants)");
+        assert!(rms < 2.0, "rms step {rms}");
     }
 
     #[test]
