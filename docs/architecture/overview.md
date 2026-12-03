@@ -368,6 +368,7 @@ might produce.
 | `renderer.rs` | Render process: injects `assets/theme-api/forza.js`, delivers data, handles the page's calls. |
 | `theme.rs` | Pure: which files a URL may reach, MIME types, which URLs a page may load (`is_local_ip`...). |
 | `ctl.rs` | Pure: command parsing, message formatting, the per-second budgets (console, blocked, calls). |
+| `popup.rs` | Pure: the popup layer (`<select>` list, colour / date picker) laid over the page picture: device scale, clipping, alpha. |
 | `proto.rs` | The shared-memory frame format (also included by the app, dependency-free). |
 | `proxy.rs` | The allow-list proxy of a theme the user gave network access. |
 | `sandbox.rs` | Is Chromium's own sandbox available here, and which kind (namespaces, setuid, none). |

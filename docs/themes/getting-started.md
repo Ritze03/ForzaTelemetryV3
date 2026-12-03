@@ -240,8 +240,8 @@ right colour. `forza.settings.onChange` runs after every change, whoever made it
 
 `settings.html` is a normal page that reads and writes the same settings with
 `forza.settings.set`. It has two rules of its own: it paints its own background, because the app
-shows it inside its dark window, and it uses plain buttons for the colours, because a colour
-picker (`<input type="color">`) opens a popup that the app does not show. The
+shows it inside its dark window, and it uses plain buttons for the colours as the quick way (a colour
+picker, `<input type="color">`, works too). The
 [API page](api.md#on-the-settings-page) lists what does and does not work on this page.
 
 ```html
@@ -273,8 +273,7 @@ picker (`<input type="color">`) opens a popup that the app does not show. The
     const swatches = document.getElementById("swatches");
     const showGear = document.getElementById("showGear");
 
-    // A colour picker (<input type="color">) would open a popup the app does not show, so the
-    // colours are plain buttons.
+    // The colours are plain buttons: one click, no popup (an <input type="color"> works too).
     for (const colour of COLOURS) {
       const b = document.createElement("button");
       b.type = "button";

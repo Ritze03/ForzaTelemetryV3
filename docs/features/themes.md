@@ -1294,12 +1294,36 @@ card maps it to an egui cursor icon and applies it only while the pointer is ove
 * The helper suppresses everything that would leave the picture: the context menu (disabled),
   JavaScript dialogs, file choosers (`on_file_dialog` cancels), downloads, new windows and printing
   (cancelled), `requestPointerLock` / `requestFullscreen` (removed from `Element.prototype` by the
-  hardening script). Popups (`<select>` lists, `<datalist>`, the pickers of date and time inputs, the
-  colour chooser of `<input type=color>`) are not drawn (`on_paint` drops the popup layer): use
-  buttons, radio buttons, ranges, checkboxes and text fields; the list for theme authors is in
-  `docs/themes/api.md` ("On the settings page"). The example's colour is a row of swatch buttons and a
-  hex text field for that reason (a colour picker made the click do nothing). *Why a hex field next to
-  the swatches:* the swatches are the quick way, the field is the way to any colour; it validates
+  hardening script). **Popup widgets are drawn (task 306, 2026-12-03: the fix of "dropdowns in the HUD settings do
+  not show up"):** the list of a `<select>`, the colour chooser of `<input type=color>` and the
+  date picker (the time / datetime-local pickers take the same path, only the date one was run) are windowless-CEF popups: CEF calls `on_popup_show` /
+  `on_popup_size` (the popup's top left in CSS px) and paints them as `PET_POPUP` with a buffer of
+  their own, which `on_paint` used to drop, so the click on a select opened nothing. Now the helper
+  lays the popup over the page's picture itself (`crates/forza-web/src/popup.rs`, `blit_over`:
+  device scale applied, clipped to the picture, source-over alpha). *Why in the helper and not a
+  second layer or window:* the app shows one picture and one texture per page, so the shared-memory
+  scheme and the protocol stay as they are; the list can never leave the page's picture (the Theme
+  settings card), so Chromium flips or shortens a list that would not fit, and a page that is only a
+  few lines high gets a list drawn over what is below it, clipped at the card's edge. *How it stays
+  cheap:* with no popup open `on_paint` publishes CEF's buffer as before (no copy: the overlay's
+  frame path is untouched). When a popup opens, the last published picture (a page without a popup)
+  is copied as the "clean page"; every later view paint replaces it, and every view or popup paint
+  publishes a composite of the clean page and the newest popup buffer (a popup paint comes without a
+  view paint and the other way round, so both are kept). When it closes the clean page goes out at
+  once and an `invalidate` is posted to the UI thread: *why posted and not called inside
+  `on_popup_show(false)`:* called inside the callback it produced no repaint, and the select kept
+  showing its old text until something else repainted. Mouse and wheel events at view coordinates
+  need nothing extra, CEF routes them to the open popup (hover lights the row, a click picks it and
+  fires `change`). **Escape** is the app's "give the keys back" and so also closes an open list
+  without picking. Checked live (`settings_live`, scale 1 and 2): a list opens, hover and a click on
+  a row change the select and its `change` reaches `forza.settings`, the list at the bottom edge opens
+  upwards inside the picture, Escape closes it; the colour chooser and the date picker are drawn, a
+  click in the colour field changes the input. **Not drawn:** the suggestion list of a `<datalist>`
+  (Chromium shows it as a browser-side autofill popup, which CEF does not paint), file / colour
+  *dialogs* of the OS. Use buttons, radio buttons, ranges, checkboxes and text fields where a list is
+  not wanted; the list for theme authors is in `docs/themes/api.md` ("On the settings page"). The
+  example's colour is still a row of swatch buttons and a hex text field (before task 306 a colour
+  picker made the click do nothing). *Why a hex field next to the swatches:* the swatches are the quick way, the field is the way to any colour; it validates
   `#rgb` / `#rrggbb` and an invalid text is marked and not saved.
 * **`window.close()` is a no-op (F286).** A script's close of the only window ended the helper (the
   card then said "the helper stopped"). The hardening script (`renderer::HARDEN_JS`, run in every
@@ -1316,7 +1340,7 @@ card maps it to an egui cursor icon and applies it only while the pointer is ove
   know what has the focus); Copy and Cut ask the helper for the
   selection and put it on the system clipboard (Cut then sends Backspace).
 * **Not supported:** drag and drop, input methods (IME / dead-key composition from the compositor),
-  popups, multi-line paste (flattened), touch.
+  a datalist's suggestion list, multi-line paste (flattened), touch.
 
 **Proof (I16).** `ui::settings_view::tests` (translator: click, drag capture, click counts, focus
 rules, Escape, typing with umlauts, shortcuts, paste, wheel, key tables, page size);

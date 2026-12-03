@@ -11,6 +11,10 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
   without lag, a gear that does not flicker to neutral while shifting, whether the car has a
   turbo or supercharger, and the lowest boost (vacuum) of the car.
 
+### Fixed
+- **Theme settings dropdowns**: dropdown lists on a theme's settings page now open and can
+  be used.
+
 ## 2026-12-02
 
 ### Added

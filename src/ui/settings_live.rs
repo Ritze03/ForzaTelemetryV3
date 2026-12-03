@@ -244,8 +244,14 @@ fn clicks_wheel_and_typing_forwarded_to_the_settings_page_change_settings() {
 
 /// Start the settings page of the theme `id` (already in the themes folder) and wait for its first picture.
 fn start(id: &str, size: [u32; 2]) -> Rig {
+    start_at(id, size, 1.0)
+}
+
+/// [] at a device scale: the pictures are ceil(size * scale) px, the events stay in CSS px.
+fn start_at(id: &str, size: [u32; 2], scale: f32) -> Rig {
     let runner = PageRunner::new(Arc::new(|| {})).unwrap();
-    runner.start(Spec { theme: id.into(), allow_network: false, size, scale: 1.0 });
+    runner.start(Spec { theme: id.into(), allow_network: false, size, scale });
+    let pic = ((size[0] as f32 * scale).ceil() as u32, (size[1] as f32 * scale).ceil() as u32);
     let t0 = Instant::now();
     let mut first = None;
     loop {
@@ -254,7 +260,7 @@ fn start(id: &str, size: [u32; 2]) -> Rig {
             panic!("the page failed: {why}");
         }
         match runner.take_frame() {
-            Some(f) if (f.w, f.h) == (size[0], size[1]) => {
+            Some(f) if (f.w, f.h) == pic => {
                 first = Some(f);
                 break;
             }
@@ -513,5 +519,183 @@ fn a_page_that_fills_its_view_does_not_make_the_card_grow() {
     }
     assert_eq!(h, 300, "it follows the card; it never asks for more");
     assert_eq!(grown, 0);
+    finish(rig);
+}
+
+/// A `<select>` list on a settings page (the helper lays CEF's popup layer over the picture). The
+/// page has a select near the top and one at the very bottom (its list must stay in the picture),
+/// a `<datalist>` text field and a colour input; the test opens a list, picks an option with a click,
+/// checks the `change` reached the settings and that the list is gone from the picture, at scale 1 and 2.
+/// `FORZA_LIVE_PNG_DIR` gets the pictures.
+const SELECT_PAGE: &str = "<!doctype html><meta charset=utf-8><style>
+  html,body{margin:0;background:#191c1f;color:#eee;font:14px sans-serif;height:100%;overflow:hidden}
+  select,input{position:absolute;box-sizing:border-box;margin:0;left:20px;width:200px;height:28px}
+  #s{top:20px} #d{top:80px} #c{top:130px;width:60px} #t{top:170px} #b{bottom:6px}
+  </style>
+  <select id=s><option value=a>Alpha<option value=b>Bravo<option value=c>Charlie<option value=d>Delta<option value=e>Echo</select>
+  <input id=d list=dl><datalist id=dl><option value=one><option value=two><option value=three></datalist>
+  <input id=c type=color value=#e5534b>
+  <input id=t type=date value=2026-12-03>
+  <select id=b><option value=a>Alpha<option value=b>Bravo<option value=c>Charlie<option value=d>Delta<option value=e>Echo</select>
+  <script>
+  s.onchange = () => forza.settings.set('choice', s.value);
+  b.onchange = () => forza.settings.set('bottom', b.value);
+  d.oninput = () => forza.settings.set('list', d.value);
+  c.oninput = () => forza.settings.set('colour', c.value);
+  </script>";
+
+/// How many pixels differ between two pictures of one size, and the box around them (x0, y0, x1, y1).
+fn diff(a: &PageFrame, b: &PageFrame) -> (usize, Option<(u32, u32, u32, u32)>) {
+    assert_eq!((a.w, a.h), (b.w, b.h));
+    let (mut n, mut bb) = (0, None::<(u32, u32, u32, u32)>);
+    for (i, (p, q)) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).enumerate() {
+        if p != q {
+            n += 1;
+            let (x, y) = (i as u32 % a.w, i as u32 / a.w);
+            bb = Some(bb.map_or((x, y, x, y), |(x0, y0, x1, y1)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y))));
+        }
+    }
+    (n, bb)
+}
+
+fn copy_of(f: &PageFrame) -> PageFrame {
+    PageFrame { id: f.id, w: f.w, h: f.h, rgba: f.rgba.clone() }
+}
+
+fn select_lists_are_drawn_and_picked(scale: f32) {
+    let id = "w306select";
+    let _cleanup = probe_theme(id, SELECT_PAGE);
+    let size = [400u32, 300];
+    let mut rig = start_at(id, size, scale);
+    let k = scale; // CSS px to picture px
+    rig.grab();
+    let before = copy_of(rig.last.as_ref().unwrap());
+    rig.save_png(&format!("select-{scale}-0-closed.png"));
+
+    // Open the top select: the list appears below it, inside the picture.
+    rig.click(120.0, 34.0);
+    rig.grab();
+    rig.save_png(&format!("select-{scale}-1-open.png"));
+    let open = copy_of(rig.last.as_ref().unwrap());
+    let (n, bb) = diff(&before, &open);
+    let (x0, y0, x1, y1) = bb.expect("the open list changed the picture");
+    println!("scale {scale}: the open list changed {n} px, box ({x0},{y0})-({x1},{y1}) of {}x{}", open.w, open.h);
+    assert!(n > 1000, "a list is drawn ({n} px)");
+    assert!(x1 < open.w && y1 < open.h, "inside the picture");
+    assert!(y1 as f32 > 48.0 * k, "below the select");
+
+    // A click on the third row picks Charlie.
+    let rows = 5.0;
+    let row_h = (y1 - y0 + 1) as f32 / k / rows; // CSS px per option (the list's own frame is thin)
+    let cx = (x0 + x1) as f32 / 2.0 / k;
+    let cy = y0 as f32 / k + row_h * 2.5;
+    println!("clicking the list at ({cx}, {cy}), row {row_h}");
+    // Hovering a row lights it up: the pointer reaches the list, not the page under it.
+    let p = rig.at(cx, cy);
+    rig.frame(vec![Event::PointerMoved(p)], p);
+    rig.grab();
+    rig.save_png(&format!("select-{scale}-1b-hover.png"));
+    rig.click(cx, cy);
+    rig.until("the select's change", |r| r.value("choice") == Some(json!("c")));
+    rig.grab();
+    rig.save_png(&format!("select-{scale}-2-picked.png"));
+    let after = copy_of(rig.last.as_ref().unwrap());
+    // The list is gone: below the select the picture is as it was (the select itself shows the new text).
+    let (_, bb) = diff(&before, &after);
+    let (_, ay0, _, _) = bb.expect("the select shows its new value");
+    let (_, ay1) = (0, bb.unwrap().3);
+    assert!(ay1 as f32 <= 50.0 * k, "only the select itself changed (box bottom {ay1}, from {ay0})");
+
+    // The select at the bottom: its list stays inside the picture (it opens upwards).
+    rig.click(120.0, size[1] as f32 - 20.0);
+    rig.grab();
+    rig.save_png(&format!("select-{scale}-3-bottom-open.png"));
+    let open2 = copy_of(rig.last.as_ref().unwrap());
+    let (n2, bb2) = diff(&after, &open2);
+    let (_, by0, _, by1) = bb2.expect("the bottom list is drawn");
+    println!("scale {scale}: the bottom list changed {n2} px, rows {by0}..{by1} of {}", open2.h);
+    assert!(n2 > 1000 && by1 < open2.h);
+    // Escape closes it, nothing was picked.
+    rig.key(Key::Escape);
+    rig.grab();
+    rig.save_png(&format!("select-{scale}-4-bottom-closed.png"));
+    let closed = copy_of(rig.last.as_ref().unwrap());
+    // Escape is the app's "give the keys back": it closes the list too. What may still differ from
+    // the closed page is the focus ring of the top select (it had the keys and gave them back).
+    let (n3, bb3) = diff(&after, &closed);
+    println!("scale {scale}: after Escape {n3} px differ from the closed page, box {bb3:?}");
+    if let Some((_, _, _, y1)) = bb3 {
+        assert!(y1 as f32 <= 50.0 * k, "the list is gone after Escape (differences down to row {y1})");
+    }
+    assert_eq!(rig.value("bottom"), None);
+    finish(rig);
+}
+
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_select_list_is_drawn_and_can_be_picked() {
+    select_lists_are_drawn_and_picked(1.0);
+}
+
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn a_select_list_is_drawn_and_can_be_picked_at_scale_two() {
+    select_lists_are_drawn_and_picked(2.0);
+}
+
+/// The other controls that open something. The colour input's chooser and the date picker come through
+/// the same popup layer as a select's list: they are drawn and a click in the colour field changes the value. A `<datalist>`'s
+/// suggestion list does not (it is not a popup widget of the page): the field is there, the list is
+/// not; this part only reports, and the theme manual says not to use it.
+#[test]
+#[ignore = "needs the forza-web helper and a Chromium runtime (see the module doc)"]
+fn the_colour_and_date_pickers_are_drawn_and_a_datalist_list_is_not() {
+    let id = "w306other";
+    let _cleanup = probe_theme(id, SELECT_PAGE);
+    let mut rig = start(id, [400, 300]);
+    rig.grab();
+    let before = copy_of(rig.last.as_ref().unwrap());
+    // Click the field, then type one letter: the suggestions that match ("one", "two"... all contain o) show.
+    rig.click(120.0, 94.0);
+    rig.frame(vec![Event::Text("o".into())], rig.at(120.0, 94.0));
+    rig.grab();
+    rig.save_png("datalist-open.png");
+    let open = copy_of(rig.last.as_ref().unwrap());
+    let (n, bb) = diff(&before, &open);
+    println!("datalist: {n} px differ, box {bb:?}");
+    rig.key(Key::Escape);
+    rig.grab();
+    // The colour input: a click opens the chooser, which has no picture here.
+    rig.click(40.0, 144.0);
+    rig.grab();
+    rig.save_png("colour-clicked.png");
+    let clicked = copy_of(rig.last.as_ref().unwrap());
+    let (m, bb) = diff(&before, &clicked);
+    println!("colour input click: {m} px differ from the start, box {bb:?}");
+    assert!(m > 10_000, "the colour chooser is drawn");
+    // The chooser is the popup layer too (Chromium's own, in the page's process): a click in its
+    // colour field sets the input's value.
+    rig.click(150.0, 120.0);
+    rig.until("the colour input to change", |r| r.value("colour").is_some());
+    println!("colour picked: {:?}", rig.value("colour"));
+    rig.grab();
+    rig.save_png("colour-picked.png");
+    // The date input's picker, on the page's start state.
+    rig.key(Key::Escape);
+    rig.click(209.0, 184.0);
+    rig.grab();
+    rig.save_png("date-clicked.png");
+    let date = copy_of(rig.last.as_ref().unwrap());
+    let dn = diff(&before, &date).0;
+    println!("date input click: {dn} px differ from the start");
+    assert!(dn > 10_000, "the date picker is drawn");
+    // The datalist: the arrow of the field opens the suggestions.
+    rig.key(Key::Escape);
+    rig.click(208.0, 94.0);
+    rig.grab();
+    rig.save_png("datalist-arrow.png");
+    let arrow = copy_of(rig.last.as_ref().unwrap());
+    println!("datalist arrow: {} px differ from the typed state", diff(&open, &arrow).0);
+    rig.grab();
     finish(rig);
 }

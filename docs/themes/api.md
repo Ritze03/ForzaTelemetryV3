@@ -196,15 +196,20 @@ window (never less than 240 px); beyond that the page scrolls inside the card. S
   settings page that fits needs no care. A scrolling element inside your page (`overflow: auto`,
   a `<textarea>`) works the same way: it takes the turns until it is at its end.
 
-**Controls that do not work on this page.** The page is drawn into a picture by a Chromium that has
-no window, so everything the browser would open **outside the page** is never shown, and the click
-does nothing:
+**Drop-down lists and pickers.** The page is drawn into a picture by a Chromium that has no window,
+and the app lays the lists of `<select>`, the colour chooser of `<input type="color">` and the date
+picker over that picture, so they work. Two limits: the list can **never leave the picture of the
+card**, so on a short card it is shortened or opens upwards instead of hanging out over the window
+(keep a `<select>` away from a page that is only a line or two high, or use buttons), and the
+keyboard only reaches the page after a click in it (Esc gives the keys back and also closes an open
+list).
+
+**Controls that do not work on this page.** Everything else the browser would open **outside the
+page** is never shown, and the click does nothing:
 
 | Do not use | Use instead |
 |---|---|
-| `<input type="color">` (the colour picker) | a row of buttons with preset colours, and a text field for `#rrggbb` that checks its value |
-| `<select>` (the drop-down list), `<datalist>` | radio buttons, or a row of buttons with the active one marked |
-| `<input type="date">`, `time`, `datetime-local`, `month`, `week` (the pickers) | number fields or ranges for the parts, or a text field |
+| `<datalist>` (the suggestion list of a text field; the field itself works) | a `<select>`, radio buttons, or a row of buttons |
 | `<input type="file">`, drag and drop | a text field for a name or path; there is no way to pick a file |
 | `alert`, `confirm`, `prompt`, `window.open`, `window.print`, downloads | text on the page itself |
 | the `title` tooltip, the context menu | a visible hint line under the control |
@@ -352,8 +357,8 @@ written. `--settings` is the way to draw a picture of each state of your setting
     show(forza.settings.values);
     forza.settings.onChange(show);           // the overlay or a hand edit changed something
 
-    // A colour picker (input type="color") would open a popup the app does not show: a text field
-    // with a check instead. An invalid value is simply not saved.
+    // A text field with a check lets the user type any colour (an input type="color" works too).
+    // An invalid value is simply not saved.
     accent.addEventListener("input", () => {
       if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(accent.value)) forza.settings.set("accent", accent.value);
     });

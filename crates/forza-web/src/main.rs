@@ -26,6 +26,7 @@
 mod browser;
 mod ctl;
 #[allow(dead_code)] // the reader half is the app's
+mod popup;
 mod proto;
 mod proxy;
 mod renderer;

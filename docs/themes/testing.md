@@ -379,9 +379,8 @@ again).
   app draws an accent ring around it. Give your controls a `:focus-visible` style so keyboard users
   see where they are.
 - **Does not work:** drag and drop, input methods (IME, composed characters from a dead key may not
-  arrive), popups drawn outside the page (`<select>` lists, `<datalist>`, the pickers of
-  `<input type="date">` / `time` / `datetime-local`, the colour picker of `<input type="color">`:
-  use buttons with the active one marked, radio buttons, or a text field that checks its value; see
+  arrive), the suggestion list of a `<datalist>` (use a `<select>`, buttons with the active one
+  marked, radio buttons, or a text field that checks its value; see
   [the list in the settings API](api.md#on-the-settings-page)), tooltips from `title`, JavaScript
   dialogs (`alert`, `confirm`, `prompt`), file choosers (`<input type="file">`), downloads,
   `window.open`, `window.close`, printing, the context menu, fullscreen and pointer lock. All of
@@ -405,7 +404,8 @@ app on a desktop. For layout work without it, the settings page is an ordinary H
 file in a normal web browser and resize the window to see how it flows at 240 to 1300 px. Two things
 differ there. There is no `forza` object (the app adds it), so nothing can be saved, and a script
 that uses `forza` at load stops with a `ReferenceError`. And the browser draws the controls the
-app cannot (a `<select>`, a colour picker), so the browser shows more than the app does. Make the
+app cannot (a `<datalist>`'s suggestions), and a `<select>` list opens there outside the page while
+in the app it stays inside the card's picture, so the browser can show more than the app does. Make the
 page work without `forza` by asking for it first, as the shipped `example` theme's settings page
 does:
 

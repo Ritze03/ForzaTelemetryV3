@@ -157,9 +157,10 @@ placement with `--test-overlay`.
   saved, so defaults belong in your page (`values.size ?? 13`). A theme with another `id` is another
   theme with its own, empty settings.
 - **The settings page is blank or has no control that works.** It needs `pages.settings` in
-  `theme.json`; the card shows what your page drew. A `<select>`, `<input type="color">` and the date
-  pickers draw outside the page and show nothing: use buttons or a text field (see [what works on
-  the settings page](testing.md#your-settings-page-in-the-app)).
+  `theme.json`; the card shows what your page drew. A `<datalist>`'s suggestion list draws outside
+  the page and shows nothing: use a `<select>`, buttons or a text field (see [what works on
+  the settings page](testing.md#your-settings-page-in-the-app)). A `<select>` list shows, but only
+  inside the card's picture.
 - **The settings card is too small, or does not grow.** Do not give `html` or `body` `height: 100%`
   or `min-height: 100vh`: a page that fills its view cannot report how high its content is.
 - **A setting has no effect on the overlay.** The overlay page has to read it: `forza.settings.values`

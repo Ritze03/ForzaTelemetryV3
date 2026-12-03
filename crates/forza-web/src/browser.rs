@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use cef::*;
 
 use crate::ctl::{self, Budget, Cmd, Take};
-use crate::{proto, proxy, theme};
+use crate::{popup, proto, proxy, theme};
 
 // ---- the channel to the app ---------------------------------------------------------------
 
@@ -124,6 +124,9 @@ pub struct State {
     cursor: Mutex<&'static str>,
     /// The page's selected text as CEF last reported it (what `copy` answers with).
     selection: Mutex<String>,
+    /// The popup layer (`<select>` list ...) while one is open, see `popup.rs`. Lock order: this
+    /// one, then `shm`.
+    popup: Mutex<popup::Popup>,
     pub out: Out,
     pub theme: Option<ThemeCfg>,
     /// Tell the app (`delivered`) when a data frame has reached the page. Off in the overlay, where it
@@ -146,6 +149,24 @@ pub struct State {
 }
 
 impl State {
+    /// Publish one picture (BGRA, `w` x `h` px) into the shared memory and tell the app. A picture
+    /// of an earlier size (painted before a `resize` took effect) is never published.
+    fn publish(&self, px: &[u8], w: c_int, h: c_int, paint_ns: u64) {
+        let (vw, vh, scale) = *self.size.lock().unwrap();
+        if (w, h) != ctl::picture_size(vw, vh, scale) {
+            return;
+        }
+        if self.shm.lock().unwrap().publish(px, w as u32, h as u32, paint_ns) {
+            let mut pending = self.resize_pending.lock().unwrap();
+            if *pending == Some((w, h)) {
+                *pending = None;
+                self.out.line(ctl::resized_line(w, h));
+            }
+            drop(pending);
+            self.out.frame();
+        }
+    }
+
     pub fn new(shm: proto::Shm, size: (i32, i32), scale: f32, out: Out, theme: Option<ThemeCfg>, report_delivery: bool, report_layout: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -154,6 +175,7 @@ impl State {
             resize_pending: Mutex::new(None),
             cursor: Mutex::new("default"),
             selection: Mutex::new(String::new()),
+            popup: Mutex::new(popup::Popup::default()),
             out,
             theme,
             report_delivery,
@@ -669,24 +691,77 @@ wrap_render_handler! {
             height: c_int,
         ) {
             let paint_ns = proto::now_ns();
-            if type_ != PaintElementType::default() || buffer.is_null() || width <= 0 || height <= 0 {
-                return; // popups (<select> lists) are not part of the overlay
-            }
-            // A frame of an earlier size (painted before a `resize` took effect) is never published.
-            let (vw, vh, scale) = *self.state.size.lock().unwrap();
-            if (width, height) != ctl::picture_size(vw, vh, scale) {
+            if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
             // SAFETY: CEF guarantees width * height * 4 bytes (BGRA, premultiplied) for the call.
             let px = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
-            if self.state.shm.lock().unwrap().publish(px, width as u32, height as u32, paint_ns) {
-                let mut pending = self.state.resize_pending.lock().unwrap();
-                if *pending == Some((width, height)) {
-                    *pending = None;
-                    self.state.out.line(ctl::resized_line(width, height));
+            let (w, h) = (width as usize, height as usize);
+            let scale = self.state.size.lock().unwrap().2;
+            let mut pop = self.state.popup.lock().unwrap();
+            if type_ == PaintElementType::POPUP {
+                // The list of a `<select>` & co. is a layer of its own, laid over the page here
+                // (`popup.rs`). Without an open popup there is nothing to lay it on.
+                if pop.shown {
+                    pop.set_buffer(px, w, h);
+                    if let Some((c, cw, ch)) = pop.composite(scale) {
+                        self.state.publish(c, cw as c_int, ch as c_int, paint_ns);
+                    }
                 }
-                drop(pending);
-                self.state.out.frame();
+                return;
+            }
+            if type_ != PaintElementType::default() {
+                return;
+            }
+            if pop.shown {
+                // The page repainted under an open list: it is the new clean page.
+                pop.set_clean(Some((px, w, h)));
+                if let Some((c, cw, ch)) = pop.composite(scale) {
+                    self.state.publish(c, cw as c_int, ch as c_int, paint_ns);
+                }
+            } else {
+                // The usual case, and as cheap as it was: CEF's buffer goes straight to the shared memory.
+                drop(pop);
+                self.state.publish(px, width, height, paint_ns);
+            }
+        }
+
+        // A popup widget opens or closes; it is painted as its own layer (`on_paint`, POPUP).
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
+            let mut pop = self.state.popup.lock().unwrap();
+            if show != 0 {
+                if pop.shown {
+                    return;
+                }
+                // The picture published last is the clean page (no popup has been in it): the list
+                // is laid over a copy of it, so the page need not repaint for the list to show.
+                let shm = self.state.shm.lock().unwrap();
+                let clean = shm.latest().map(|m| (shm.pixels(&m), m.w as usize, m.h as usize));
+                pop.open(clean);
+                if clean.is_none() {
+                    drop(shm);
+                    if let Some(h) = host() {
+                        h.invalidate(PaintElementType::VIEW);
+                    }
+                }
+            } else if pop.shown {
+                // Gone at once: the clean page goes out now, and the page repaints anyway so that
+                // nothing stale (a resize while the list was open) stays.
+                if let Some((c, cw, ch)) = pop.close() {
+                    self.state.publish(c, cw as c_int, ch as c_int, proto::now_ns());
+                }
+                post_ui(|| {
+                    if let Some(h) = host() {
+                        h.invalidate(PaintElementType::VIEW);
+                    }
+                });
+            }
+        }
+
+        // Where the popup sits in the view (CSS px); its size is that of its own buffer.
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let Some(r) = rect {
+                self.state.popup.lock().unwrap().set_pos(popup::CssPos { x: r.x, y: r.y });
             }
         }
     }
