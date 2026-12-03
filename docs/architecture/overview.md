@@ -355,7 +355,7 @@ might produce.
 | `runtime.rs` | The Chromium runtime: download, verify (SHA-256), unpack, strip, swap in, remove, system-library check. |
 | `cli.rs` | `--install-theme`, `--test-overlay`, `--screenshot` and the other flags, parsed by hand at the top of `main()`; exit codes 0 / 1 / 2. |
 | `testmode.rs` | The test mode: no config writes, no UDP port, reload on file change, console output to the terminal. |
-| `fake.rs` | The deterministic fake game (a 120 s loop of four scenarios) that feeds the test mode and the screenshot. |
+| `fake.rs` | The deterministic fake game (a 120 s loop of four scenarios) that feeds the test mode and the screenshot; the fake car drives a closed loop of roads (the sample map's own, or with `--real-map` one routed through the real road network), and the sample map, the app-drawn minimap and the page data all follow `testmode::real_map()`, so they never disagree about where the roads are. |
 | `screenshot.rs` | `--screenshot`: one picture with no display (the frame rule, `--at`, `--size`). |
 | `doc_check.rs` | Helpers for the tests that tie `docs/themes/data.md` to the code. |
 

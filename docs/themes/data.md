@@ -487,11 +487,14 @@ one of the five makes the theme invalid (the app shows the reason on the Theme p
 - **`source`.** Says where the data comes from: `"game"` (the user's own game files and driving),
   `"sample"` (a small built-in sample, see below) or, for `roads`, `pois` and `raceLines`, `"none"`
   (the app has no game files: the lists are empty).
-- **Test mode and screenshots** always give the **sample** (`"source": "sample"`): a small
-  made-up map around the fake car with a few roads of every type, nine points of interest, one race
-  line (the fake track) and the fake car's power curve; the route is the test mode's fake route.
-  It is the same on every machine, so a screenshot of a theme is the same everywhere. Start with
-  `--real-map` to get the user's real game data in those modes.
+- **Test mode and screenshots** give the **sample** (`"source": "sample"`) unless started with
+  `--real-map`: a small made-up map with roads of every type that cross each other, nine points
+  of interest, one race line (the loop the fake car drives) and the fake car's power curve; the
+  route is the test mode's fake route, laid on the sample's roads. The fake car drives along
+  those roads, so a theme's road drawing is tested. It is the same on every machine, so a
+  screenshot of a theme is the same everywhere. `--real-map` gives the user's real game data
+  instead, and the car then drives a fixed route over the real roads. Without a game install
+  `--real-map` falls back to the sample, for the car as well.
 - **Never in it:** file paths, user or computer names, join and room codes, addresses, and the map
   picture, terrain and icon data. The only free text is a point of interest's `name` (letters,
   digits, `_`, `-` and spaces) and a teammate's name.
@@ -599,8 +602,8 @@ saved: after the app restarts the curve is empty until the user drives. All list
 
 ### How big it is
 
-The sample (test mode and screenshots) is tiny: a few lines, nine points of interest, one race
-line. With `--real-map`, or in the game with the user's own game files, the numbers are these
+The sample (test mode and screenshots) is tiny: 16 road lines with 422 points, nine points of
+interest, one race line of 316 points. With `--real-map`, or in the game with the user's own game files, the numbers are these
 (measured on the real map, counted in the page, sizes of the JSON text):
 
 | Kind | What the real map gives | Size |
@@ -632,37 +635,37 @@ real ones.
   "v": 1,
   "time": 20,
   "packet": {
-    "isRaceOn": 1, "timestampMs": 20000, "engineMaxRpm": 8200, "engineIdleRpm": 900, "currentEngineRpm": 7741.6353, "numCylinders": 6,
-    "accelerationX": -24.9588, "accelerationY": 0.0142, "accelerationZ": -0.0021, "velocityX": 0, "velocityY": 0.1, "velocityZ": 54.7579,
-    "angularVelocityX": 0, "angularVelocityY": -0.4558, "angularVelocityZ": 0, "yaw": -1.2554, "pitch": 0.012, "roll": 0.052,
-    "positionX": -8468.585, "positionY": 19.2239, "positionZ": 6787.434, "speed": 54.7579, "distanceTraveled": 3176.2603,
-    "normalizedSuspensionTravelFl": 0.335, "normalizedSuspensionTravelFr": 0.6763, "normalizedSuspensionTravelRl": 0.2711, "normalizedSuspensionTravelRr": 0.7311,
-    "suspensionTravelMetersFl": 0.0503, "suspensionTravelMetersFr": 0.1014, "suspensionTravelMetersRl": 0.0407, "suspensionTravelMetersRr": 0.1097,
+    "isRaceOn": 1, "timestampMs": 20000, "engineMaxRpm": 8200, "engineIdleRpm": 900, "currentEngineRpm": 6833.3335, "numCylinders": 6,
+    "accelerationX": -16.3209, "accelerationY": 0.4361, "accelerationZ": -0.0023, "velocityX": 0, "velocityY": -0.0687, "velocityZ": 60,
+    "angularVelocityX": 0, "angularVelocityY": -0.271, "angularVelocityZ": 0, "yaw": 2.9212, "pitch": 0.012, "roll": 0.0428,
+    "positionX": -9294.2715, "positionY": 110.8107, "positionZ": 6684.6118, "speed": 60, "distanceTraveled": 3241,
+    "normalizedSuspensionTravelFl": 0.3602, "normalizedSuspensionTravelFr": 0.628, "normalizedSuspensionTravelRl": 0.3225, "normalizedSuspensionTravelRr": 0.7021,
+    "suspensionTravelMetersFl": 0.054, "suspensionTravelMetersFr": 0.0942, "suspensionTravelMetersRl": 0.0484, "suspensionTravelMetersRr": 0.1053,
     "tireSlipRatioFl": 0, "tireSlipRatioFr": 0, "tireSlipRatioRl": 0, "tireSlipRatioRr": 0,
-    "tireSlipAngleFl": -0.2995, "tireSlipAngleFr": -0.2995, "tireSlipAngleRl": -0.2995, "tireSlipAngleRr": -0.2995,
-    "tireCombinedSlipFl": 0.2995, "tireCombinedSlipFr": 0.2995, "tireCombinedSlipRl": 0.2995, "tireCombinedSlipRr": 0.2995,
-    "wheelRotationSpeedFl": 161.0538, "wheelRotationSpeedFr": 161.0538, "wheelRotationSpeedRl": 161.0505, "wheelRotationSpeedRr": 161.0505,
+    "tireSlipAngleFl": -0.1959, "tireSlipAngleFr": -0.1959, "tireSlipAngleRl": -0.1959, "tireSlipAngleRr": -0.1959,
+    "tireCombinedSlipFl": 0.1959, "tireCombinedSlipFr": 0.1959, "tireCombinedSlipRl": 0.1959, "tireCombinedSlipRr": 0.1959,
+    "wheelRotationSpeedFl": 176.4719, "wheelRotationSpeedFr": 176.4719, "wheelRotationSpeedRl": 176.4679, "wheelRotationSpeedRr": 176.4679,
     "wheelOnRumbleStripFl": 0, "wheelOnRumbleStripFr": 0, "wheelOnRumbleStripRl": 0, "wheelOnRumbleStripRr": 0,
     "wheelInPuddleFl": 0, "wheelInPuddleFr": 0, "wheelInPuddleRl": 0, "wheelInPuddleRr": 0,
-    "surfaceRumbleFl": 0.0961, "surfaceRumbleFr": 0.0997, "surfaceRumbleRl": 0.1499, "surfaceRumbleRr": 0.1082,
-    "tireTempFl": 177.3854, "tireTempFr": 222.3854, "tireTempRl": 182.7715, "tireTempRr": 227.7715,
+    "surfaceRumbleFl": 0.0712, "surfaceRumbleFr": 0.1437, "surfaceRumbleRl": 0.13, "surfaceRumbleRr": 0.0572,
+    "tireTempFl": 180.0071, "tireTempFr": 216.7292, "tireTempRl": 185.3919, "tireTempRr": 222.114,
     "carOrdinal": 1731, "carClass": 4, "carPerformanceIndex": 812, "drivetrainType": 2, "carGroup": 1,
-    "smashableVelDiff": 0, "smashableMass": 0, "power": 100347.18, "torque": 123.7781, "boost": 2.0785, "fuel": 0.9182,
+    "smashableVelDiff": 0, "smashableMass": 0, "power": 116735.3594, "torque": 163.1328, "boost": 1.511, "fuel": 0.9176,
     "bestLap": 15.5495, "lastLap": 15.5495, "currentLap": 1.4505, "currentRaceTime": 17, "lapNumber": 1, "racePosition": 4,
-    "accel": 76, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 4, "steer": -13, "normalizedDrivingLine": 7, "normalizedAiBrakeDifference": 0
+    "accel": 76, "brake": 0, "clutch": 0, "handBrake": 0, "gear": 5, "steer": -7, "normalizedDrivingLine": 31, "normalizedAiBrakeDifference": 0
   },
   "extras": {
     "lap": 2,
     "position": 4,
-    "gear": "4",
-    "gearHeld": "4",
-    "rpmSmooth": 7702.1,
+    "gear": "5",
+    "gearHeld": "5",
+    "rpmSmooth": 6788.6387,
     "maxRpm": 8200,
-    "speed": 197.1285,
-    "tireTemp": {"fl": 80.7697, "fr": 105.7697, "rl": 83.762, "rr": 108.762},
-    "power": 136.4341,
-    "powerKw": 100.3472,
-    "boost": 0.1433,
+    "speed": 216,
+    "tireTemp": {"fl": 82.2262, "fr": 102.6273, "rl": 85.2177, "rr": 105.6189},
+    "power": 158.7159,
+    "powerKw": 116.7354,
+    "boost": 0.1042,
     "forcedInduction": true,
     "currentLapTime": 1.4505,
     "bestLapTime": 15.5495,
@@ -686,7 +689,7 @@ real ones.
     "events": {
       "placeChange": {"gained": false, "ageSeconds": 1},
       "lapCompletedAgeSeconds": 1.45,
-      "gearChangedAgeSeconds": 5.45,
+      "gearChangedAgeSeconds": 3.55,
       "pausedForSeconds": null
     },
     "notifications": [
@@ -712,49 +715,49 @@ real ones.
         "name": "Player 2",
         "hue": 25,
         "color": "#fdbb6b",
-        "x": -8546.473,
-        "y": 20,
-        "z": 6660.0474,
-        "heading": 1.6129,
+        "x": -8229.1523,
+        "y": 106.5695,
+        "z": 7113.1597,
+        "heading": -1.5221,
         "paused": false
       },
       {
         "name": "Player 3",
         "hue": 200,
         "color": "#6bdafd",
-        "x": -8555.828,
-        "y": 20,
-        "z": 6673.5474,
-        "heading": 1.6874,
+        "x": -8120.7354,
+        "y": 105.5621,
+        "z": 7090.8252,
+        "heading": -1.4375,
         "paused": false
       },
       {
         "name": "Player 4",
         "hue": 300,
         "color": "#fd6bfd",
-        "x": -8543.36,
-        "y": 20,
-        "z": 6805.4272,
-        "heading": -1.2937,
+        "x": -8339.4492,
+        "y": 109.5405,
+        "z": 7108.6572,
+        "heading": -1.581,
         "paused": false
       }
     ]
   },
   "session": {
-    "maxSpeed": 197.1285,
-    "maxPower": 530.2517,
-    "maxPowerKw": 389.9996,
-    "maxTorque": 636.9503,
-    "maxBoost": 1.4025,
-    "minBoost": -0.4137,
+    "maxSpeed": 216,
+    "maxPower": 530.2521,
+    "maxPowerKw": 389.9999,
+    "maxTorque": 636.9637,
+    "maxBoost": 1.4009,
+    "minBoost": -0.3704,
     "gForce": {
-      "current": {"lateral": -2.5442, "longitudinal": -0.0002, "vertical": 0.0014},
-      "peak": {"lateral": -7.004, "longitudinal": 0.1833},
-      "max": {"lateral": 7.004, "longitudinal": 0.1917, "vertical": null}
+      "current": {"lateral": -1.6637, "longitudinal": -0.0002, "vertical": 0.0445},
+      "peak": {"lateral": -1.675, "longitudinal": 0.104},
+      "max": {"lateral": 1.675, "longitudinal": 0.5097, "vertical": null}
     },
     "sprint": {
-      "zeroToHundred": 2.25,
-      "hundredToTwoHundred": null,
+      "zeroToHundred": 2.083,
+      "hundredToTwoHundred": 11.1,
       "twoHundredToThreeHundred": null,
       "threeHundredToFourHundred": null,
       "fourHundredToFiveHundred": null
@@ -766,7 +769,7 @@ real ones.
 
 Things worth noticing in it: `packet.lapNumber` is `1` and `extras.lap` is `2` (the quirk above);
 `extras.speed` is `packet.speed` times 3.6 (the user chose km/h); `extras.tireTemp.fl` is
-`packet.tireTempFl` converted from °F to °C; `extras.boost` is `packet.boost` (2.0785 PSI) in bar;
+`packet.tireTempFl` converted from °F to °C; `extras.boost` is `packet.boost` (1.511 PSI) in bar;
 `hud.drift` is `null` and `hud.mode` is `"race"`; `nav.status` is `"pausedRace"` because
 navigation rests in a race; `race.route` is `9001`, the id of the one race line of the sample; the
 three `coop.players` are made-up teammates.
@@ -836,9 +839,9 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
 {
   "source": "sample",
   "lines": [
-    {"type": "crosscountry", "points": [-8660, 6858, -8840, 7068], "heights": [22.2, 19.6]},
-    {"type": "other", "points": [-8640, 6648, -8710, 6588], "heights": [22.4, 22.1]},
-    {"type": "offroad", "points": [-8867.1, 7147.2, -8899.2, 7115.1], "heights": [20.6, 21.7]}
+    {"type": "crosscountry", "points": [-8285.3, 7108.2, -8285.3, 7168.2], "heights": [108.1, 108.1]},
+    {"type": "other", "points": [-9300, 6738, -9420, 6708], "heights": [110.9, 108.2]},
+    {"type": "offroad", "points": [-8985.1, 7018.4, -8996.3, 7015.1], "heights": [109.3, 109.2]}
   ]
 }
 ```
@@ -854,7 +857,7 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
       "name": "carmeet_sample",
       "number": null,
       "x": -8790,
-      "y": 22.4,
+      "y": 109.8,
       "z": 6778,
       "gate": null
     },
@@ -862,9 +865,9 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
       "category": "fast_travel",
       "name": "fasttravel_sample",
       "number": null,
-      "x": -8500,
-      "y": 18.9,
-      "z": 6568,
+      "x": -9119,
+      "y": 107.7,
+      "z": 6566.5,
       "gate": null
     },
     {
@@ -872,7 +875,7 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
       "name": "barnfind_sample",
       "number": null,
       "x": -8230,
-      "y": 21,
+      "y": 108.8,
       "z": 6888,
       "gate": null
     }
@@ -880,7 +883,7 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
 }
 ```
 
-**`raceLines`** (the real map has 176 of them; the sample's one line has 97 points)
+**`raceLines`** (the real map has 176 of them; the sample's one line has 316 points)
 
 ```json
 {
@@ -891,11 +894,11 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
       "circuit": true,
       "closed": true,
       "class": "asphaltCircuit",
-      "lengthMeters": 597.6,
-      "start": {"x": -8420.9, "y": 16, "z": 6738},
-      "finish": {"x": -8420.9, "y": 16, "z": 6738},
-      "points": [-8420.9, 6738, -8421.8, 6744.2],
-      "heights": [16, 16]
+      "lengthMeters": 3779.6,
+      "start": {"x": -7780, "y": 105.9, "z": 6738},
+      "finish": {"x": -7780, "y": 105.9, "z": 6738},
+      "points": [-7780, 6738, -7780.1, 6750],
+      "heights": [105.9, 106]
     }
   ]
 }
@@ -907,10 +910,10 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
 {
   "source": "sample",
   "rev": 1,
-  "destination": {"x": -7548, "z": 7111, "source": "local", "sharedBy": null},
-  "totalMeters": 1076.2,
-  "points": [-8540, 6738, -8500.2, 6763.7],
-  "heights": [20, 20],
+  "destination": {"x": -8028.1, "z": 7079.6, "source": "local", "sharedBy": null},
+  "totalMeters": 464.2,
+  "points": [-7780, 6740.2, -7780.3, 6760.4],
+  "heights": [105.9, 106],
   "types": ["unset", "unset"]
 }
 ```
@@ -952,6 +955,8 @@ first two points (four numbers), `pois.items` to three items, and `route`, `race
 - **Sample data in test mode.** A theme author must see the same picture on every machine, and
   must not need the game installed, so test mode and screenshots give a small built-in map with
   `"source": "sample"`. `--real-map` swaps in the user's own data for checking a theme against it.
+  *Why the sample has roads the car drives on:* the first sample was a few lines near a fake track
+  that lay outside the real island, so a theme's road drawing never had a road under the car.
 - **The power curve is the current car's only.** The app measures it from the user's own driving
   and does not keep it, so there is nothing for other cars to send.
 - **No secrets in the object.** Co-op join and room codes, addresses and player ids, file

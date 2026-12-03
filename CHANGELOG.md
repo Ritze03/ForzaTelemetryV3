@@ -14,6 +14,12 @@ features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 ### Fixed
 - **Theme settings dropdowns**: dropdown lists on a theme's settings page now open and can
   be used.
+- **Theme test mode roads**: the fake car now drives along roads instead of across empty
+  land, so the minimap and a theme's own road drawing can really be tried out.
+
+### Info
+- **Theme test mode map**: the test mode now shows a small made-up map by default, with the
+  car driving on it; ask for the real map to see the game's own roads under the car.
 
 ## 2026-12-02
 

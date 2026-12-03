@@ -143,7 +143,23 @@ pub fn set_real_map(on: bool) {
     REAL_MAP.store(on, Ordering::Relaxed);
 }
 
+/// Does this run use the real game data (for the fake car's road, the minimap and the data on
+/// request alike)? `--real-map`, unless the real loop could not be made (no game files): then
+/// the whole run falls back to the sample together, never a mix (see [`fake::real_map_fell_back`]).
+///
+/// *Order:* with `--real-map` the first reader (the fake feeder, the overlay thread or the data
+/// poll, whichever comes first) chooses the fake car's course here and waits for it (the real
+/// road loop needs the game data to be loaded, a second or two), so the answer never changes
+/// afterwards and nothing is sent as real that then turns out to be the sample.
 pub fn real_map() -> bool {
+    REAL_MAP.load(Ordering::Relaxed) && {
+        fake::choose_course();
+        !fake::real_map_fell_back()
+    }
+}
+
+/// `--real-map` as given, whatever came of it (what the fake car's course is chosen by).
+pub(super) fn real_map_asked() -> bool {
     REAL_MAP.load(Ordering::Relaxed)
 }
 

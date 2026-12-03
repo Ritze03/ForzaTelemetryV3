@@ -17,18 +17,26 @@
 //! **The loop** ([`Scenario::All`], 120 s): free roam 0–30 s, race 30–78 s, drift 78–108 s,
 //! pause 108–120 s; then it starts again. Each part can be played alone ([`Scenario`]). Parts
 //! start and end with the car standing still, and the whole loop covers a whole number of laps
-//! of the fake track, so the car ends where it started: nothing jumps at the wrap. (A part
-//! played alone restarts at its own start point, so the car jumps there once per round.)
+//! of the course (the closed path below), so the car ends where it started: nothing jumps at the
+//! wrap. (A part played alone restarts at its own start point, so the car jumps there once per
+//! round.)
 //!
-//! **The track** is a closed curve of about 650 m near the map position `tools/sim.py` uses
-//! (world x −8540, z 6738), ellipse-like, driven counter-clockwise. It follows no road. The car
-//! speed in a packet is the real speed of the position along it.
+//! **The course** is a closed path of about 3.8 km on a road, and the car's position, heading
+//! (tangent of the road), height and the speed in a packet (the real speed of the position along
+//! it) all come from it. Which path depends on `--real-map`, decided once for the whole run
+//! (`testmode::real_map`): without it the **sample loop** (an oval of 1.7 x 0.7 km at world x
+//! −8540, z 6738 with a highway, a tunnel, dirt and plain road, drawn by [`sample_map`] exactly
+//! under the car); with it a **loop through the real road network** (three fixed places joined
+//! by the app's router), and with no game data the sample for everything. *Why the old 650 m
+//! track was wrong:* it lay west of the island (the real roads span x −8052..6717), so on the
+//! real map it was in the sea, and on the sample map it was a ring driven six times a loop.
 //!
 //! Why precomputed (`Course`) and not closed formulas: the speed script is hand-drawn
-//! (keyframes), the distance is its integral and the part lengths are scaled so the laps close;
-//! a table built once on first use does that in a few lines. It is still a pure function of
-//! `t` (the table depends on constants only).
+//! (keyframes), the distance is its integral and the free-roam speed is scaled so the loop closes
+//! on the path; a table built once on first use does that in a few lines. It is still a pure
+//! function of `t` (the table depends on constants and the chosen path only).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -194,10 +202,10 @@ pub fn nav_at(sc: Scenario, t: f64) -> NavView {
     match loc.part {
         Part::Freeroam => match lt {
             lt if lt < 1.0 => NavView { status: NavStatus::Routing, dest: Some(dest(0)), ..base(0) },
-            lt if lt < 13.0 => route_view(0, (lt - 1.0) / 12.0, base(1)),
+            lt if lt < 13.0 => route_view(0, lt, base(1)),
             lt if lt < 15.0 => NavView { status: NavStatus::Arrived, local_cleared_seq: 1, ..base(2) },
             lt if lt < 16.0 => NavView { status: NavStatus::Routing, dest: Some(dest(1)), ..base(3) },
-            lt if lt < 28.0 => route_view(1, (lt - 16.0) / 12.0, base(4)),
+            lt if lt < 28.0 => route_view(1, lt, base(4)),
             _ => NavView { status: NavStatus::Arrived, dest: Some(dest(1)), ..base(5) },
         },
         Part::Race => NavView { status: NavStatus::PausedRace, dest: Some(dest(0)), ..base(0) },
@@ -406,46 +414,297 @@ fn locate(sc: Scenario, t: f64) -> Loc {
     Loc { part, lt, loop_t: START[part as usize] + lt, t, repeats: repeats as u64, period_d: end_s - base_s, base_s }
 }
 
-// ---- the track and the distance table ------------------------------------------------------
+// ---- the course: a closed path on the map and the distance table ---------------------------
 
+/// Where the sample map is: the sample loop's centre. (It lies west of the real island, so no
+/// real road is near it: the sample must never be shown with the real map.)
 const TRACK_CX: f64 = -8540.0;
 const TRACK_CZ: f64 = 6738.0;
-const TRACK_R: f64 = 100.0;
-const ARC_N: usize = 4096;
 /// Distance table resolution, steps per second.
 const STEPS: f64 = 240.0;
 
-/// The curve at parameter `u` (radians, one turn = a closed lap): world x, z.
-fn curve(u: f64) -> (f64, f64) {
-    let r = radius(u);
-    (TRACK_CX + r * u.cos(), TRACK_CZ + 0.8 * r * u.sin())
+/// A closed path the fake car drives along, 1-2 m between points (`pts[last] == pts[0]`), with
+/// the height and the road type (`RoadType::index`) of the piece that starts at each point.
+/// *Why a table of points and not a formula:* the sample loop is a formula, the real one is a
+/// routed polyline, and everything below (speed integral, heading, odometer) only needs "position
+/// at distance `s`" for either.
+struct Path {
+    pts: Vec<[f64; 2]>,
+    y: Vec<f64>,
+    kind: Vec<u8>,
+    /// Cumulative length at each point.
+    cum: Vec<f64>,
 }
 
-fn radius(u: f64) -> f64 {
-    TRACK_R * (1.0 + 0.16 * (2.0 * u + 0.5).cos() + 0.06 * (3.0 * u + 1.0).sin())
-}
+impl Path {
+    fn new(pts: Vec<[f64; 2]>, y: Vec<f64>, kind: Vec<u8>) -> Path {
+        let mut cum = Vec::with_capacity(pts.len());
+        let mut acc = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            if i > 0 {
+                acc += (p[0] - pts[i - 1][0]).hypot(p[1] - pts[i - 1][1]);
+            }
+            cum.push(acc);
+        }
+        Path { pts, y, kind, cum }
+    }
 
-/// Heading at `u`, radians as in the packet's yaw: 0 = +z, growing toward +x.
-fn heading_u(u: f64) -> f64 {
-    let r = radius(u);
-    let dr = TRACK_R * (-0.32 * (2.0 * u + 0.5).sin() + 0.18 * (3.0 * u + 1.0).cos());
-    let dx = dr * u.cos() - r * u.sin();
-    let dz = 0.8 * (dr * u.sin() + r * u.cos());
-    dx.atan2(dz)
+    /// One lap, metres.
+    fn len(&self) -> f64 {
+        self.cum.last().copied().unwrap_or(0.0)
+    }
+
+    /// The segment at distance `s` (any `s`, laps wrap) and the fraction along it.
+    fn at(&self, s: f64) -> (usize, f64) {
+        let d = s.rem_euclid(self.len());
+        let i = self.cum.partition_point(|&a| a < d).clamp(1, self.pts.len() - 1);
+        let (a, b) = (self.cum[i - 1], self.cum[i]);
+        (i - 1, if b > a { ((d - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 })
+    }
+
+    fn pos(&self, s: f64) -> (f64, f64) {
+        let (i, f) = self.at(s);
+        let (a, b) = (self.pts[i], self.pts[i + 1]);
+        (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+    }
+
+    fn height(&self, s: f64) -> f64 {
+        let (i, f) = self.at(s);
+        self.y[i] + (self.y[i + 1] - self.y[i]) * f
+    }
+
+    /// Heading at `s`, radians as in the packet's yaw (0 = +z, growing toward +x): the direction
+    /// of the chord over 2 m either side, so a corner of the polyline does not make the yaw jump.
+    fn heading(&self, s: f64) -> f64 {
+        let (a, b) = (self.pos(s - 2.0), self.pos(s + 2.0));
+        (b.0 - a.0).atan2(b.1 - a.1)
+    }
+
+    /// The path from `s0` to `s1` as a polyline of about `step` m (ends included), for drawing it
+    /// as a road: `[x, z]` as the map data has it.
+    fn polyline(&self, s0: f64, s1: f64, step: f64) -> Vec<[f32; 2]> {
+        let n = (((s1 - s0) / step).ceil() as usize).max(1);
+        (0..=n)
+            .map(|i| {
+                let p = self.pos(s0 + (s1 - s0) * i as f64 / n as f64);
+                [q(p.0), q(p.1)]
+            })
+            .collect()
+    }
+
+    /// The path cut into runs of one road type, each as a polyline of about `step` m: what the
+    /// sample map draws, so the roads are exactly under the car.
+    fn typed_runs(&self, step: f64) -> Vec<(u8, Vec<[f32; 2]>)> {
+        let n = self.pts.len() - 1;
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for i in 1..=n {
+            if i == n || self.kind[i] != self.kind[start] {
+                runs.push((self.kind[start], self.polyline(self.cum[start], self.cum[i], step)));
+                start = i;
+            }
+        }
+        runs
+    }
 }
 
 fn wrap_pi(a: f64) -> f64 {
     a.sin().atan2(a.cos())
 }
 
+// ---- the sample loop ----
+
+/// The sample loop at parameter `u` (radians, one turn = a closed lap), world x, z: a rounded
+/// oval of about 1.7 km by 0.7 km with a dent and a bulge, driven counter-clockwise, ~3.8 km
+/// round. Long enough that the free-roam, race and drift scripts of 2 minutes cover it about
+/// once at their own speeds (so nothing is driven round and round), and with enough turns that
+/// the heading changes all the time.
+fn sample_loop(u: f64) -> (f64, f64) {
+    (TRACK_CX + 820.0 * u.cos() - 60.0 * (3.0 * u).cos(), TRACK_CZ + 360.0 * u.sin() + 45.0 * (2.0 * u).sin())
+}
+
+/// Position on the sample loop `deg` degrees round, as map data.
+fn loop_pt(deg: f64) -> [f32; 2] {
+    let p = sample_loop(deg.to_radians());
+    [q(p.0), q(p.1)]
+}
+
+/// The sample loop with its road types: highway on the south side with a tunnel under the
+/// middle of it, a dirt stretch in the north-west, plain road everywhere else.
+fn sample_path() -> &'static Path {
+    use crate::gamedata::roadtypes::RoadType as T;
+    static P: OnceLock<Path> = OnceLock::new();
+    P.get_or_init(|| {
+        const N: usize = 4096;
+        let kind_at = |deg: f64| match deg {
+            d if (240.0..262.0).contains(&d) => T::Tunnel,
+            d if (195.0..300.0).contains(&d) => T::Highway,
+            d if (118.0..158.0).contains(&d) => T::Offroad,
+            _ => T::Road,
+        };
+        let deg = |i: usize| 360.0 * (i % N) as f64 / N as f64;
+        let pts: Vec<[f64; 2]> = (0..=N).map(|i| sample_loop(deg(i).to_radians())).map(|p| [p.0, p.1]).collect();
+        let y = pts.iter().map(|p| f64::from(sample_y([q(p[0]), q(p[1])]))).collect();
+        let kind = (0..=N).map(|i| kind_at(deg(i)).index() as u8).collect();
+        Path::new(pts, y, kind)
+    })
+}
+
+// ---- the real loop ----
+
+/// Three places of the real island, far enough apart to give a loop of a few km and joined by
+/// routes of the app's own router (`RouteGraph::route`, default road filters): the fake car drives
+/// from one to the next and back. World coordinates, not node ids, on purpose: the game's road
+/// network file changes between updates (nodes are renumbered, 2026-11-30), a coordinate on a
+/// main road is still near a road afterwards. See [`real_path_through`] for what happens when it
+/// is not.
+const REAL_WAYPOINTS: [(f32, f32); 3] = [(-100.0, 2200.0), (100.0, 3000.0), (-600.0, 3000.0)];
+
+/// The loop through `way` on `g`: the cheapest route from each place to the next (the last back
+/// to the first), joined, resampled every 2 m, corners rounded and heights filled in. `None`
+/// when a place has no road near it, two places are not connected, a route would use a jump, the
+/// loop has a U-turn in it (the cheapest way back from a place is often the way there: the
+/// heading would flip, so such a loop is refused) or it is too short to be worth driving.
+/// Never panics, whatever the graph is.
+fn real_path_through(g: &crate::nav::RouteGraph, way: &[(f32, f32)]) -> Option<Path> {
+    use crate::maprender::mesh3d::known_y;
+    let prefs = crate::nav::RoutePrefs::default();
+    let snaps = way.iter().map(|&(x, z)| g.snap(x, z, None, &prefs.filters)).collect::<Option<Vec<_>>>()?;
+    let jump = crate::gamedata::roadtypes::RoadType::Jump.index() as u8;
+    let (mut pts, mut y, mut kind): (Vec<[f64; 2]>, Vec<f32>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..snaps.len() {
+        let r = g.route(&snaps[i], &snaps[(i + 1) % snaps.len()], &prefs).ok()?;
+        if r.seg_kind.contains(&jump) || r.pts.len() < 2 {
+            return None;
+        }
+        for (k, p) in r.pts.iter().enumerate() {
+            // The next route starts where this one ends: one point, not two.
+            if k == 0 && pts.last().is_some_and(|l| (l[0] - f64::from(p[0])).hypot(l[1] - f64::from(p[1])) < 0.01) {
+                continue;
+            }
+            pts.push([f64::from(p[0]), f64::from(p[1])]);
+            y.push(r.y[k]);
+            kind.push(r.seg_kind.get(k).or(r.seg_kind.last()).copied().unwrap_or(0));
+        }
+    }
+    // Closed: the last point is the first.
+    if pts.len() > 2 && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) < 0.01 {
+        pts.pop();
+        y.pop();
+        kind.pop();
+    }
+    if pts.len() < 4 {
+        return None;
+    }
+    // Unknown heights (0) take the last known one; before the first known, the first known; no
+    // height at all: a level 20 m.
+    let first = y.iter().copied().find_map(known_y).unwrap_or(20.0);
+    let mut last = first;
+    let y: Vec<f64> = y
+        .iter()
+        .map(|&v| {
+            last = known_y(v).unwrap_or(last);
+            f64::from(last)
+        })
+        .collect();
+
+    // Resample every ~2 m along the closed polyline.
+    let n = pts.len();
+    let seg = |i: usize| -> ([f64; 2], [f64; 2], f64) {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        (a, b, (b[0] - a[0]).hypot(b[1] - a[1]))
+    };
+    let total: f64 = (0..n).map(|i| seg(i).2).sum();
+    if total < 800.0 || !total.is_finite() {
+        return None;
+    }
+    let m = (total / 2.0).round() as usize;
+    let (mut rp, mut ry, mut rk) = (Vec::with_capacity(m + 1), Vec::with_capacity(m + 1), Vec::with_capacity(m + 1));
+    let (mut i, mut before) = (0usize, 0.0);
+    for k in 0..m {
+        let d = total * k as f64 / m as f64;
+        while i + 1 < n && before + seg(i).2 <= d {
+            before += seg(i).2;
+            i += 1;
+        }
+        let (a, b, l) = seg(i);
+        let f = if l > 0.0 { (d - before) / l } else { 0.0 };
+        rp.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+        ry.push([y[i] + (y[(i + 1) % n] - y[i]) * f, 0.0]);
+        rk.push(kind[i]);
+    }
+    // Round the corners (the road's junctions are sharp, a car's heading is not): a moving
+    // average over +-20 m, twice (a triangular window), round the loop. Heights too.
+    let w = 10i64;
+    let avg = |v: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        (0..m as i64)
+            .map(|i| {
+                let (mut sx, mut sz) = (0.0, 0.0);
+                for d in -w..=w {
+                    let p = v[(i + d).rem_euclid(m as i64) as usize];
+                    sx += p[0];
+                    sz += p[1];
+                }
+                [sx / (2 * w + 1) as f64, sz / (2 * w + 1) as f64]
+            })
+            .collect()
+    };
+    for _ in 0..2 {
+        rp = avg(&rp);
+        ry = avg(&ry);
+    }
+    let mut ry: Vec<f64> = ry.iter().map(|p| p[0]).collect();
+    rp.push(rp[0]);
+    ry.push(ry[0]);
+    rk.push(rk[0]);
+    let path = Path::new(rp, ry, rk);
+    // A U-turn (the heading turns round within 30 m) means the loop doubled back on itself.
+    let len = path.len();
+    let uturn = (0..m).any(|k| {
+        let s = len * k as f64 / m as f64;
+        wrap_pi(path.heading(s + 15.0) - path.heading(s - 15.0)).abs() > 2.3
+    });
+    if uturn {
+        return None;
+    }
+    Some(path)
+}
+
+/// The real map's route graph, waiting for the loader (it runs on its own thread, a second or
+/// two with the files in the OS cache). `None` without an install or when the load failed.
+fn real_graph() -> Option<Arc<crate::nav::RouteGraph>> {
+    use crate::maprender::LayerStatus;
+    let t0 = Instant::now();
+    loop {
+        let l = crate::maprender::layers();
+        match (l.data, l.status) {
+            (Some(d), _) => return Some(d.route_graph.clone()),
+            (None, LayerStatus::Loading) if t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(25)),
+            (None, _) => return None,
+        }
+    }
+}
+
+static FELL_BACK: AtomicBool = AtomicBool::new(false);
+
+/// `--real-map` was asked for but the real loop could not be made (no game files, or the road
+/// network has nothing near the places): the whole run uses the sample, for the car, the minimap
+/// and the data on request alike (`testmode::real_map` says false from then on). Only true once
+/// the course has been chosen, i.e. after the first packet.
+pub fn real_map_fell_back() -> bool {
+    FELL_BACK.load(Ordering::Relaxed)
+}
+
+// ---- the distance table ----
+
 struct Course {
-    /// Cumulative curve length at `u = 2π i / ARC_N`.
-    arc: Vec<f64>,
-    /// One lap, metres.
+    path: Path,
+    /// One lap of the race, metres: a third of what the car drives from the lights to the finish.
+    /// (The race is three timed laps by the clock, whatever the road does.)
     lap: f64,
     /// Distance driven at loop time `i / STEPS`.
     cum: Vec<f64>,
-    /// Speed scale per part (the closing factors).
+    /// Speed scale per part (only free roam is scaled: it closes the loop).
     scale: [f64; 4],
     /// Race-local seconds at which laps 1, 2 and 3 end (the third is the finish).
     lap_end: [f64; 3],
@@ -453,23 +712,42 @@ struct Course {
 
 fn course() -> &'static Course {
     static C: OnceLock<Course> = OnceLock::new();
-    C.get_or_init(Course::build)
+    C.get_or_init(|| {
+        if super::testmode::real_map_asked() {
+            let why = match real_graph() {
+                None => "the game data could not be read (no install?)",
+                Some(g) => match real_path_through(&g, &REAL_WAYPOINTS).and_then(Course::build) {
+                    Some(c) => return c,
+                    None => "the road network has no usable loop through the places the test mode drives",
+                },
+            };
+            eprintln!("test mode: --real-map: {why}; the car, the minimap and the map data use the built-in sample instead");
+            FELL_BACK.store(true, Ordering::Relaxed);
+        }
+        sample_course()
+    })
+}
+
+/// Choose the course now (and wait for it): `testmode::real_map` calls this before it answers,
+/// so the answer is final from the first read on.
+pub fn choose_course() {
+    let _ = course();
+}
+
+/// The sample course, on its own (the tests use it whatever `--real-map` says).
+fn sample_course() -> Course {
+    let p = sample_path();
+    // ponytail: the sample loop is a constant, so this only fails when someone edits the speed
+    // script or the loop; a test pins that it does not.
+    Course::build(Path::new(p.pts.clone(), p.y.clone(), p.kind.clone())).expect("the speed script closes on the sample loop")
 }
 
 impl Course {
-    fn build() -> Course {
-        let mut arc = Vec::with_capacity(ARC_N + 1);
-        let mut acc = 0.0;
-        let mut prev = curve(0.0);
-        arc.push(0.0);
-        for i in 1..=ARC_N {
-            let p = curve(std::f64::consts::TAU * i as f64 / ARC_N as f64);
-            acc += (p.0 - prev.0).hypot(p.1 - prev.1);
-            arc.push(acc);
-            prev = p;
-        }
-        let lap = acc;
-
+    /// The distance table for `path`. `None` when the loop cannot be closed with a free-roam speed
+    /// scale between 0.6 and 1.5 (the path is much shorter or longer than the script drives in
+    /// one or more whole laps).
+    fn build(path: Path) -> Option<Course> {
+        let len = path.len();
         // Trapezoid integral on the table's grid, so the pieces add up exactly to the table.
         let integral = |f: &dyn Fn(f64) -> f64, t0: f64, t1: f64| -> f64 {
             let n = ((t1 - t0) * STEPS).round() as usize;
@@ -477,15 +755,16 @@ impl Course {
         };
         let raw = |p: Part| move |lt: f64| keys(part_keys(p), lt);
         let pause_raw = |lt: f64| if (3.0..10.0).contains(&lt) { 0.0 } else { keys(PAUSE_KEYS, lt) };
-        // Race: the three timed laps are exactly 3 laps of track.
-        let race_scale = 3.0 * lap / integral(&raw(Part::Race), RACE_GO, 42.0);
-        // Free roam closes the loop: the whole loop is a whole number of laps.
-        let d_other = race_scale * integral(&raw(Part::Race), 0.0, LEN[1])
-            + integral(&raw(Part::Drift), 0.0, LEN[2])
-            + integral(&pause_raw, 0.0, LEN[3]);
+        // Free roam closes the loop: the whole loop is a whole number of laps of the path.
+        let d_other = integral(&raw(Part::Race), 0.0, LEN[1]) + integral(&raw(Part::Drift), 0.0, LEN[2]) + integral(&pause_raw, 0.0, LEN[3]);
         let d_free = integral(&raw(Part::Freeroam), 0.0, LEN[0]);
-        let laps = ((d_other + d_free) / lap).round().max(1.0);
-        let scale = [(laps * lap - d_other) / d_free, race_scale, 1.0, 1.0];
+        let laps = ((d_other + d_free) / len).round().max(1.0);
+        let free_scale = (laps * len - d_other) / d_free;
+        if !(0.6..1.5).contains(&free_scale) {
+            return None;
+        }
+        let scale = [free_scale, 1.0, 1.0, 1.0];
+        let lap = integral(&raw(Part::Race), RACE_GO, 42.0) / 3.0;
 
         let n = (LOOP_SECS * STEPS) as usize;
         let speed = |loop_t: f64| -> f64 {
@@ -504,12 +783,12 @@ impl Course {
             cum.push(cum[i] + 0.5 * (a + b) / STEPS);
         }
 
-        let mut c = Course { arc, lap, cum, scale, lap_end: [0.0; 3] };
+        let mut c = Course { path, lap, cum, scale, lap_end: [0.0; 3] };
         let s0 = c.s_at(START[1] + RACE_GO);
         for k in 0..3 {
             c.lap_end[k] = c.time_at(s0 + (k + 1) as f64 * lap) - START[1];
         }
-        c
+        Some(c)
     }
 
     /// Distance driven at loop time `t` (clamped to the loop).
@@ -527,21 +806,12 @@ impl Course {
         (i as f64 - 1.0 + f) / STEPS
     }
 
-    /// Curve parameter at distance `s` along the track (any `s ≥ 0`, laps wrap).
-    fn u_at(&self, s: f64) -> f64 {
-        let d = s.rem_euclid(self.lap);
-        let i = self.arc.partition_point(|&a| a < d).clamp(1, ARC_N);
-        let (a, b) = (self.arc[i - 1], self.arc[i]);
-        let f = if b > a { (d - a) / (b - a) } else { 0.0 };
-        std::f64::consts::TAU * (i as f64 - 1.0 + f) / ARC_N as f64
-    }
-
     fn pos(&self, s: f64) -> (f64, f64) {
-        curve(self.u_at(s))
+        self.path.pos(s)
     }
 
     fn heading(&self, s: f64) -> f64 {
-        heading_u(self.u_at(s))
+        self.path.heading(s)
     }
 }
 
@@ -551,6 +821,9 @@ const IDLE_RPM: f64 = 900.0;
 const MAX_RPM: f64 = 8200.0;
 /// Speed (m/s) at max rpm in gears 1..=6.
 const GEAR_TOP: [f64; 6] = [20.0, 32.0, 45.0, 58.0, 72.0, 90.0];
+/// Cap of the lateral acceleration in a packet, m/s^2 (about 2.5 g): a real road's tight corner at
+/// the scripted speed would give several times that, which no car (and no theme's g-meter) shows.
+const LAT_MAX: f64 = 25.0;
 
 /// The fake driver upshifts at this fraction of a gear's top speed, i.e. at this fraction of
 /// `MAX_RPM`. It must lie above the shift cue the HUD derives for this car (93 % of
@@ -675,7 +948,7 @@ impl Car {
         let yaw_at = |lt: f64| wrap_pi(c.heading(s_of(lt)) + drift_slip(part, lt).0);
         let yaw = yaw_at(lt);
         let yaw_rate = wrap_pi(yaw_at(lt + h) - yaw_at(lt - h)) / (2.0 * h);
-        Car { s, v, a, lat: v * v * kappa, yaw, yaw_rate, slip, slip_mag, kappa }
+        Car { s, v, a, lat: (v * v * kappa).clamp(-LAT_MAX, LAT_MAX), yaw, yaw_rate, slip, slip_mag, kappa }
     }
 }
 
@@ -688,7 +961,7 @@ fn driving_packet(part: Part, lt: f64, odo: f64) -> ForzaPacket {
     let c = course();
     let car = Car::at(part, lt);
     let (x, z) = c.pos(car.s);
-    let y = 20.0 + 1.2 * (car.s / 60.0).sin() + 0.8 * (car.s / 23.0).sin();
+    let y = c.path.height(car.s);
     let v = car.v;
     let gear = gear_for(v);
     let in_launch = part == Part::Race && (RACE_GO - 1.5..RACE_GO).contains(&lt);
@@ -857,18 +1130,26 @@ fn notif_script(part: Part) -> &'static [(f64, Event)] {
 
 // ---- navigation ----------------------------------------------------------------------------
 
-/// The polyline of route `kind` (0 local, 1 shared): 24 points, a gently winding line
-/// starting on the track.
-fn route_pts(kind: u8) -> Vec<[f32; 2]> {
-    let (dx, dz) = if kind == 0 { (1.0, 0.35) } else { (-0.8, 0.9) };
-    let n = (-dz, dx);
-    (0..24)
+/// Free-roam seconds the two fake routes are driven in (the local one, the shared one).
+const ROUTE_T: [(f64, f64); 2] = [(1.0, 13.0), (16.0, 28.0)];
+
+/// The polyline of route `kind` (0 local, 1 shared) and its heights: **the stretch of the course
+/// the car drives in that time**, about every 25 m. *Why:* the route the minimap draws must be
+/// the road the car is on, or it points off into the fields; and with the car's own distance
+/// driving the progress (`route_view`) the remaining distance and the arrival agree with where
+/// the car really is.
+fn route_pts(kind: u8) -> (Vec<[f32; 2]>, Vec<f32>) {
+    let c = course();
+    let (t0, t1) = ROUTE_T[usize::from(kind.min(1))];
+    let (s0, s1) = (c.s_at(t0), c.s_at(t1));
+    let n = (((s1 - s0) / 25.0).ceil() as usize).max(23);
+    (0..=n)
         .map(|i| {
-            let f = i as f64 / 23.0;
-            let wob = 35.0 * (f * 7.0).sin();
-            [q(TRACK_CX + 1000.0 * dx * f + wob * n.0), q(TRACK_CZ + 1000.0 * dz * f + wob * n.1)]
+            let s = s0 + (s1 - s0) * i as f64 / n as f64;
+            let p = c.pos(s);
+            ([q(p.0), q(p.1)], q(c.path.height(s)))
         })
-        .collect()
+        .unzip()
 }
 
 fn route_len(pts: &[[f32; 2]]) -> f32 {
@@ -876,28 +1157,27 @@ fn route_len(pts: &[[f32; 2]]) -> f32 {
 }
 
 fn dest(kind: u8) -> Dest {
-    let p = *route_pts(kind).last().unwrap_or(&[0.0, 0.0]);
+    let p = *route_pts(kind).0.last().unwrap_or(&[0.0, 0.0]);
     let source = if kind == 0 { DestSource::Local } else { DestSource::Shared { setter: "Player 2".into(), hue: 140.0 } };
     Dest { x: p[0], z: p[1], source, prefs: Default::default() }
 }
 
-/// A followed route, `frac` (0..1) of it driven.
-fn route_view(kind: u8, frac: f64, base: NavView) -> NavView {
-    let pts = route_pts(kind);
+/// A followed route at free-roam time `lt`: the part of it driven is the part of the course the
+/// car has covered by then.
+fn route_view(kind: u8, lt: f64, base: NavView) -> NavView {
+    let (pts, y) = route_pts(kind);
+    let c = course();
+    let (t0, t1) = ROUTE_T[usize::from(kind.min(1))];
+    let (s0, s1) = (c.s_at(t0), c.s_at(t1));
     let total = route_len(&pts);
-    let frac = frac.clamp(0.0, 1.0) as f32;
+    let frac = if s1 > s0 { ((c.s_at(lt) - s0) / (s1 - s0)).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let segs = (pts.len() - 1) as f32;
     let seg = (frac * segs).floor().min(segs - 1.0);
     let remaining = total * (1.0 - frac);
     NavView {
         status: NavStatus::Ok,
         dest: Some(dest(kind)),
-        line: Some(Arc::new(NavLine {
-            rev: 1 + u64::from(kind),
-            y: vec![20.0; pts.len()],
-            seg_kind: vec![0; pts.len() - 1],
-            pts,
-        })),
+        line: Some(Arc::new(NavLine { rev: 1 + u64::from(kind), y, seg_kind: vec![0; pts.len() - 1], pts })),
         progress: NavProgress { seg: seg as u32, t: frac * segs - seg, along_m: total - remaining },
         remaining_m: remaining,
         total_m: total,
@@ -917,9 +1197,11 @@ fn rel(dx: f64, dz: f64) -> [f32; 2] {
     [q(TRACK_CX + dx), q(TRACK_CZ + dz)]
 }
 
-/// A gently rolling height for the sample roads, metres.
+/// A gently rolling height for the sample roads, metres, 105..111. *Why not the 20 m it was:* the
+/// 3D minimap shows open sea (which the sample lies in) as flat ground at y 100, so roads at 20 m
+/// would be 80 m under it and not seen at all.
 fn sample_y(p: [f32; 2]) -> f32 {
-    20.0 + 4.0 * ((f64::from(p[0]) * 0.011).sin() * (f64::from(p[1]) * 0.007).cos()) as f32
+    108.0 + 3.0 * ((f64::from(p[0]) * 0.011).sin() * (f64::from(p[1]) * 0.007).cos()) as f32
 }
 
 fn chain(pts: Vec<[f32; 2]>) -> Chain {
@@ -927,23 +1209,19 @@ fn chain(pts: Vec<[f32; 2]>) -> Chain {
     Chain::new(pts, y)
 }
 
-/// The sample map of the test mode when no real map is asked for: a few roads of every type around
-/// the fake track, a handful of POIs and one race line (the fake track itself), in world
-/// coordinates next to the fake car (x -8540, z 6738), built with the types of the real data so the
-/// page gets exactly the shape the real data has (`source` says `"sample"`). The fake routes
-/// (`nav_at`) run along two of its roads. Pure and deterministic: the same on every machine.
+/// The sample map of the test mode when no real map is asked for: **the loop the fake car drives**
+/// (highway, tunnel, dirt and plain road, in runs of one type, exactly under the car), two cross
+/// roads and a diagonal that meet it in junctions, the highway going on past both ends of its
+/// stretch, a service road, dirt, a trail and a cross-country line leaving it, one jump line, nine
+/// POIs beside it and one race line (the loop itself), in world coordinates (the car starts at
+/// x -8540 + 820, z 6738), built with the types of the real data so the page gets exactly the
+/// shape the real data has (`source` says `"sample"`). The fake routes (`nav_at`) are stretches of
+/// the loop. Pure and deterministic: the same on every machine. *Why this much:* the app-drawn
+/// minimap shows only this map in a sample run, so it must never be empty around the car, with
+/// junctions and more than one road type to show the type colours and casings.
 pub fn sample_map() -> Arc<MapLayers> {
     static M: OnceLock<Arc<MapLayers>> = OnceLock::new();
     M.get_or_init(build_sample_map).clone()
-}
-
-fn track_pts(n: usize) -> Vec<[f32; 2]> {
-    (0..=n)
-        .map(|i| {
-            let (x, z) = curve(std::f64::consts::TAU * (i % n) as f64 / n as f64);
-            [q(x), q(z)]
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -951,65 +1229,93 @@ pub fn build_sample_map_for_test() -> Arc<MapLayers> {
     build_sample_map()
 }
 
+/// A point `d` metres from `p` along the direction `p - from` (an extension of a road).
+fn beyond(p: [f32; 2], from: [f32; 2], d: f32) -> [f32; 2] {
+    let (dx, dz) = (p[0] - from[0], p[1] - from[1]);
+    let l = dx.hypot(dz).max(1e-3);
+    [p[0] + dx / l * d, p[1] + dz / l * d]
+}
+
+/// The two ends of a gate across the sample loop at `deg` degrees round (a speed trap or drift
+/// zone stands across the road): 10 m either side of the road.
+fn gate_at(deg: f64) -> [[f32; 2]; 2] {
+    let (a, b) = (loop_pt(deg - 0.2), loop_pt(deg + 0.2));
+    let (p, l) = (loop_pt(deg), (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-3));
+    let n = [-(b[1] - a[1]) / l * 10.0, (b[0] - a[0]) / l * 10.0];
+    [[p[0] - n[0], p[1] - n[1]], [p[0] + n[0], p[1] + n[1]]]
+}
+
 fn build_sample_map() -> Arc<MapLayers> {
     use crate::gamedata::roadtypes::RoadType as T;
     let slot = |t: T| t.index() as usize;
+    let path = sample_path();
     let mut roads = RoadLayer::default();
-    let ring = track_pts(96);
-    roads.by_type[slot(T::Road)].push(chain(ring.clone()));
-    // A highway straight through, with a tunnel under the middle of it.
-    let hw = |from: f64, to: f64| -> Vec<[f32; 2]> {
-        (0..=24).map(|i| {
-            let x = from + (to - from) * f64::from(i) / 24.0;
-            rel(x, -190.0 + 30.0 * (x / 260.0).sin())
-        }).collect()
-    };
-    roads.by_type[slot(T::Highway)].push(chain(hw(-1100.0, -200.0)));
-    roads.by_type[slot(T::Tunnel)].push(chain(hw(-200.0, 200.0)));
-    roads.by_type[slot(T::Highway)].push(chain(hw(200.0, 1100.0)));
-    // A road across the track from north to south, and the two roads the fake routes follow.
+    // The loop the fake car drives, with its road types: exactly under the car.
+    for (kind, pts) in path.typed_runs(12.0) {
+        roads.by_type[kind as usize].push(chain(pts));
+    }
+    // A road across the loop from north to south (two junctions with it).
     roads.by_type[slot(T::Road)].push(chain((0..=24).map(|i| {
-        let z = -620.0 + 1240.0 * f64::from(i) / 24.0;
-        rel(60.0 + 25.0 * (z / 190.0).sin(), z)
+        let z = -520.0 + 1040.0 * f64::from(i) / 24.0;
+        rel(440.0 + 30.0 * (z / 170.0).sin(), z)
     }).collect()));
-    roads.by_type[slot(T::Road)].push(chain(route_pts(0)));
-    roads.by_type[slot(T::Road)].push(chain(route_pts(1)));
-    // Dirt, a trail, a cross-country line and a service road.
-    roads.by_type[slot(T::Offroad)].push(chain((0..=20).map(|i| {
-        let a = (130.0 + 200.0 * f64::from(i) / 20.0).to_radians();
-        rel(-160.0 + 260.0 * a.cos(), 210.0 + 260.0 * a.sin())
+    // A road through the middle from the north-west of the loop to the south-east of it (a
+    // junction with the road above, and two where it meets the loop).
+    let (from, to) = (loop_pt(105.0), loop_pt(335.0));
+    roads.by_type[slot(T::Road)].push(chain((0..=24).map(|i| {
+        let f = f64::from(i) / 24.0;
+        let wob = 25.0 * (f * std::f64::consts::TAU).sin();
+        [q(f64::from(from[0]) + f64::from(to[0] - from[0]) * f + wob), q(f64::from(from[1]) + f64::from(to[1] - from[1]) * f - wob)]
     }).collect()));
-    roads.by_type[slot(T::Trail)].push(chain(vec![rel(150.0, -60.0), rel(210.0, -20.0), rel(250.0, 40.0), rel(330.0, 60.0), rel(380.0, 130.0)]));
-    roads.by_type[slot(T::Crosscountry)].push(chain(vec![rel(-120.0, 120.0), rel(-300.0, 330.0), rel(-420.0, 380.0)]));
-    roads.by_type[slot(T::Other)].push(chain(vec![rel(-100.0, -90.0), rel(-170.0, -150.0), rel(-250.0, -190.0)]));
-    // One jump line, take-off to landing.
-    roads.jumps.push([rel(-420.0, -60.0)[0], rel(-420.0, -60.0)[1], 24.0, rel(-350.0, -60.0)[0], rel(-350.0, -60.0)[1], 19.0]);
+    // The highway goes on beyond both ends of its stretch of the loop.
+    for (at, before) in [(195.0, 190.0), (300.0, 296.0)] {
+        let (p, b) = (loop_pt(at), loop_pt(before));
+        roads.by_type[slot(T::Highway)].push(chain((0..=12).map(|i| beyond(p, b, 50.0 * i as f32)).collect()));
+    }
+    // A service road, dirt, a trail and a cross-country line leaving the loop.
+    let p = loop_pt(180.0);
+    roads.by_type[slot(T::Other)].push(chain(vec![p, [p[0] - 120.0, p[1] - 30.0], [p[0] - 260.0, p[1] - 20.0], [p[0] - 400.0, p[1] + 50.0]]));
+    let p = loop_pt(140.0);
+    roads.by_type[slot(T::Offroad)].push(chain(vec![p, [p[0] - 50.0, p[1] + 60.0], [p[0] - 110.0, p[1] + 90.0], [p[0] - 200.0, p[1] + 100.0], [p[0] - 300.0, p[1] + 170.0]]));
+    let p = loop_pt(25.0);
+    roads.by_type[slot(T::Trail)].push(chain(vec![p, [p[0] + 60.0, p[1] + 40.0], [p[0] + 110.0, p[1] + 100.0], [p[0] + 190.0, p[1] + 120.0], [p[0] + 260.0, p[1] + 190.0]]));
+    let p = loop_pt(75.0);
+    roads.by_type[slot(T::Crosscountry)].push(chain(vec![p, [p[0], p[1] + 60.0], [p[0] + 40.0, p[1] + 130.0], [p[0] - 20.0, p[1] + 210.0], [p[0] - 90.0, p[1] + 260.0]]));
+    // One jump line, take-off to landing, inside the loop.
+    let (a, b) = (rel(-300.0, 40.0), rel(-230.0, 40.0));
+    roads.jumps.push([a[0], a[1], 112.0, b[0], b[1], 106.0]);
 
     let poi = |kind, name: &str, n: u32, p: [f32; 2], gate: Option<[[f32; 2]; 2]>| Poi { kind, x: p[0], z: p[1], y: sample_y(p), name: name.into(), n, gate };
+    let near = |deg: f64, dx: f32, dz: f32| {
+        let p = loop_pt(deg);
+        [p[0] + dx, p[1] + dz]
+    };
     let pois = PoiLayer::from_items([
         poi(PoiKind::CarMeet, "carmeet_sample", 0, rel(-250.0, 40.0), None),
-        poi(PoiKind::FastTravel, "fasttravel_sample", 0, rel(40.0, -170.0), None),
+        poi(PoiKind::FastTravel, "fasttravel_sample", 0, near(230.0, 0.0, 60.0), None),
         poi(PoiKind::BarnFind, "barnfind_sample", 0, rel(310.0, 150.0), None),
-        poi(PoiKind::House, "house_sample", 0, rel(-90.0, 250.0), None),
-        poi(PoiKind::RacePin, "race_pin_sample", SAMPLE_RACE_ID, rel(0.0, 0.0), None),
-        poi(PoiKind::SpeedTrap, "speedcamera_sample", 1, rel(520.0, -190.0), Some([rel(510.0, -184.0), rel(530.0, -196.0)])),
-        poi(PoiKind::DriftZone, "driftzone_sample", 1, rel(-380.0, 300.0), Some([rel(-390.0, 295.0), rel(-370.0, 305.0)])),
-        poi(PoiKind::XpBoard, "xpboard_sample", 1, rel(190.0, 300.0), None),
-        poi(PoiKind::Landmark, "landmark_sample", 0, rel(120.0, 480.0), None),
+        poi(PoiKind::House, "house_sample", 0, near(100.0, 20.0, -50.0), None),
+        poi(PoiKind::RacePin, "race_pin_sample", SAMPLE_RACE_ID, loop_pt(0.0), None),
+        poi(PoiKind::SpeedTrap, "speedcamera_sample", 1, loop_pt(215.0), Some(gate_at(215.0))),
+        poi(PoiKind::DriftZone, "driftzone_sample", 1, loop_pt(145.0), Some(gate_at(145.0))),
+        poi(PoiKind::XpBoard, "xpboard_sample", 1, near(60.0, 30.0, 40.0), None),
+        poi(PoiKind::Landmark, "landmark_sample", 0, near(90.0, 0.0, 200.0), None),
     ]);
 
-    // The race: one lap of the track, counter-clockwise like the fake car, 12 m wide.
-    let n = ring.len() - 1;
+    // The race: the loop, counter-clockwise like the fake car, 12 m wide, starting at the pin
+    // where free roam starts too.
+    let len = path.len();
+    let n = (len / 12.0).ceil() as usize;
+    let at_s = |i: usize| len * i as f64 / n as f64;
+    let ring: Vec<[f32; 2]> = (0..=n).map(|i| { let p = path.pos(at_s(i)); [q(p.0), q(p.1)] }).collect();
     let half = (0..=n)
         .map(|i| {
-            let u = std::f64::consts::TAU * (i % n) as f64 / n as f64;
-            let h = heading_u(u);
+            let h = path.heading(at_s(i));
             // The left of the heading (yaw 0 = +z, growing toward +x): (-cos, sin).
             [q(-6.0 * h.cos()), q(6.0 * h.sin())]
         })
         .collect();
     let y: Vec<f32> = ring.iter().map(|&p| sample_y(p)).collect();
-    let length_m = ring.windows(2).map(|w| f64::from((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))).sum();
     let at = |p: [f32; 2]| [p[0], sample_y(p), p[1]];
     let line = RaceLine {
         route: SAMPLE_RACE_ID,
@@ -1020,7 +1326,7 @@ fn build_sample_map() -> Arc<MapLayers> {
         pts: ring,
         y,
         half,
-        length_m,
+        length_m: len,
         closed: true,
         n_sections: 1,
     };
@@ -1033,6 +1339,14 @@ fn build_sample_map() -> Arc<MapLayers> {
         race_class: Arc::new([(SAMPLE_RACE_ID, RaceClass::AsphaltCircuit)].into_iter().collect()),
         ..MapLayers::default()
     })
+}
+
+/// What the app-drawn minimap gets as its map layers in test mode **without `--real-map`**
+/// (`overlay::render`): the sample map as a finished load, so the minimap, the data on request
+/// and the fake car all use the same made-up roads. It has no satellite image and no game icons
+/// (the minimap then draws a plain background and coloured markers).
+pub fn sample_layers() -> crate::maprender::store::Layers {
+    crate::maprender::store::Layers { status: crate::maprender::LayerStatus::Ready, data: Some(sample_map()) }
 }
 
 /// The app's guess which race the car is in at script time `t`, as the real selector makes it:
@@ -1076,23 +1390,25 @@ pub fn car_ordinal() -> i32 {
 
 struct Mate {
     hue: f32,
-    /// Laps per 120 s (so the motion repeats exactly), start offset along the track (m), and
+    /// Wanted speed (m/s; the real one is the nearest that makes a whole number of laps of the
+    /// course per 120 s, so the motion repeats exactly), start offset along the course (m), and
     /// lane offset (m, right positive).
-    laps: f64,
+    speed: f64,
     ahead: f64,
     lane: f64,
 }
 
 const MATES: [Mate; 3] = [
-    Mate { hue: 25.0, laps: 4.0, ahead: 40.0, lane: 5.0 },
-    Mate { hue: 200.0, laps: 5.0, ahead: -70.0, lane: -6.0 },
-    Mate { hue: 300.0, laps: 6.0, ahead: 150.0, lane: 2.0 },
+    Mate { hue: 25.0, speed: 21.7, ahead: 40.0, lane: 5.0 },
+    Mate { hue: 200.0, speed: 27.0, ahead: -70.0, lane: -6.0 },
+    Mate { hue: 300.0, speed: 32.0, ahead: 150.0, lane: 2.0 },
 ];
 
 fn mate_packet(i: usize, t: f64) -> ForzaPacket {
     let c = course();
     let m = &MATES[i];
-    let v = m.laps * c.lap / LOOP_SECS;
+    let len = c.path.len();
+    let v = (m.speed * LOOP_SECS / len).round().max(1.0) * len / LOOP_SECS;
     let s = m.ahead + v * (t % LOOP_SECS);
     let heading = c.heading(s);
     let (x, z) = c.pos(s);
@@ -1115,7 +1431,7 @@ fn mate_packet(i: usize, t: f64) -> ForzaPacket {
         drivetrain_type: i as i32 % 3,
         num_cylinders: 6,
         position_x: q(x + rx * lane),
-        position_y: 20.0,
+        position_y: q(c.path.height(s)),
         position_z: q(z + rz * lane),
         speed: q(v),
         gear: gear as u8,
@@ -1177,9 +1493,9 @@ mod tests {
         let c = course();
         assert!(c.lap > 500.0 && c.lap < 800.0, "lap {}", c.lap);
         assert!((0.6..1.5).contains(&c.scale[0]), "free-roam scale {}", c.scale[0]);
-        assert!((0.8..1.25).contains(&c.scale[1]), "race scale {}", c.scale[1]);
-        let end = c.s_at(LOOP_SECS);
-        assert!(((end / c.lap).round() * c.lap - end).abs() < 1e-6, "loop is {} laps", end / c.lap);
+        assert_eq!(c.scale[1], 1.0, "the race runs at its scripted speeds");
+        let (end, len) = (c.s_at(LOOP_SECS), c.path.len());
+        assert!(((end / len).round() * len - end).abs() < 1e-6, "loop is {} laps of the path", end / len);
         // Three timed laps, lap 1 (standing start) the slowest, increasing finish times.
         let le = c.lap_end;
         assert!(le[0] > RACE_GO && le[0] < le[1] && le[1] < le[2], "{le:?}");
@@ -1446,7 +1762,7 @@ mod tests {
         // Navigation: counting down in free roam, hidden in the race.
         let (v1, v2) = (nav_at(Scenario::Freeroam, 4.0), nav_at(Scenario::Freeroam, 8.0));
         assert_eq!((v1.status, v2.status), (NavStatus::Ok, NavStatus::Ok));
-        assert!(v1.remaining_m > v2.remaining_m && v2.remaining_m > 0.0 && v1.total_m > 500.0 && v2.eta_s > 0.0);
+        assert!(v1.remaining_m > v2.remaining_m && v2.remaining_m > 0.0 && v1.total_m > 300.0 && v2.eta_s > 0.0);
         assert!(v1.line.is_some() && matches!(v1.dest.as_ref().map(|d| &d.source), Some(DestSource::Local)));
         assert_eq!(nav_at(Scenario::Freeroam, 14.0).status, NavStatus::Arrived);
         let shared = nav_at(Scenario::Freeroam, 20.0);
@@ -1560,5 +1876,253 @@ mod tests {
         // Same time, same frame (the screenshot guarantee), time folded into the round.
         assert_eq!(j(Scenario::All, 77.3), j(Scenario::All, 77.3));
         assert_eq!(j(Scenario::Pause, 5.0)["packet"]["positionX"], j(Scenario::Pause, 17.0)["packet"]["positionX"]);
+    }
+
+    // ---- the car on the road (task 308) ----------------------------------------------------
+
+    /// Distance from (x, z) to the nearest road of `m`, metres.
+    fn dist_to_roads(m: &MapLayers, x: f64, z: f64) -> f64 {
+        let mut best = f64::MAX;
+        for ch in m.roads.by_type.iter().flatten() {
+            for w in ch.pts.windows(2) {
+                let (a, b) = ((f64::from(w[0][0]), f64::from(w[0][1])), (f64::from(w[1][0]), f64::from(w[1][1])));
+                let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+                let l2 = dx * dx + dz * dz;
+                let t = if l2 > 0.0 { (((x - a.0) * dx + (z - a.1) * dz) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                best = best.min((x - (a.0 + dx * t)).hypot(z - (a.1 + dz * t)));
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_sample_loop_is_one_clean_closed_road_with_several_types() {
+        use crate::gamedata::roadtypes::RoadType as T;
+        let p = sample_path();
+        assert_eq!(p.pts.first(), p.pts.last(), "closed");
+        assert!((3500.0..4100.0).contains(&p.len()), "length {}", p.len());
+        // Fine enough for the heading, and never crossing itself (the loop is one road you can
+        // drive once round without meeting yourself).
+        assert!(p.pts.windows(2).all(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) < 2.0));
+        let n = p.pts.len() - 1;
+        for i in (0..n).step_by(8) {
+            for j in (i..n).step_by(8) {
+                let arc = (p.cum[j] - p.cum[i]).min(p.len() - (p.cum[j] - p.cum[i]));
+                if arc > 150.0 {
+                    let d = (p.pts[i][0] - p.pts[j][0]).hypot(p.pts[i][1] - p.pts[j][1]);
+                    assert!(d > 15.0, "the loop passes itself at {i} / {j}: {d} m");
+                }
+            }
+        }
+        let kinds: std::collections::BTreeSet<u8> = p.kind.iter().copied().collect();
+        for t in [T::Road, T::Highway, T::Tunnel, T::Offroad] {
+            assert!(kinds.contains(&(t.index() as u8)), "no {t:?} on the loop");
+        }
+        // The map draws exactly this, in runs of one type.
+        let m = sample_map();
+        for t in [T::Road, T::Highway, T::Tunnel, T::Offroad, T::Trail, T::Crosscountry, T::Other] {
+            assert!(!m.roads.by_type[t.index() as usize].is_empty(), "the sample map has no {t:?}");
+        }
+        // Junctions: the two cross roads (the only 25-point chains) cross the loop.
+        let crossings = |chain: &[[f32; 2]]| {
+            let mut c = 0;
+            for w in chain.windows(2) {
+                for i in 0..n {
+                    let (a, b, p0, p1) = (w[0], w[1], p.pts[i], p.pts[i + 1]);
+                    let side = |o: [f64; 2], d: [f64; 2], x: [f64; 2]| (d[0] - o[0]) * (x[1] - o[1]) - (d[1] - o[1]) * (x[0] - o[0]);
+                    let (a, b) = ([f64::from(a[0]), f64::from(a[1])], [f64::from(b[0]), f64::from(b[1])]);
+                    if side(a, b, p0) * side(a, b, p1) < 0.0 && side(p0, p1, a) * side(p0, p1, b) < 0.0 {
+                        c += 1;
+                    }
+                }
+            }
+            c
+        };
+        let cross: Vec<&Chain> = m.roads.by_type[T::Road.index() as usize].iter().filter(|c| c.pts.len() == 25).collect();
+        assert_eq!(cross.len(), 2, "the two cross roads");
+        assert!(cross.iter().all(|c| crossings(&c.pts) >= 2), "a cross road must meet the loop at least twice");
+    }
+
+    #[test]
+    fn the_default_run_drives_the_sample_course() {
+        assert!(!crate::htmltheme::testmode::real_map() && !real_map_fell_back());
+        let sc = sample_course();
+        assert!((1.05..1.4).contains(&sc.scale[0]), "free-roam scale {}", sc.scale[0]);
+        assert!(sample_layers().data.is_some_and(|d| d.rev == sample_map().rev));
+        assert_eq!(sample_layers().status, crate::maprender::LayerStatus::Ready);
+    }
+
+    #[test]
+    fn the_car_stays_on_the_sample_roads_and_moves_along_them() {
+        let m = sample_map();
+        let (mut checked, mut worst) = (0, 0.0f64);
+        let mut t = 0.131;
+        while t < 2.0 * LOOP_SECS {
+            let p = packet_at(Scenario::All, t);
+            let (a, b) = (packet_at(Scenario::All, t - 0.05), packet_at(Scenario::All, t + 0.05));
+            if [&p, &a, &b].iter().all(|x| x.is_race_on == 1 && !x.is_paused()) {
+                // On a road of the sample map: the map draws the loop in 12 m chords (0.2 m off
+                // the true curve in the tightest bend) and the packet has f32 positions.
+                let d = dist_to_roads(&m, f64::from(p.position_x), f64::from(p.position_z));
+                worst = worst.max(d);
+                assert!(d < 0.5, "t={t:.2}: {d} m from the nearest road");
+                checked += 1;
+                // Heading is the tangent of the road and speed the distance covered per time,
+                // outside the drift part (there the nose points off the direction of travel).
+                let lt = t % LOOP_SECS;
+                let (dx, dz) = (f64::from(b.position_x - a.position_x), f64::from(b.position_z - a.position_z));
+                let v = dx.hypot(dz) / 0.1;
+                assert!((v - f64::from(p.speed)).abs() < 0.03 * f64::from(p.speed) + 0.2, "t={t:.2}: speed {} but it moved {v} m/s", p.speed);
+                if p.speed > 3.0 && !(START[2]..START[3]).contains(&lt) {
+                    let tangent = dx.atan2(dz);
+                    assert!(wrap_pi(f64::from(p.yaw) - tangent).abs() < 0.06, "t={t:.2}: yaw {} vs the road's {tangent}", p.yaw);
+                    // The velocity vector points along the nose (no slip outside the drift).
+                    assert!(f64::from(p.velocity_x).abs() < 0.02 * f64::from(p.speed) + 0.05, "t={t:.2}: vx {}", p.velocity_x);
+                }
+            }
+            t += 0.131;
+        }
+        assert!(checked > 1500 && worst < 0.5, "{checked} checked, worst {worst}");
+        // The car goes through every road type of the loop.
+        let c = course();
+        let seen: std::collections::BTreeSet<u8> = (0..LOOP_SECS as u32 * 10).map(|i| c.path.kind[c.path.at(c.s_at(f64::from(i) / 10.0)).0]).collect();
+        assert!(seen.len() >= 4, "road types driven: {seen:?}");
+    }
+
+    #[test]
+    fn the_car_is_the_same_height_as_the_road_and_the_route_runs_ahead_of_it() {
+        let c = course();
+        for s in [0.0, 300.0, 1234.5, 2500.0, 3700.0] {
+            let p = c.pos(s);
+            assert!((c.path.height(s) - f64::from(sample_y([q(p.0), q(p.1)]))).abs() < 0.2);
+        }
+        // The fake route is the stretch of the course the car drives next: it starts at the car and
+        // ends where the car arrives (and the shared one likewise).
+        for (lt, kind) in [(1.0, 0u8), (16.0, 1)] {
+            let (pts, y) = route_pts(kind);
+            assert_eq!(pts.len(), y.len());
+            let me = packet_at(Scenario::Freeroam, lt);
+            assert!(f64::from(pts[0][0] - me.position_x).hypot(f64::from(pts[0][1] - me.position_z)) < 0.5, "route {kind} starts off the car");
+        }
+        let end = packet_at(Scenario::Freeroam, 13.0);
+        let d = dest(0);
+        assert!(f64::from(d.x - end.position_x).hypot(f64::from(d.z - end.position_z)) < 0.5, "the local route ends where the car arrives");
+        // Driven distance and the nav's progress agree: halfway through the time is not halfway
+        // along the road (the car accelerates), the remaining metres follow the car.
+        let (v1, v2) = (nav_at(Scenario::Freeroam, 5.0), nav_at(Scenario::Freeroam, 9.0));
+        let driven = |lt: f64| c.s_at(lt) - c.s_at(1.0);
+        assert!((f64::from(v1.total_m - v1.remaining_m) - driven(5.0)).abs() < 8.0, "{} vs {}", v1.total_m - v1.remaining_m, driven(5.0));
+        assert!((f64::from(v2.total_m - v2.remaining_m) - driven(9.0)).abs() < 8.0);
+    }
+
+    // ---- the real loop (on a made-up road network, so no install is needed) ----------------
+
+    /// A rectangle of roads, 1500 x 300 m (3.6 km round), a node every 20 m.
+    fn rectangle_graph() -> crate::nav::RouteGraph {
+        use crate::gamedata::nav::{Nav, NavVert};
+        use crate::gamedata::roadtypes::RoadTypes;
+        let mut id = 0;
+        let mut poly = |a: (f32, f32), b: (f32, f32)| -> Vec<NavVert> {
+            let n = ((b.0 - a.0).hypot(b.1 - a.1) / 20.0).round() as usize;
+            (0..=n)
+                .map(|i| {
+                    let f = i as f32 / n as f32;
+                    id += 1;
+                    NavVert { id, x: a.0 + (b.0 - a.0) * f, z: a.1 + (b.1 - a.1) * f, y: 100.0 + a.0 * 0.01 }
+                })
+                .collect()
+        };
+        let mut polys = vec![poly((0.0, 0.0), (1500.0, 0.0)), poly((1500.0, 0.0), (1500.0, 300.0)), poly((1500.0, 300.0), (0.0, 300.0)), poly((0.0, 300.0), (0.0, 0.0))];
+        // Join the corners: the end of one road is the start of the next.
+        for i in 0..4 {
+            let first = polys[(i + 1) % 4][0].id;
+            let last = polys[i].len() - 1;
+            polys[i][last].id = first;
+        }
+        let nav = Nav { sha1: String::new(), nodes: 0, cls: vec![0; 4], hi: vec![0; 4], polys, orphans: vec![] };
+        let rt = RoadTypes::raw();
+        crate::nav::RouteGraph::build(&nav, &rt, &crate::maprender::data::node_positions(&nav, &rt))
+    }
+
+    #[test]
+    fn a_loop_through_three_places_of_a_road_network_is_a_smooth_closed_path() {
+        let g = rectangle_graph();
+        let p = real_path_through(&g, &[(400.0, 0.0), (1500.0, 150.0), (300.0, 300.0)]).expect("a loop");
+        assert!((3400.0..3650.0).contains(&p.len()), "length {}", p.len());
+        assert_eq!(p.pts.first(), p.pts.last());
+        // Heights of the nodes (100..115 m), not 0 and not the sample's.
+        assert!(p.y.iter().all(|&y| (99.0..116.0).contains(&y)), "{:?}", p.y.iter().cloned().fold(f64::NAN, f64::min));
+        // Every point lies within a few metres of a road (the corners are cut by the rounding).
+        let on_road = |q: [f64; 2]| {
+            let (dx, dz) = ((q[0] - 0.0).min(1500.0 - q[0]).min(1e9), (q[1]).min(300.0 - q[1]));
+            let inside = q[0] > -1.0 && q[0] < 1501.0 && q[1] > -1.0 && q[1] < 301.0;
+            inside && (dx.min(dz) < 10.0)
+        };
+        let off = p.pts.iter().filter(|&&q| !on_road(q)).count();
+        assert_eq!(off, 0, "{off} points left the roads");
+        // The heading never jumps: a 90 degree corner is spread over some 40 m.
+        let n = (p.len() / 1.0) as usize;
+        let mut worst = 0.0f64;
+        for i in 0..n {
+            worst = worst.max(wrap_pi(p.heading(i as f64 + 1.0) - p.heading(i as f64)).abs());
+        }
+        assert!(worst < 0.08, "heading step {worst} rad per metre");
+        // The speed script closes on it: the course is made, and drives it consistently.
+        let c = Course::build(p).expect("the script fits a 3.6 km loop");
+        assert!((0.9..1.1).contains(&c.scale[0]), "free-roam scale {}", c.scale[0]);
+        let mut t = 0.0;
+        while t < LOOP_SECS - 0.2 {
+            let (s0, s1) = (c.s_at(t - 0.05), c.s_at(t + 0.05));
+            let (a, b) = (c.pos(s0), c.pos(s1));
+            let (chord, arc) = ((b.0 - a.0).hypot(b.1 - a.1), s1 - s0);
+            assert!((chord - arc).abs() <= 0.01 * arc + 1e-6, "t={t}: moved {chord} m for {arc} m of road");
+            t += 0.07;
+        }
+    }
+
+    #[test]
+    fn a_loop_that_doubles_back_or_has_no_road_is_refused_without_a_panic() {
+        let g = rectangle_graph();
+        // Out and back on the same road: the heading would flip at the far end.
+        assert!(real_path_through(&g, &[(400.0, 0.0), (1400.0, 0.0)]).is_none());
+        // A place with no road within 300 m, an empty list, one place.
+        assert!(real_path_through(&g, &[(400.0, 0.0), (5000.0, 5000.0), (300.0, 300.0)]).is_none());
+        assert!(real_path_through(&g, &[]).is_none() && real_path_through(&g, &[(400.0, 0.0)]).is_none());
+        // No roads at all (no game data).
+        assert!(real_path_through(&crate::nav::RouteGraph::default(), &[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)]).is_none());
+        // A loop too short for the script to close on is not a course.
+        let short = real_path_through(&g, &[(400.0, 0.0), (500.0, 0.0), (600.0, 0.0)]);
+        assert!(short.is_none_or(|p| Course::build(p).is_none()));
+    }
+
+    /// With the install: the real loop through `REAL_WAYPOINTS` exists, is long enough, mixes
+    /// road types, and the script closes on it. `cargo test --release real_install_loop --
+    /// --ignored --nocapture` (reads the game files; the road types are the project file's).
+    #[test]
+    #[ignore]
+    fn real_install_loop() {
+        use crate::gamedata::roadtypes::RoadTypes;
+        let Some(media) = crate::gamedata::install::find_media(None) else {
+            eprintln!("SKIP: FH6 install not found");
+            return;
+        };
+        let g = crate::maprender::data::GameData::load(&media).expect("game data");
+        let cur = RoadTypes::current_with(RoadTypes::project(), &RoadTypes::project_sha1(), std::path::Path::new("/nonexistent"), &g.nav);
+        let l = g.layers(&cur, 1);
+        let p = real_path_through(&l.route_graph, &REAL_WAYPOINTS).expect("the real loop");
+        let mut by_kind = std::collections::BTreeMap::new();
+        for (i, k) in p.kind[..p.kind.len() - 1].iter().enumerate() {
+            *by_kind.entry(*k).or_insert(0.0) += p.cum[i + 1] - p.cum[i];
+        }
+        let (ymin, ymax) = p.y.iter().fold((f64::MAX, f64::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+        eprintln!("real loop: {} m, {} points, metres by road type index {by_kind:?}, heights {ymin:.0}..{ymax:.0} m", p.len(), p.pts.len());
+        assert!(by_kind.len() >= 2, "one road type only: {by_kind:?}");
+        let mut worst = 0.0f64;
+        for i in 0..p.len() as usize {
+            worst = worst.max(wrap_pi(p.heading(i as f64 + 1.0) - p.heading(i as f64)).abs());
+        }
+        eprintln!("worst heading step {worst:.3} rad per metre");
+        let c = Course::build(p).expect("the script closes on the real loop");
+        eprintln!("free-roam scale {:.3}", c.scale[0]);
     }
 }

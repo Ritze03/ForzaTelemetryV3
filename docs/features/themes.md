@@ -972,15 +972,52 @@ the helper tree +15 to +35 MB for a plain page that holds all five real kinds (2
 
 ### Test mode and screenshots
 
-The sample is the default in both: `fake::sample_map()` (about a dozen roads of every type around
-the fake track, nine POIs, one race line that is the fake track, built with the real layer types),
+The sample is the default in both: `fake::sample_map()` (the closed loop the fake car drives, in
+runs of one road type, plus two cross roads, a diagonal, spurs of every other type, one jump line,
+nine POIs beside it and one race line that is the loop, built with the real layer types),
 `fake::power_curve()` (the fake car's curve, the same formulas as `driving_packet`), the fake
-route. Each says `"source": "sample"`. `--real-map` (`testmode::set_real_map`) gives
-`roads`/`pois`/`raceLines` from the game files (`statics::map_state`). *Why the sample by default:*
-the same picture on every machine (D19) and no game needed; the default example screenshot
-(`691ccb71…`) does not change because the example asks for nothing. The minimap placed by a theme
-in the test mode draws the real map when there is an install; that is the app's map and not data
-on request, so the two can differ; the docs say so. `--screenshot` sends the kinds before the data
+route (a stretch of the loop, see below). Each says `"source": "sample"`. `--real-map`
+(`testmode::set_real_map`) gives `roads`/`pois`/`raceLines` from the game files
+(`statics::map_state`). *Why the sample by default:* the same picture on every machine (D19) and
+no game needed. The default example screenshot's hash is no longer `691ccb71…` (the other D-numbers
+since then changed it, and this one changes the speed, gear and rpm the example prints at 50 s, see
+below): the sample asks for nothing from the example, which draws no map.
+
+**One source per run, and the car on its roads (D115).** The fake car's path, the app-drawn
+minimap and the data on request all read ONE predicate, `testmode::real_map()`: `--real-map` and
+the game data usable, or not. *Why:* the old track (650 m around x -8540, z 6738) lay west of the
+island (the real roads span x -8052..6717, the nearest road is more than 300 m away: `snap` is
+`None`), so the minimap, which in test mode read the **real** layers whatever the page got, drew
+the car in empty sea, and a theme drawing its own roads from `forza.roads` (the sample then) had
+the car on one ring road driven six times a loop: road rendering was never really exercised. Now
+the course (`fake::course`, a closed `Path` with an arc-length lookup; position, heading as the
+tangent over +-2 m, height and the speed in a packet all from it, the speed script integrated
+along it, so nothing jumps and heading is the road's) is the sample loop by default, and with
+`--real-map` a loop through the real roads: three fixed world coordinates (not node ids: the
+2026-11-30 update renumbered the nodes), joined by `RouteGraph::route` with the default filters,
+resampled to 2 m, corners rounded (a +-20 m moving average, twice) and refused if the heading
+turns round within 30 m (a loop that doubles back) or a jump is on it. No game data, no road near
+a place or no such loop: **all three fall back to the sample together** with one log line
+(`fake::real_map_fell_back`, which `real_map()` reads; the first `real_map()` call chooses the
+course and waits for the loader, so the answer is final from the first read on and the page never
+gets real data that the car then does not follow). In the sample run `overlay::render::map_layers`
+hands the minimap `fake::sample_layers()` (a finished load of the sample map) and the season's
+satellite image is not polled (the sample lies in the sea off the island: the image would show
+water under the roads); the minimap draws its plain background. The live overlay (not test mode)
+keeps `maprender::layers` and the image. The fake route and shared waypoint are stretches of the
+course the car drives in free roam (1-13 s and 16-28 s), and the nav progress is the car's driven
+distance, so the minimap's route is the road under the car.
+*Heights:* the sample's roads lie at 105 to 111 m (`fake::sample_y`), not at 20 m as first made:
+the 3D minimap draws the open sea the sample lies in as flat ground at y 100, so roads at 20 m
+were 80 m under it and not seen. The car's `positionY` follows the road. *Speed:* the script's
+speed values are now what the car drives; the old 650 m ring held them back by a lateral
+acceleration cap (25 m/s^2, still applied by `LAT_MAX`, but the 3.8 km loop's bends rarely reach it),
+so a few figures moved: freeroam top speed 276 to 279 km/h, 0 to 100 km/h 3.517 to 3.483 s, race at
+20 s 197 to 216 km/h. The phases and times of the scripts, and the lap times (15.55 / 11.52 /
+11.93 s), are the same.
+The "Start test mode" button (`ui/theme_page.rs`) starts `--test-overlay <theme> --scenario <name>`
+without `--real-map` and the card has no switch for it, so a test mode started from the Overlay
+tab shows the sample; the real map needs the command line. `--screenshot` sends the kinds before the data
 frame (`screenshot::frame_and_statics`), with the script's nav and the race guess for the time of
 the picture (`fake::race_guess_at`).
 
@@ -1557,8 +1594,9 @@ the placement goes away, so a theme that stops placing it leaves nothing behind.
 
 ### Test mode, screenshots, no game install
 
-* `--test-overlay`: the minimap is the real one with **fake data** (`htmltheme::fake`): the car at
-  about x -8540, z 6738, a fake navigation route and three fake co-op players, read-only (nothing
+* `--test-overlay`: the minimap is the real one with **fake data** (`htmltheme::fake`): the car on
+  the roads of the sample map (or of the real ones with `--real-map`, D115), a fake navigation route
+  and three fake co-op players, read-only (nothing
   is written to the user's config or the co-op state; the fake inputs are the same `nav_at` /
   `coop_at` that the data line carries, taken from `Feed::last` so the map and the page agree).
 * `--screenshot` renders **the page** and, since D111, the **app's own notifications** over it

@@ -525,8 +525,9 @@ remembers a placement for the next page: a page that stops asking has no map.
 ### In the test mode
 
 `forza-telemetry --test-overlay ./my-theme` draws the real minimap at your rectangle, with fake
-data: the car is at about x -8540, z 6738, there is a navigation route and there are three
-co-op players, so every layer has something to show. Edit `layer`, `zoom` or `view` and save: the
+data: the car drives along the roads of a built-in sample map (or, with `--real-map`, a route over
+the real ones), there is a navigation route and there are three co-op players, so every layer
+has something to show. Edit `layer`, `zoom` or `view` and save: the
 page reloads and the map follows. The user's own settings still apply to what you leave out. See
 [testing](testing.md).
 

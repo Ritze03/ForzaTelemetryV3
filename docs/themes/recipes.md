@@ -403,8 +403,8 @@ tyre temperature.
 
 - **Uses:** `units.*`, `extras.speed`, `extras.power`, `extras.powerKw`, `extras.boost`,
   `extras.tireTemp.fl`, `session.maxSpeed`, `packet.distanceTraveled`.
-- **Try:** `--scenario freeroam --at 14` shows `276 km/h`, a top speed of `276 km/h`, `3.0 km`,
-  `151 PS / 111 kW`, `0.09 bar` and `85 °C`.
+- **Try:** `--scenario freeroam --at 14` shows `279 km/h`, a top speed of `279 km/h`, `3.0 km`,
+  `149 PS / 109 kW`, `0.09 bar` and `85 °C`.
 - **Watch out:** the values in `extras` and `session` follow the user's settings and `units` names
   them, but **`packet.distanceTraveled` is always metres**, so the recipe follows the speed unit to
   choose km or miles. The `units.power` and `units.torque` are always `"PS"` and `"Nm"` (the app has

@@ -34,10 +34,12 @@ Options:
                           --screenshot: a JSON object read from FILE.JSON instead of the
                           app's data folder. It is never written; with --test-overlay a
                           change of the file shows in the running theme
-  --real-map              For a theme that asks for roads, POIs or race lines ("data" in
-                          its theme.json): give it the real game files' data instead of the
-                          built-in sample, for --test-overlay and --screenshot. Needs the
-                          game installed; the first read takes a while
+  --real-map              Use the real game files' map instead of the built-in sample, for
+                          --test-overlay and --screenshot: the data of a theme that asks for
+                          roads, POIs or race lines ("data" in its theme.json), the app's
+                          minimap, and the route the fake car drives. Needs the game
+                          installed (without it the sample is used for all of that); the
+                          first read takes a while
   --at <SECONDS>          --screenshot only: the time inside the scenario (default: a
                           mid-point where there is something to see)
   --size <WIDTHxHEIGHT>   --screenshot only: the picture size (default: 1920x1080)
@@ -54,7 +56,7 @@ Exit codes: 0 done, 1 the job failed, 2 wrong command line.
 | `--at SECONDS` | the moment inside the scenario | `--screenshot` |
 | `--size WIDTHxHEIGHT` | the picture's size, default `1920x1080`, up to `7680x4320` | `--screenshot` |
 | `--settings FILE.json` | the theme's settings for this run | one of the first two |
-| `--real-map` | the user's real game data for roads, points of interest and race lines | one of the first two, the game installed |
+| `--real-map` | the user's real game map instead of the built-in sample (data on request, the app's minimap, the route the car drives) | one of the first two, the game installed |
 | `--install-theme PATH` | install a theme and exit; see [theme folders](manifest.md#installing-a-theme) | nothing else |
 
 Both commands need the **Chromium runtime** (install it once on the Overlay tab, Renderer, System) and
@@ -86,11 +88,15 @@ forza-telemetry --test-overlay example-minimap # the built-in theme that places 
   installed one.
 - **The minimap works here**, with fake data: if your page places the app's minimap (see [the
   `forza` API](api.md#the-minimap)), the real minimap is drawn where you put it, below or above
-  your page, with your map settings. The car is at about x -8540, z 6738, there is a fake navigation
-  route and there are three fake co-op players, so you can see all the layers. Change `layer`,
-  `zoom`, `view` and save: the page reloads and the map follows. Without a Forza install on the
-  machine there is no satellite image or roads (see [no game install](api.md#without-a-game-install));
-  the frame, compass, route and players still show.
+  your page, with your map settings. **By default it shows the built-in sample map** (see [Data on
+  request](#data-on-request-in-the-test-mode-and-in-screenshots)): the fake car drives along its
+  roads, so the minimap's road drawing is at work. The sample has no satellite image, so the
+  background is plain, and its roads and the car are about 105 to 111 m above the sea (the 3D map
+  shows open sea as flat ground at 100 m). There is a fake navigation route and there are three
+  fake co-op players, so you can see all the layers. Change `layer`, `zoom`, `view` and save: the
+  page reloads and the map follows. To see the real island with the satellite image start with
+  `--real-map` (needs the game installed). The Start test mode button on the Theme page starts the
+  test mode without `--real-map`, so it shows the sample.
 - **Nothing you do in the app is saved** while it runs in test mode: no settings, config, profile
   or theme data are written, and the overlay choice stays as it was. The overlay shows your theme
   for this run only. *Caches may be written:* when your theme uses the minimap, or the app draws
@@ -141,7 +147,10 @@ in the scenario. A time beyond the scenario's length wraps around (`race` at 60 
 What stays the same all the time: the car is the **Example Test Coupe** (`car.ordinal` 1731, an S1
 all-wheel drive, 8200 rpm limit, a turbo), the user's settings are the defaults (km/h, °C, bar,
 English), three made-up co-op teammates (**Player 2**, **Player 3**, **Player 4**) are in the room,
-and the position in the world is around x -8500, z 6700 (the car drives on an invented loop there).
+and the car drives along roads: in the sample map (x about -9700 to -7700, z about 6400 to 7400, a loop of
+about 3.8 km that the race line follows) or, with `--real-map`, along a fixed route over the real roads (the
+heading, speed and height follow the road, and the loop closes without a jump). Only the *place* of the
+car depends on the map; the times and speeds in the tables below are the same in both.
 The user's redline (`hud.redlineRpm`) is 6970 rpm and the shift point (`hud.shiftRpm`) 7626 rpm in
 every scenario. **In `freeroam`, `race` and `drift` the fake driver upshifts at about 7790 rpm, so
 the engine goes over the redline and then over the shift point shortly before every upshift**: a
@@ -154,15 +163,15 @@ upshift. Times below are seconds from the start of the scenario; speeds are in k
 | At | What the data shows |
 |---|---|
 | 0 s | Standing still, gear 1, 900 rpm. `nav.status` is `"routing"`. `extras.position` is `null`, `packet.racePosition` `0`. |
-| 1 s | `nav.status` `"ok"`, `nav.routeRev` `1`: a route of about 1076 m to a point east of the car. The car sets off (22 km/h). |
+| 1 s | `nav.status` `"ok"`, `nav.routeRev` `1`: a route of about 464 m (sample map) to a point ahead of the car on its road. The car sets off (22 km/h). |
 | 2 s | Notification **Gearbox: ON** (`kind` `"on"`). |
 | 3 s | Notification **Backfire: ON** joins it; both are gone by about 6 s. |
-| 4 s | 100 km/h reached: `session.sprint.zeroToHundred` becomes `3.517`. |
+| 4 s | 100 km/h reached: `session.sprint.zeroToHundred` becomes `3.483`. |
 | 9 to 11 s | Notification **Gearbox mode: Sport** (`kind` `"info"`). |
 | 13 s | `nav.status` `"arrived"`, `nav.routeRev` `null`. |
-| 14 s | Top speed, 276 km/h. |
+| 14 s | Top speed, 279 km/h. |
 | 15 s | `nav.status` `"routing"` for a destination set by a teammate: `nav.sharedBy` is `"Player 2"`. |
-| 16 s | `nav.status` `"ok"`, `nav.routeRev` `2`. The car brakes down to about 50 km/h at 18 s, then accelerates again. |
+| 16 s | `nav.status` `"ok"`, `nav.routeRev` `2` (a route of about 508 m, set by the teammate). The car brakes down to about 50 km/h at 18 s, then accelerates again. |
 | 20 to 21 s | Notification **Calibration started** (`"info"`). |
 | 22 to 24 s | Notification **Shift at redline**. |
 | 25 to 26 s | Notification **Calibration done: 7480 rpm** (`"on"`). |
@@ -179,9 +188,9 @@ upshift. Times below are seconds from the start of the scenario; speeds are in k
 | 3.2 s | Go. `extras.currentLapTime` runs from 0 (`packet.currentLap` the same). The notification **Gearbox mode: Race** shows at 4 and 5 s. |
 | 11 s | Position 3. Then 4 again from 19 s, 3 from 26 s, 2 from 31 s, 3 from 37 s, 2 from 40 s. `hud.events.placeChange` follows. |
 | 18 to 20 s | Notification **Backfire: OFF**. |
-| 18.75 s | Lap 1 done in 15.55 s: `extras.lap` becomes 2, `extras.lastLapTime` and `extras.bestLapTime` 15.55, `hud.events.lapCompletedAgeSeconds` starts at 0. `hud.lapDelta`, `null` until now (there was no best lap), has a value: about -2 to -3 s in lap 2 (ahead of the best lap), a few tenths positive in lap 3. |
-| 30.3 s | Lap 2 done in 11.52 s (the new best): `extras.lap` 3. |
-| 42.4 s | Lap 3 done in 11.93 s. The race is over. |
+| 18.55 s | Lap 1 done in 15.55 s: `extras.lap` becomes 2, `extras.lastLapTime` and `extras.bestLapTime` 15.55, `hud.events.lapCompletedAgeSeconds` starts at 0. `hud.lapDelta`, `null` until now (there was no best lap), has a value: about -2 to -3 s in lap 2 (ahead of the best lap), a few tenths positive in lap 3. |
+| 30.07 s | Lap 2 done in 11.52 s (the new best): `extras.lap` 3. |
+| 42 s | Lap 3 done in 11.93 s. The race is over. |
 | 44.2 s | `packet.racePosition` `0`, `extras.position` `null`, `hud.lapDelta` `null`, lap fields reset: back to free roam. |
 | 47 s | The car has stopped. |
 
@@ -291,19 +300,31 @@ save this as `over.html` next to `shot.png` and open it.
 ## Data on request in the test mode and in screenshots
 
 A theme that lists roads, points of interest, race lines, a route or a power curve in `data`
-([manifest](manifest.md#themejson)) gets them here too, without the game: **always the built-in
-sample**, and `"source": "sample"` in each says so. The sample is a small made-up map around the
-fake car (about a dozen roads of every type, nine points of interest, one race line that is the
-fake track), the fake game's navigation route, and the fake car's power curve. It is the same on
-every machine, so a screenshot of your theme is the same everywhere. What each looks like is shown
-in [Example object](data.md#example-object).
+([manifest](manifest.md#themejson)) gets them here too, without the game: **the built-in sample by
+default**, and `"source": "sample"` in each says so. The sample is a small made-up map (16 road
+lines of every type that cross and meet in junctions, nine points of interest,
+one race line that is the loop the fake car drives), the fake game's navigation route laid on its
+roads, and the fake car's power curve. The fake car **drives along the sample's roads**, so a theme
+that draws roads sees them under the car. It is the same on every machine, so a screenshot of your
+theme is the same everywhere. What each looks like is shown in [Example
+object](data.md#example-object).
+
+**One source per run.** The sample is not only the data on request: without `--real-map` the app's
+own minimap in the test mode and the fake car's path use it too, so the car, the minimap and what
+your page draws always agree. The sample has no satellite image, no game icons, no terrain (the 3D
+view shows flat sea) and no real POIs; its one race line is the loop the car drives. A missing game install does not change that: `--real-map` without the
+game falls back **to the sample for all three** (one line in the console says so).
 
 - **`--real-map`** (with `--test-overlay` or `--screenshot`) gives the theme the user's **real game
   data** for `roads`, `pois` and `raceLines` instead (`"source": "game"`; the app must have the game
   installed, and the first read takes a few seconds). Use it to check that a theme copes with the
   size of the real thing: about 1 500 road lines (40 000 points), 5 600 points of interest and 176
-  race lines (3.7 MB of text). The route and the power curve stay the fake ones. Without an
-  install the lists are empty and `"source"` is `"none"`.
+  race lines (3.7 MB of text). The fake car then drives a fixed route over the real roads (a loop
+  of about 3.9 km of road, off-road and tunnel through the real route graph, with its real heights; the route of the fake
+  navigation lies on it) and the app's minimap shows the real map. The power curve stays the fake
+  one. **Without a game install the sample is used for everything** (data, minimap, car path),
+  decided once at the start with one console line, so `"source"` is `"sample"` and never
+  `"none"` in a test run.
 - The fake route changes while the scenario plays (see the `freeroam` table), so a theme can watch
   `forza.route` change; `race.route` follows the fake car on the sample race line.
 - `--screenshot` sends the kinds before the data frame, so they are all in the picture.
@@ -521,7 +542,7 @@ Use this list to know what a test cannot tell you.
 | Packets are made on a timer, exactly 60 a second, without gaps. | Packets come from the game's UDP stream: about 60 a second, but with jitter, bursts and gaps (menus, loading, alt-tab). Do not rely on an even rhythm. |
 | One car, the Example Test Coupe, with fixed values (a turbo S1 with 8200 rpm). | Any car: electric cars have `numCylinders` 0 and no boost, cars without forced induction have no boost curve, rpm limits and gear counts differ. |
 | User settings are the defaults: km/h, °C, bar, English. | The user may use mph, °F, PSI and German, and has other redline and gearbox settings. Check `units` and `language`. |
-| The map is a small sample around x -8500, z 6700 (`"source": "sample"`). | The real map is much bigger and the data can be `"none"` without the game's files. |
+| The map is a small sample (`"source": "sample"`, x about -9700 to -7700, z about 6400 to 7400) the car drives on. | The real map is much bigger and the data can be `"none"` without the game's files. |
 | Three made-up co-op teammates, always in the room. | `coop.players` is usually empty, and a teammate's position is only fresh for 3 seconds. |
 | The hide and show of the overlay follows the scenario (the `pause` part). | The user's Hide HUD key and the focus of the game's window also hide the overlay at any time. |
 | `session` numbers come from the scenario only (replayed from its start). | They carry on over the whole session and start over when the user changes the car. |

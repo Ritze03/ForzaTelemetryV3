@@ -57,6 +57,30 @@ pub struct Renderer {
     theme_layer: CoopLayer,
 }
 
+/// Sample layers or the real ones: only the **theme test mode** without `--real-map` draws the
+/// built-in sample map (the same one the theme's data on request and the fake car use, so the
+/// car is on the roads the minimap draws); the live overlay and `--real-map` read the process-wide
+/// store exactly as always.
+fn sample_layers_wanted(test_mode: bool, real_map: bool) -> bool {
+    test_mode && !real_map
+}
+
+/// Does this process draw the sample map (a test-mode run without `--real-map`, or one that fell
+/// back to it)? `real_map()` first chooses the fake car's course (see there), so it is asked in
+/// test mode only.
+fn sample_run() -> bool {
+    let t = crate::htmltheme::testmode::active().is_some();
+    sample_layers_wanted(t, t && crate::htmltheme::testmode::real_map())
+}
+
+fn map_layers() -> crate::maprender::store::Layers {
+    if sample_run() {
+        crate::htmltheme::fake::sample_layers()
+    } else {
+        crate::maprender::layers()
+    }
+}
+
 impl Renderer {
     /// Needs the GL context current (surfaceless is fine): compiles the shaders.
     pub fn new(gl: Arc<glow::Context>, coop: Option<CoopReader>) -> Result<Self, String> {
@@ -73,7 +97,7 @@ impl Renderer {
             coop,
             layer: CoopLayer::default(),
             icons: IconTex::default(),
-            layers_fn: crate::maprender::layers,
+            layers_fn: map_layers,
             gl3d: Gl3dHandle::new(),
             terrain_fn: crate::maprender::store::terrain,
             mesh_fn: crate::maprender::store::road_mesh,
@@ -297,7 +321,9 @@ fn feed_map(
 ) -> (Option<minimap::MapTex>, bool) {
     let MapSrc { hud, map, layer, icons, layers_fn, gl3d, terrain_fn, mesh_fn } = s;
     let mut waiting3d = false;
-    let tex = map.poll(ctx, now, snap.cfg.minimap_on);
+    // The sample roads lie outside the island: the season's satellite image would show open sea
+    // under them, so the sample run draws none (a plain background; see `fake::sample_layers`).
+    let tex = map.poll(ctx, now, snap.cfg.minimap_on && !sample_run());
     // Co-op layer: teammates, trails, waypoints (empty without a session or with the
     // minimap off). The overlay thread records the trails itself, see `CoopLayer`.
     layer.update(coop, snap, Instant::now());
@@ -454,3 +480,19 @@ mod png;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "notif_tests.rs"]
 pub(super) mod notif_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::sample_layers_wanted;
+
+    /// Only the theme test mode without --real-map draws the sample; the live overlay never does.
+    #[test]
+    fn the_sample_layers_are_for_the_test_mode_without_real_map_only() {
+        assert!(sample_layers_wanted(true, false));
+        assert!(!sample_layers_wanted(true, true), "--real-map: the real data");
+        assert!(!sample_layers_wanted(false, false), "the live overlay reads the store");
+        assert!(!sample_layers_wanted(false, true));
+        // This process is no test-mode instance.
+        assert!(crate::htmltheme::testmode::active().is_none());
+    }
+}

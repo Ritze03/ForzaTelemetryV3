@@ -368,9 +368,10 @@ prints a note and the rectangle stays as your page left it (here: only the frame
 note: the page placed the app's minimap at x 40, y 40, 300 x 200. The screenshot has no minimap: the app draws it on the overlay, not the page, so that area shows only what the page itself painted there.
 ```
 
-The test mode draws the real map, with fake data: the car at about x -8540, z 6738, a navigation
-route and three co-op players. Without the game installed on your computer the map has no satellite
-image or roads, only its frame, compass, route and players. See [the minimap API](api.md#the-minimap).
+The test mode draws the app's map with fake data: the car drives along the roads of a small built-in
+sample map (no satellite image), with a navigation route and three co-op players. Start it with
+`--real-map` to get the real island and its roads instead (the game must be installed; without it
+the sample is used). See [the minimap API](api.md#the-minimap).
 Without a display there is no way to see the app's minimap: a screenshot shows your frame and the
 note above, nothing more.
 
