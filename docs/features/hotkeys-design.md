@@ -32,7 +32,7 @@ other apps.
 
 - **Consuming** the key (blocking it from the game). We *observe* only — the game still
   receives the key. Users pick keys the game doesn't use for driving (G, B are safe).
-- Perfect focus detection on every Wayland compositor. We ship Hyprland + MangoWM + X11 + GNOME (via
+- Perfect focus detection on every Wayland compositor. We ship Hyprland + MangoWM + niri + X11 + GNOME (via
   the Window Calls extension) + a Custom command escape hatch; others fall back to the
   Custom option (D101: the telemetry-live gate no longer exists, see below).
 - Hot-plugged keyboards mid-session on Linux (enumerated at startup only).
@@ -116,7 +116,7 @@ enum HotKey { A, B, /* … */ Key0, /* … */ F1, /* … */ Space, Esc, /* … *
 
 struct HotkeyBinding { ctrl: bool, alt: bool, shift: bool, sup: bool, key: HotKey }
 
-enum FocusMethod { Hyprland, X11, Custom, Gnome, Mango } // how the detector reads the active window;
+enum FocusMethod { Hyprland, X11, Custom, Gnome, Mango, Niri } // how the detector reads the active window;
                                                      // append only: serde names are stored
                                                      // (Windows ignores: uses GetForegroundWindow)
 
@@ -197,6 +197,13 @@ case-insensitive) decides the match:
   is the one query that answers "what has focus" directly, with the app id (the gamescope
   class) and the title in the shape the Hyprland arm already returns, so `game_match` and the
   Detect button work unchanged; `mmsg` reads `MANGO_INSTANCE_SIGNATURE` from the environment.
+- **niri:** `niri msg --json focused-window` (one JSON line), `"{app_id} {title}"`
+  (`focus::parse_niri_window`). niri prints `null` when no window is focused (an empty
+  workspace) → `""` = not focused, not an error; `niri` missing, no socket (`NIRI_SOCKET`
+  unset) or non-JSON output are errors, so they fail open. *Why `--json`:* the plain output is
+  a human-readable block whose layout may change between niri releases; the JSON fields are
+  niri's IPC types. FH6 under Proton reports `app_id` `forzahorizon6.exe` and title
+  `Forza Horizon 6`, so the default `game_match` works unchanged.
 - **X11:** `xprop -root _NET_ACTIVE_WINDOW` → window id → `xprop -id … WM_CLASS`/`_NET_WM_NAME`.
 - **GNOME:** `gdbus call --session --timeout 1 --dest org.gnome.Shell --object-path
   /org/gnome/Shell/Extensions/Windows --method org.gnome.Shell.Extensions.Windows.List`, run
@@ -265,7 +272,7 @@ today's behaviour; opt-in).
     `ForzaApp::capture_rebind` in `app.rs`, run before the tabs; see [[hotkeys]].
 - **Detection settings:**
   - *(`Gate mode` dropdown removed in D101; the rows below are always shown.)*
-  - (Linux) `Method` dropdown (Hyprland / MangoWM / X11 / GNOME / Custom). For GNOME,
+  - (Linux) `Method` dropdown (Hyprland / MangoWM / niri / X11 / GNOME / Custom). For GNOME,
     a hint naming the Window Calls extension plus an "Active window" **Test** button showing
     the query result (or gdbus's error). For Custom, a command text field with a **live preview** — "Active window: X — matches ✓/✗" — refreshed
     on a "Test" click and while the page is open (at the poll rate).

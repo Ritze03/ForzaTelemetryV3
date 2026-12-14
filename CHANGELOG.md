@@ -4,6 +4,11 @@ All notable user-facing changes, newest first. Categories: **Added** (new
 features), **Fixed** (bug/behaviour fixes), **Removed** (things taken out),
 **Info** (notes worth knowing).
 
+## 2026-12-14
+
+### Added
+- **niri**: the game window and its monitor are now detected on niri.
+
 ## 2026-12-03
 
 ### Added

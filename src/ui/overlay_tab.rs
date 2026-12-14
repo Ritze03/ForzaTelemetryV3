@@ -402,6 +402,7 @@ fn method_label(m: MonitorMethod) -> &'static str {
         MonitorMethod::Hyprland if cfg!(target_os = "windows") => "Active window (built in)",
         MonitorMethod::Hyprland => "Hyprland (built in)",
         MonitorMethod::Mango => "MangoWM (built in)",
+        MonitorMethod::Niri => "niri (built in)",
         MonitorMethod::Custom => "Custom command",
         MonitorMethod::Fixed => "Fixed monitor",
     })
@@ -429,6 +430,9 @@ fn monitor(ui: &mut Ui, app: &mut ForzaApp) {
             MonitorMethod::Mango => {
                 format!("{}\n{}", tr("Runs mmsg get all-monitors and reads the active monitor."), tr(READ_WHILE_FOCUSED))
             }
+            MonitorMethod::Niri => {
+                format!("{}\n{}", tr("Runs niri msg focused-output and reads its name."), tr(READ_WHILE_FOCUSED))
+            }
             MonitorMethod::Custom => tr(READ_WHILE_FOCUSED).to_string(),
             MonitorMethod::Fixed => String::new(),
         };
@@ -440,7 +444,7 @@ fn monitor(ui: &mut Ui, app: &mut ForzaApp) {
                     let methods: &[MonitorMethod] = if cfg!(target_os = "windows") {
                         &[MonitorMethod::Hyprland, MonitorMethod::Fixed]
                     } else {
-                        &[MonitorMethod::Hyprland, MonitorMethod::Mango, MonitorMethod::Custom, MonitorMethod::Fixed]
+                        &[MonitorMethod::Hyprland, MonitorMethod::Mango, MonitorMethod::Niri, MonitorMethod::Custom, MonitorMethod::Fixed]
                     };
                     for &m in methods {
                         ui.selectable_value(&mut o.monitor_method, m, method_label(m));
@@ -451,7 +455,7 @@ fn monitor(ui: &mut Ui, app: &mut ForzaApp) {
             test = None; // a result from the old method would mislead
         }
         match o.monitor_method {
-            MonitorMethod::Hyprland | MonitorMethod::Mango => {}
+            MonitorMethod::Hyprland | MonitorMethod::Mango | MonitorMethod::Niri => {}
             MonitorMethod::Custom => {
                 control_row_tip(ui, tr("Command"), tr("Must print one monitor name, e.g. DP-1."), |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -475,7 +479,7 @@ fn monitor(ui: &mut Ui, app: &mut ForzaApp) {
                 control_row_tip(ui, tr("Monitor"), fixed_tip, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Fills the field with the monitor the built-in method reports as focused
-                        // (Hyprland / MangoWM / the foreground window): the one this window is on
+                        // (Hyprland / MangoWM / niri / the foreground window): the one this window is on
                         // when you click. Which compositor is asked follows the desktop.
                         if ui.button(tr("Detect")).clicked() {
                             match crate::focus::query_monitor(crate::config::detect_monitor_method(), "") {

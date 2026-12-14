@@ -157,6 +157,8 @@ pub enum FocusMethod {
     Gnome,
     /// MangoWM: `mmsg get focusing-client`. Appended: keep serde names stable.
     Mango,
+    /// niri: `niri msg --json focused-window`. Appended: keep serde names stable.
+    Niri,
 }
 
 /// `XDG_CURRENT_DESKTOP` (colon-separated, any case, e.g. `ubuntu:GNOME`) names `name`.
@@ -170,17 +172,25 @@ fn is_mango(current_desktop: Option<&str>, mango_sig: bool) -> bool {
     mango_sig || desktop_has(current_desktop, "mango")
 }
 
+/// Running under niri: `NIRI_SOCKET` set (and non-empty) or desktop `niri`. Callers test
+/// Hyprland and MangoWM first, so those win when several are somehow set.
+fn is_niri(current_desktop: Option<&str>, niri_sig: bool) -> bool {
+    niri_sig || desktop_has(current_desktop, "niri")
+}
+
 /// Pure desktop -> window-detection mapping for a *fresh* config. `current_desktop` is
 /// `XDG_CURRENT_DESKTOP` (colon-separated, any case, e.g. `ubuntu:GNOME`).
 /// Hyprland (signature set or named) -> Hyprland; MangoWM (signature set or named) -> Mango;
-/// GNOME -> Gnome; other X11 session -> X11; anything else (unknown Wayland compositor,
-/// nothing set) -> Hyprland, the historical default.
-pub fn focus_method_for_desktop(current_desktop: Option<&str>, session_type: Option<&str>, hyprland_sig: bool, mango_sig: bool) -> FocusMethod {
+/// niri (socket set or named) -> Niri; GNOME -> Gnome; other X11 session -> X11; anything
+/// else (unknown Wayland compositor, nothing set) -> Hyprland, the historical default.
+pub fn focus_method_for_desktop(current_desktop: Option<&str>, session_type: Option<&str>, hyprland_sig: bool, mango_sig: bool, niri_sig: bool) -> FocusMethod {
     let has = |name: &str| desktop_has(current_desktop, name);
     if hyprland_sig || has("Hyprland") {
         FocusMethod::Hyprland
     } else if is_mango(current_desktop, mango_sig) {
         FocusMethod::Mango
+    } else if is_niri(current_desktop, niri_sig) {
+        FocusMethod::Niri
     } else if has("GNOME") {
         FocusMethod::Gnome
     } else if session_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("x11")) {
@@ -201,15 +211,21 @@ pub fn detect_focus_method() -> FocusMethod {
         var("XDG_SESSION_TYPE").as_deref(),
         var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
         var("MANGO_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
+        var("NIRI_SOCKET").is_some_and(|v| !v.is_empty()),
     )
 }
 
 /// Pure desktop -> overlay monitor-detection mapping for a *fresh* config (also the built-in
-/// method the Overlay tab's Detect button uses): MangoWM -> Mango, everything else Hyprland
-/// (the historical default; Windows ignores the method for the built-in query).
-pub fn monitor_method_for_desktop(current_desktop: Option<&str>, hyprland_sig: bool, mango_sig: bool) -> MonitorMethod {
-    if !hyprland_sig && !desktop_has(current_desktop, "Hyprland") && is_mango(current_desktop, mango_sig) {
+/// method the Overlay tab's Detect button uses): MangoWM -> Mango, niri -> Niri, everything
+/// else Hyprland (the historical default; Windows ignores the method for the built-in query).
+/// Same precedence as [`focus_method_for_desktop`]: Hyprland, then MangoWM, then niri.
+pub fn monitor_method_for_desktop(current_desktop: Option<&str>, hyprland_sig: bool, mango_sig: bool, niri_sig: bool) -> MonitorMethod {
+    if hyprland_sig || desktop_has(current_desktop, "Hyprland") {
+        MonitorMethod::Hyprland
+    } else if is_mango(current_desktop, mango_sig) {
         MonitorMethod::Mango
+    } else if is_niri(current_desktop, niri_sig) {
+        MonitorMethod::Niri
     } else {
         MonitorMethod::Hyprland
     }
@@ -225,6 +241,7 @@ pub fn detect_monitor_method() -> MonitorMethod {
         var("XDG_CURRENT_DESKTOP").as_deref(),
         var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
         var("MANGO_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()),
+        var("NIRI_SOCKET").is_some_and(|v| !v.is_empty()),
     )
 }
 
@@ -447,6 +464,8 @@ pub enum MonitorMethod {
     /// MangoWM: `mmsg get all-monitors` → the monitor with `"active": true`. Appended: keep
     /// serde names stable.
     Mango,
+    /// niri: `niri msg --json focused-output` → its `name`. Appended: keep serde names stable.
+    Niri,
 }
 
 /// Every HUD overlay setting (Overlay tab, D24–D28). One `AppConfig` key (`overlay`), so it
@@ -2846,7 +2865,7 @@ mod tests {
     #[test]
     fn focus_method_for_desktop_mapping() {
         use FocusMethod::*;
-        let f = |d, s, h| focus_method_for_desktop(d, s, h, false);
+        let f = |d, s, h| focus_method_for_desktop(d, s, h, false, false);
         assert_eq!(f(Some("GNOME"), Some("x11"), true), Hyprland); // signature wins
         assert_eq!(f(Some("Hyprland"), Some("wayland"), false), Hyprland);
         assert_eq!(f(Some("hyprland"), None, false), Hyprland);
@@ -2859,19 +2878,27 @@ mod tests {
         assert_eq!(f(Some(""), Some(""), false), Hyprland);
         assert_eq!(f(None, None, false), Hyprland);
         // MangoWM: named or by signature; Hyprland still wins when both are set.
-        let m = focus_method_for_desktop;
+        let m = |d, s, h, mg| focus_method_for_desktop(d, s, h, mg, false);
         assert_eq!(m(Some("mango"), Some("wayland"), false, false), Mango);
         assert_eq!(m(Some("wlroots:Mango"), None, false, false), Mango);
         assert_eq!(m(None, None, false, true), Mango);
         assert_eq!(m(Some("KDE"), Some("x11"), false, true), Mango);
         assert_eq!(m(Some("mango"), None, true, true), Hyprland);
         assert_eq!(m(Some("Hyprland"), None, false, true), Hyprland);
+        // niri: named or by NIRI_SOCKET; Hyprland and MangoWM still win.
+        let n = focus_method_for_desktop;
+        assert_eq!(n(Some("niri"), Some("wayland"), false, false, false), Niri);
+        assert_eq!(n(Some("NIRI"), None, false, false, false), Niri);
+        assert_eq!(n(None, None, false, false, true), Niri);
+        assert_eq!(n(Some("GNOME"), Some("wayland"), false, false, true), Niri); // socket beats GNOME
+        assert_eq!(n(Some("niri"), None, true, false, true), Hyprland);
+        assert_eq!(n(Some("niri"), None, false, true, true), Mango);
     }
 
     #[test]
     fn monitor_method_for_desktop_mapping() {
         use MonitorMethod::*;
-        let f = monitor_method_for_desktop;
+        let f = |d, h, m| monitor_method_for_desktop(d, h, m, false);
         assert_eq!(f(Some("mango"), false, false), Mango);
         assert_eq!(f(Some("sway:MANGO"), false, false), Mango);
         assert_eq!(f(None, false, true), Mango);
@@ -2879,12 +2906,18 @@ mod tests {
         assert_eq!(f(Some("Hyprland"), false, true), Hyprland);
         assert_eq!(f(Some("GNOME"), false, false), Hyprland);
         assert_eq!(f(None, false, false), Hyprland);
+        let n = monitor_method_for_desktop;
+        assert_eq!(n(Some("niri"), false, false, false), Niri);
+        assert_eq!(n(None, false, false, true), Niri);
+        assert_eq!(n(Some("niri"), true, false, true), Hyprland);
+        assert_eq!(n(Some("niri"), false, true, true), Mango);
     }
 
     #[test]
     fn monitor_method_serde_names_are_stable() {
         for (name, m) in [("Hyprland", MonitorMethod::Hyprland), ("Custom", MonitorMethod::Custom),
-                          ("Fixed", MonitorMethod::Fixed), ("Mango", MonitorMethod::Mango)] {
+                          ("Fixed", MonitorMethod::Fixed), ("Mango", MonitorMethod::Mango),
+                          ("Niri", MonitorMethod::Niri)] {
             assert_eq!(serde_json::from_str::<MonitorMethod>(&format!("\"{name}\"")).unwrap(), m);
             assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{name}\""));
         }
@@ -2906,7 +2939,7 @@ mod tests {
         // Saved configs store these names; reordering/renaming would break old files.
         for (name, m) in [("Hyprland", FocusMethod::Hyprland), ("X11", FocusMethod::X11),
                           ("Custom", FocusMethod::Custom), ("Gnome", FocusMethod::Gnome),
-                          ("Mango", FocusMethod::Mango)] {
+                          ("Mango", FocusMethod::Mango), ("Niri", FocusMethod::Niri)] {
             assert_eq!(serde_json::from_str::<FocusMethod>(&format!("\"{name}\"")).unwrap(), m);
             assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{name}\""));
         }

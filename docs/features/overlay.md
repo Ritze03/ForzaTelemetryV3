@@ -168,7 +168,7 @@ Detection -> **Fixed monitor**, or `FORZA_OVERLAY_OUTPUT`) matched case-insensit
 device name (`\\.\DISPLAY2`), the name without the prefix (`DISPLAY2`), or a 1-based number
 (`2`, the enumeration order, which normally equals Windows' Display settings numbering but isn't
 guaranteed); no match, empty or a Linux-style name (`DP-1`) -> the **primary monitor**. The
-Hyprland/MangoWM/Custom detection methods don't exist on Windows. Instead `focus::query_monitor` has a
+Hyprland/MangoWM/niri/Custom detection methods don't exist on Windows. Instead `focus::query_monitor` has a
 `#[cfg(windows)]` branch returning `overlay::foreground_monitor_name()` (the monitor of the
 foreground window, `\\.\DISPLAYn`), run by the focus thread only while the game window is focused,
 exactly like Hyprland on Linux. *Why:* it reuses the existing `MonitorMethod::Hyprland` variant (the
@@ -831,12 +831,17 @@ card:
   `active` and not `focusing-client`'s `monitor`:* it names the focused output even when no
   window has focus, and is a plain flag instead of a field of a window that may not exist.
   A wrong or stale socket (`connect: No such file or directory`) is a failed query.
+- **niri** (built in; the default on a fresh config under niri): `niri msg --json
+  focused-output`, its `name` (`focus::parse_niri_output`). `null` (no focused output) or a
+  missing `niri` / socket is a failed query. *Why `focused-output`:* niri has one focused
+  output, and it is the game's while the game is the focused window (the only time this
+  runs), so no window → workspace → output lookup is needed.
 - **Custom command**: prints a monitor name (first non-blank line).
 - **Fixed monitor**: a typed output name; empty = the first output. Its **Detect** button
-  fills in the monitor the built-in method of the running desktop (Hyprland or MangoWM)
+  fills in the monitor the built-in method of the running desktop (Hyprland, MangoWM or niri)
   reports as focused (the one the app window is on when you click). A text field, not a list, since there's no output-list API on the UI side.
 
-**Chained to focus detection:** Hyprland/MangoWM/Custom are only queried while the Window Detection
+**Chained to focus detection:** Hyprland/MangoWM/niri/Custom are only queried while the Window Detection
 method confirms FH6 is the focused window, since only then is the focused monitor the
 game's. Monitor detection uses the **real** focus answer, not the fail-open one. When the
 answer changes, the overlay recreates its surface on the new output (a layer surface can't
