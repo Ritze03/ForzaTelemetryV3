@@ -94,7 +94,7 @@ pub type OutputSink = Box<dyn Fn(Option<String>) + Send>;
 pub enum MonitorStatus {
     /// Detection off (overlay disabled).
     Idle,
-    /// Hyprland/Mango/Custom: the game isn't the focused window, so the monitor isn't taken.
+    /// Hyprland/Mango/Niri/Custom: the game isn't the focused window, so the monitor isn't taken.
     WaitingForGame,
     /// Last detection succeeded.
     Ok,
@@ -239,7 +239,7 @@ fn monitor_idle(monitor: &Mutex<MonitorShared>) {
     s.error = None;
 }
 
-/// One detection step (D18). Fixed always applies; Hyprland/Mango/Custom only run while the game
+/// One detection step (D18). Fixed always applies; Hyprland/Mango/Niri/Custom only run while the game
 /// is focused, since only then is the focused monitor the game's monitor. A failure keeps
 /// the last known output. The sink hears only changes.
 fn monitor_tick(monitor: &Mutex<MonitorShared>, m: &MonitorParams, game_focused: bool) {
@@ -311,13 +311,35 @@ pub fn parse_mango_client(out: &str) -> Result<String, String> {
     Ok(format!("{} {}", f("appid"), f("title")))
 }
 
+/// `niri msg --json focused-window` output → `"{app_id} {title}"` of the focused window (the
+/// shape of the Hyprland `"{class} {title}"`). niri prints `null` when no window is focused
+/// (empty workspace) → `""`, which is "not the game", not an error; non-JSON → `Err`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_niri_window(out: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("niri focused-window JSON: {e}"))?;
+    let f = |k: &str| v[k].as_str().unwrap_or("");
+    if f("app_id").is_empty() && f("title").is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("{} {}", f("app_id"), f("title")))
+}
+
+/// `niri msg --json focused-output` output → its `name` (e.g. `DP-1`). `None` for `null`
+/// (no output focused), a missing/empty name, or garbage.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_niri_output(out: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+    v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
 /// A custom command's stdout → monitor name: its first non-blank line, trimmed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn trim_monitor_name(out: &str) -> Option<String> {
     out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
 }
 
-/// Run the built-in/Custom monitor query (Fixed never gets here). Linux: `hyprctl`, `mmsg` or the
+/// Run the built-in/Custom monitor query (Fixed never gets here). Linux: `hyprctl`, `mmsg`, `niri msg` or the
 /// custom command; Windows: the foreground window's monitor. Also the Overlay tab's
 /// synchronous Test / Detect.
 pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String> {
@@ -334,6 +356,9 @@ pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String>
             MonitorMethod::Mango => {
                 Command::new("mmsg").args(["get", "all-monitors"]).output().map_err(|e| format!("mmsg: {e}"))?
             }
+            MonitorMethod::Niri => {
+                Command::new("niri").args(["msg", "--json", "focused-output"]).output().map_err(|e| format!("niri: {e}"))?
+            }
             _ => Command::new("hyprctl").arg("activeworkspace").output().map_err(|e| format!("hyprctl: {e}"))?,
         };
         if !out.status.success() {
@@ -343,6 +368,7 @@ pub fn query_monitor(method: MonitorMethod, cmd: &str) -> Result<String, String>
         let name = match method {
             MonitorMethod::Custom => trim_monitor_name(&text),
             MonitorMethod::Mango => parse_mango_monitor(&text),
+            MonitorMethod::Niri => parse_niri_output(&text),
             _ => parse_hyprland_monitor(&text),
         };
         name.ok_or_else(|| format!("no monitor name in {:?}", text.lines().next().unwrap_or("")))
@@ -392,6 +418,7 @@ fn linux_query(method: FocusMethod, custom_cmd: &str) -> Result<String, String> 
             Ok(format!("{} {}", field("class"), field("title")))
         }
         FocusMethod::Mango => parse_mango_client(&run("mmsg", &["get", "focusing-client"])?),
+        FocusMethod::Niri => parse_niri_window(&run("niri", &["msg", "--json", "focused-window"])?),
         FocusMethod::X11 => {
             let root = run("xdotool", &["getactivewindow", "getwindowname"]);
             // Prefer xdotool if present; fall back to xprop.
@@ -607,6 +634,56 @@ mod tests {
     fn mango_live() {
         eprintln!("window: {:?}", query_active_window(FocusMethod::Mango, ""));
         eprintln!("monitor: {:?}", query_monitor(MonitorMethod::Mango, ""));
+    }
+
+    // Trimmed from a real niri 26.04 session.
+    const NIRI_WINDOW: &str = r#"{"id":35,"title":"Forza Horizon 6","app_id":"forzahorizon6.exe","pid":82875,"workspace_id":2,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[3,1],"tile_size":[1920.0,1080.0],"window_size":[1920,1080]}}"#;
+
+    #[test]
+    fn niri_window_is_app_id_and_title() {
+        assert_eq!(parse_niri_window(NIRI_WINDOW).unwrap(), "forzahorizon6.exe Forza Horizon 6");
+        assert_eq!(parse_niri_window(&format!("{NIRI_WINDOW}\n")).unwrap(), "forzahorizon6.exe Forza Horizon 6");
+        assert!(window_matches(&parse_niri_window(NIRI_WINDOW).unwrap(), "Forza"));
+    }
+
+    #[test]
+    fn niri_window_none_focused_is_empty_not_error() {
+        assert_eq!(parse_niri_window("null\n"), Ok(String::new()));
+        assert_eq!(parse_niri_window("{}"), Ok(String::new()));
+        // XWayland windows can lack an app_id: the title still counts.
+        assert_eq!(parse_niri_window(r#"{"title":"T","app_id":null}"#), Ok(" T".into()));
+    }
+
+    #[test]
+    fn niri_window_garbage_is_error() {
+        assert!(parse_niri_window("").is_err());
+        assert!(parse_niri_window("Error: error connecting to the niri socket").is_err());
+        assert!(parse_niri_window("{\"id\":").is_err());
+    }
+
+    #[test]
+    fn niri_output_is_its_name() {
+        let out = r#"{"name":"DP-3","make":"Microstep","model":"MSI MP272L","modes":[{"width":1920,"height":1080}],"logical":{"x":0,"y":0}}"#;
+        assert_eq!(parse_niri_output(out), Some("DP-3".into()));
+        assert_eq!(parse_niri_output(&format!("{out}\n")), Some("DP-3".into()));
+    }
+
+    #[test]
+    fn niri_output_none_or_garbage_is_none() {
+        assert_eq!(parse_niri_output("null"), None);
+        assert_eq!(parse_niri_output(r#"{"name":""}"#), None);
+        assert_eq!(parse_niri_output("{}"), None);
+        assert_eq!(parse_niri_output(""), None);
+        assert_eq!(parse_niri_output("Error: error connecting to the niri socket"), None);
+    }
+
+    /// Real-session check, by hand: `cargo test --lib niri_live -- --ignored --nocapture` under niri.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn niri_live() {
+        eprintln!("window: {:?}", query_active_window(FocusMethod::Niri, ""));
+        eprintln!("monitor: {:?}", query_monitor(MonitorMethod::Niri, ""));
     }
 
     #[test]

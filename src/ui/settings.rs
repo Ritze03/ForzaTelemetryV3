@@ -1346,6 +1346,7 @@ fn focus_method_row(ui: &mut Ui, app: &mut ForzaApp, changed: &mut bool) {
             .selected_text(match app.config.hotkeys.focus_method {
                 FocusMethod::Hyprland => "Hyprland",
                 FocusMethod::Mango => "MangoWM",
+                FocusMethod::Niri => "niri",
                 FocusMethod::X11 => "X11",
                 FocusMethod::Custom => tr("Custom"),
                 FocusMethod::Gnome => tr("GNOME (Window Calls extension)"),
@@ -1354,6 +1355,7 @@ fn focus_method_row(ui: &mut Ui, app: &mut ForzaApp, changed: &mut bool) {
             .show_ui(ui, |ui| {
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Hyprland, "Hyprland").changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Mango, "MangoWM").changed();
+                *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Niri, "niri").changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::X11, "X11").changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Gnome, tr("GNOME (Window Calls extension)")).changed();
                 *changed |= ui.selectable_value(&mut app.config.hotkeys.focus_method, FocusMethod::Custom, tr("Custom")).changed();
